@@ -6,3 +6,4 @@ build/
 dist/
 *.pt
 .venv.backup-*/
+*.install.lock
