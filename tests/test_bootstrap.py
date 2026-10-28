@@ -77,3 +77,31 @@ def test_install_cache_repairs_missing_imports(tmp_path, monkeypatch):
     calls.clear()
     bootstrap.install_dependencies('python', env, True, 'auto')
     assert any('install' in c for c in calls)
+
+
+def test_macos_uses_native_pypi_build(monkeypatch):
+    monkeypatch.setattr(bootstrap.sys, 'platform', 'darwin')
+    assert bootstrap.select_accelerator('auto') == 'native'
+    with pytest.raises(RuntimeError, match='macOS'):
+        bootstrap.select_accelerator('cuda')
+    with pytest.raises(RuntimeError, match='macOS'):
+        bootstrap.select_accelerator('cpu')
+
+
+@pytest.mark.parametrize('architecture, expected', [('x86_64', False), ('arm64', True)])
+def test_apple_silicon_interpreter_architecture(monkeypatch, architecture, expected):
+    real_run = bootstrap.subprocess.run
+    monkeypatch.setattr(bootstrap, 'requires_arm64', lambda: True)
+    def probe(args, **kwargs):
+        code = args[-1].replace('platform.machine()', repr(architecture))
+        return real_run([bootstrap.sys.executable, '-c', code], **kwargs)
+    monkeypatch.setattr(bootstrap.subprocess, 'run', probe)
+    assert bootstrap.supported('candidate-python') is expected
+
+
+def test_apple_silicon_detected_under_rosetta(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(bootstrap.sys, 'platform', 'darwin')
+    monkeypatch.setattr(bootstrap.platform, 'machine', lambda: 'x86_64')
+    monkeypatch.setattr(bootstrap.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stdout='1\n'))
+    assert bootstrap.requires_arm64()

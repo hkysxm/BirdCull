@@ -43,3 +43,13 @@
 - CUDA 12.8 安装选择门槛已单测（驱动 570.65、580.88、566.36 和未安装驱动）；runner 没有 RTX，未实际安装 CUDA wheel 或执行 GPU 推理。Windows 10/11 个人电脑、ARM64、真实系统回收站、大量 RAW 和不同显卡型号仍需要实机测试。
 - 本轮 Windows 验证为依赖导入和 Qt 离屏功能测试，没有在 Windows 上下载鸟类模型做完整识别，也没有重复真实 RAW 样本解码；此前 RAW / 完整 AI 验证在 macOS CPU 上完成。
 - 默认启动脚本自动安装 AI 依赖；首次识别另行下载模型。源码包不包含 Python、环境或模型权重。
+
+## 2026-10-28 Apple Silicon 自动安装检查
+
+- 本机 macOS 26.3 / arm64、Python 3.12.14；通过 macOS 启动脚本实际创建独立环境并安装完整依赖，未使用 system-site-packages。
+- 修正 Finder 启动时 Homebrew PATH 缺失、忽略显式解释器路径、Rosetta/Intel Python 误选，以及非交互失败后等待输入的问题。Git 仓库中 macOS 启动脚本设置为可执行。
+- 发现本机 Qt 6.12 会将隐藏 .venv 路径下的插件标记为隐藏，从而无法创建 QApplication。Mac 默认环境改为非隐藏 venv-macos；旧 .venv 保留，不删除。安装自检新增离屏 QApplication 初始化，防止仅导入模块就误判安装成功。
+- 新环境实际 Qt 窗口初始化成功，真实 Canon 40D sRAW 预览 1936×1288、完整解码 1944×1296 成功。25 项核心/Qt/安装逻辑测试全部通过（2.08s）。
+- 安装版本：PySide6 Essentials 6.12.0、rawpy 0.27.1、torch 2.15.0、torchvision 0.29.2、transformers 4.57.6、ultralytics 8.4.191。pip check 无冲突。
+- torch.backends.mps.is_built() 为 True，is_available() 为 False：确认安装了支持 MPS 的 arm64 包，但当前执行环境未提供可用 MPS，不能宣称 Apple GPU 实际推理已通过。
+- macOS 依赖自动安装仍以已有兼容 Python 为前提，不自动下载 Python 安装器。建议使用原生 arm64 Python 3.11/3.12；当前下载的 torch wheel 要求 macOS 14 及以上。

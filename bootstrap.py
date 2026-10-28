@@ -4,6 +4,7 @@ import hashlib
 import json
 from contextlib import contextmanager
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,10 +15,25 @@ ROOT = Path(__file__).resolve().parent
 MIN_VERSION = (3, 10)
 
 
+def requires_arm64():
+    if sys.platform != 'darwin':
+        return False
+    if platform.machine() == 'arm64':
+        return True
+    try:
+        result = subprocess.run(['/usr/sbin/sysctl', '-n', 'hw.optional.arm64'],
+                                capture_output=True, text=True, timeout=5)
+        return result.returncode == 0 and result.stdout.strip() == '1'
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def supported(executable):
+    arm = requires_arm64()
     try:
         return subprocess.run([str(executable), '-c',
-            'import sys,struct; sys.exit(0 if (3,10) <= sys.version_info[:2] < (3,13) and struct.calcsize("P")==8 else 1)'],
+            'import sys,struct,platform; sys.exit(0 if (3,10) <= sys.version_info[:2] < (3,13) '
+            'and struct.calcsize("P")==8 and (' + repr(not arm) + ' or platform.machine()=="arm64") else 1)'],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -28,7 +44,7 @@ def find_python():
     if override:
         if supported(override):
             return override
-        raise RuntimeError('BIRDCULL_PYTHON must point to Python 3.10 or newer (64-bit, up to 3.12).')
+        raise RuntimeError('BIRDCULL_PYTHON must point to Python 3.10 or newer (64-bit, up to 3.12; native arm64 on Apple Silicon).')
     candidates = [sys.executable]
     for name in ('python3.12', 'python3.11', 'python3.10', 'python3', 'python'):
         executable = shutil.which(name)
@@ -52,7 +68,7 @@ def find_python():
             return executable
     raise RuntimeError('Python 3.10+ is required. Please install Python 3.12 (64-bit) from '
                        'https://www.python.org/downloads/ and run this launcher again. '
-                       'macOS system Python 3.9 is not supported.')
+                       'Apple Silicon requires native arm64 Python; macOS system Python 3.9 is not supported.')
 
 
 @contextmanager
@@ -85,6 +101,10 @@ def installation_lock(env):
 
 
 def select_accelerator(requested):
+    if sys.platform == 'darwin':
+        if requested != 'auto':
+            raise RuntimeError('On macOS use --accelerator auto: the native PyPI build supports MPS and CPU; CUDA/CPU wheel indexes are Windows options.')
+        return 'native'
     if requested != 'auto':
         return requested
     if sys.platform != 'win32':
@@ -115,6 +135,7 @@ def install_dependencies(python, env, base_only, accelerator):
         imports += '; assert torch.version.cuda is not None, "CUDA wheel missing"'
     elif selected == 'cpu':
         imports += '; assert torch.version.cuda is None, "Expected CPU wheel"'
+    imports += "; from PySide6.QtWidgets import QApplication; _qt_check = QApplication(['BirdCull-install-check', '-platform', 'offscreen'])"
     current = {}
     if stamp.exists():
         try: current = json.loads(stamp.read_text('utf-8'))
@@ -152,7 +173,10 @@ def install_dependencies(python, env, base_only, accelerator):
 
 
 def prepare_environment(base_only=False, accelerator="auto"):
-    env = Path(os.environ.get("BIRDCULL_ENV_DIR", ROOT / ".venv"))
+    # Qt on macOS can classify plugins beneath a dot-directory as hidden.
+    # Keep the default runtime in a visible directory so Qt discovers its plugins.
+    default_env = ROOT / ("venv-macos" if sys.platform == "darwin" else ".venv")
+    env = Path(os.environ.get("BIRDCULL_ENV_DIR", default_env))
     python = env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
     with installation_lock(env):
         if not supported(python):

@@ -7,3 +7,7 @@ dist/
 *.pt
 .venv.backup-*/
 *.install.lock
+
+.setup-logs/
+venv-macos/
+venv-macos.backup-*/

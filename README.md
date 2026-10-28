@@ -25,15 +25,25 @@ Windows 优先、macOS 共用的原生桌面工具。当前交付是可运行的
 
 ### macOS
 
-先安装 arm64 Python 3.11/3.12，再运行 `启动-macOS.command`，默认自动安装包含 AI 的依赖；仅需基础功能可运行 `python3 bootstrap.py --base-only`。也可手动安装：
+先安装原生 arm64 Python 3.11/3.12，再双击 `启动-macOS.command`。脚本会查找 Homebrew / python.org 的解释器，拒绝 Apple Silicon 上的 Intel/Rosetta Python，自动安装界面、RAW 和 AI 依赖；不修改系统 Python。macOS 当前不会自动安装 Python 本身；缺少兼容解释器时会给出提示。
+
+在项目目录运行以下命令，可只安装依赖或使用基础模式：
+```bash
+zsh 启动-macOS.command --install-only
+zsh 启动-macOS.command --base-only
+```
+
+依赖保存在项目 `venv-macos`（避免 Qt 将隐藏目录下的插件过滤），日志在 `.setup-logs`。指定解释器可用 `BIRDCULL_PYTHON=/path/to/python3.12 zsh 启动-macOS.command`。Finder 无法直接执行时可使用上述终端命令。Mac 使用 PyPI 原生 PyTorch，自动选择 MPS / CPU；`--accelerator cpu/cuda` 为 Windows 安装选项，Mac 使用默认 auto。
+
+也可手动安装：
 
 macOS（Apple Silicon 使用 arm64 Python）：
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip setuptools wheel
-.venv/bin/python -m pip install .
-.venv/bin/python -m birdcull
+python3 -m venv venv-macos
+venv-macos/bin/python -m pip install --upgrade pip setuptools wheel
+venv-macos/bin/python -m pip install .
+venv-macos/bin/python -m birdcull
 ```
 
 也可直接把目录作为启动参数：`python -m birdcull /path/to/photos`。不安装 AI 依赖也可浏览、分组、评分和标记照片。
