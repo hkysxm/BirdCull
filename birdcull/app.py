@@ -163,7 +163,7 @@ class Settings(QDialog):
         form.addRow('场景差异阈值（越小越严格）', self.distance)
         form.addRow('检测模型路径 / 名称', self.detector)
         form.addRow('鸟种模型目录 / Hugging Face ID', self.classifier)
-        note = QLabel('使用默认模型需先安装 AI 依赖；首次分析会下载模型。\n照片仅在本机处理。GPU 自动选择 CUDA → MPS → CPU。\nMerlin 尚未接入；默认模型不覆盖所有鸟种。')
+        note = QLabel('启动脚本默认安装 AI 依赖；首次分析会下载模型。\n照片仅在本机处理。GPU 自动选择 CUDA → MPS → CPU。\nMerlin 尚未接入；默认模型不覆盖所有鸟种。')
         note.setWordWrap(True); form.addRow(note)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept); buttons.rejected.connect(self.reject)
@@ -505,7 +505,7 @@ class Window(QMainWindow):
     def analyze(self):
         if not self.photos: return
         targets = self.selected_photos() if len(self.selected_photos()) > 1 else self.visible_photos()
-        result = QMessageBox.question(self, '本地识别', f'分析当前视图 / 多选的 {len(targets)} 张照片。\n首次使用将下载检测和鸟种模型；照片不会上传。\n请先安装 AI 依赖。继续？')
+        result = QMessageBox.question(self, '本地识别', f'分析当前视图 / 多选的 {len(targets)} 张照片。\n首次使用将下载检测和鸟种模型；照片不会上传。\n基础模式用户需重新运行默认启动脚本安装 AI 依赖。继续？')
         if result != QMessageBox.StandardButton.Yes: return
         def work(progress):
             os.environ.setdefault('HF_HOME', str(self.library.cache / 'huggingface'))

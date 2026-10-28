@@ -1,9 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-py -3 bootstrap.py %*
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0windows-bootstrap.ps1" %*
 if errorlevel 1 (
-  echo Startup failed. Please see the error above and install Python 3.12 x64 if required.
-  pause
+  echo.
+  echo Setup failed. See the diagnostic log path above. Press any key to close.
+  pause >nul
   exit /b 1
 )

@@ -1,0 +1,37 @@
+name: Windows installation check
+on:
+  push:
+    branches: [main]
+    paths: ['bootstrap.py', 'windows-bootstrap.ps1', 'birdcull/**', 'tests/**', 'pyproject.toml', '.github/workflows/windows-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install private Python and base dependencies
+        run: ./windows-bootstrap.ps1 -ForceManagedPython -InstallOnly -BaseOnly
+      - name: Install full AI dependencies with CPU fallback
+        run: ./windows-bootstrap.ps1 -InstallOnly
+      - name: Check cached second start
+        run: ./windows-bootstrap.ps1 -InstallOnly
+      - name: Test core and Qt workflows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $python = Join-Path $env:LOCALAPPDATA 'BirdCull\venv\Scripts\python.exe'
+          & $python -m pip install pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pytest -q
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-install-logs
+          path: ~/AppData/Local/BirdCull/logs/

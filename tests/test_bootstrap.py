@@ -26,3 +26,54 @@ def test_explicit_unsupported_python_reports_clear_error(monkeypatch):
     monkeypatch.setattr(bootstrap, 'supported', lambda executable: False)
     with pytest.raises(RuntimeError, match='Python 3.10 or newer'):
         bootstrap.find_python()
+
+
+@pytest.mark.parametrize('driver, expected', [('570.65', 'cuda'), ('580.88', 'cuda'), ('566.36', 'cpu'), ('', 'cpu')])
+def test_windows_driver_selection(monkeypatch, driver, expected):
+    from types import SimpleNamespace
+    monkeypatch.setattr(bootstrap.sys, 'platform', 'win32')
+    monkeypatch.setattr(bootstrap.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stdout=driver))
+    assert bootstrap.select_accelerator('auto') == expected
+
+
+def test_missing_nvidia_driver_uses_cpu(monkeypatch):
+    monkeypatch.setattr(bootstrap.sys, 'platform', 'win32')
+    def missing(*a, **k): raise FileNotFoundError()
+    monkeypatch.setattr(bootstrap.subprocess, 'run', missing)
+    assert bootstrap.select_accelerator('auto') == 'cpu'
+    assert bootstrap.select_accelerator('cuda') == 'cuda'
+
+
+def test_external_environment_backup_stays_beside_environment(tmp_path, monkeypatch):
+    env = tmp_path / 'user data' / 'venv'; env.mkdir(parents=True)
+    (env / 'keep').write_text('old')
+    monkeypatch.setenv('BIRDCULL_ENV_DIR', str(env))
+    monkeypatch.setattr(bootstrap, 'supported', lambda p: False)
+    monkeypatch.setattr(bootstrap, 'find_python', lambda: 'python')
+    monkeypatch.setattr(bootstrap.subprocess, 'run', lambda *a, **k: None)
+    monkeypatch.setattr(bootstrap, 'install_dependencies', lambda *a: None)
+    bootstrap.prepare_environment()
+    assert next(env.parent.glob('venv.backup-*')).joinpath('keep').read_text() == 'old'
+
+
+def test_install_cache_repairs_missing_imports(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    (tmp_path / 'pyproject.toml').write_text('requirements')
+    (tmp_path / 'bootstrap.py').write_text('bootstrap')
+    env = tmp_path / 'env'; env.mkdir()
+    monkeypatch.setattr(bootstrap, 'ROOT', tmp_path)
+    calls = []
+    broken = False
+    def run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=int(broken and '-c' in args), stdout='')
+    monkeypatch.setattr(bootstrap.subprocess, 'run', run)
+    bootstrap.install_dependencies('python', env, True, 'auto')
+    assert any('install' in c for c in calls)
+    calls.clear()
+    bootstrap.install_dependencies('python', env, True, 'auto')
+    assert len(calls) == 1
+    broken = True
+    calls.clear()
+    bootstrap.install_dependencies('python', env, True, 'auto')
+    assert any('install' in c for c in calls)

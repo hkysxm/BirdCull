@@ -4,16 +4,28 @@ Windows 优先、macOS 共用的原生桌面工具。当前交付是可运行的
 
 ## 启动
 
-安装 **Python 3.11 或 3.12（64 位）**。Windows 装好 Python 3.12 后可双击 `启动-Windows.cmd`；macOS 可运行 `启动-macOS.command`。首次启动会检查 Python 版本、升级虚拟环境中的 pip 并安装基础依赖。不支持的旧 `.venv` 会改名为 `.venv.backup-*` 保留。也可以在本目录打开终端：
+### Windows 10/11 x64：双击启动
 
-Windows PowerShell：
+下载并解压源码后，双击 `启动-Windows.cmd`。首次启动自动：
+1. 寻找 64 位 Python 3.10–3.12；没有时从 python.org 下载带签名的 Python 3.12.10，校验签名后安装到当前用户目录，无需管理员权限。
+2. 创建隔离环境，升级 pip，安装界面、RAW 解码和完整 AI 依赖。
+3. 检测 NVIDIA 驱动；满足 CUDA 12.8 的 Windows 驱动要求（570.65 及以上）时安装官方 CUDA wheel，否则安装 CPU 版本。
+4. 校验依赖后打开界面；后续启动复用环境。源码或依赖配置变化、导入检查失败时重新安装。
 
+首次安装需要联网，AI/CUDA 依赖可能下载数 GB，请等待控制台完成。不会自动安装显卡驱动；CUDA 安装后仍不可用时会明确报错，可更新驱动或选择 CPU。Windows ARM64 暂不支持。
+
+在项目目录打开 PowerShell，也可选择：
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python -m pip install --upgrade pip setuptools wheel
-.\.venv\Scripts\python -m pip install .
-.\.venv\Scripts\python -m birdcull
+.\启动-Windows.cmd -InstallOnly
+.\启动-Windows.cmd -Accelerator cpu
+.\启动-Windows.cmd -BaseOnly
 ```
+
+默认环境为 `%LOCALAPPDATA%\BirdCull\venv`，私有 Python 为同目录的 `Python312`，安装日志在 `logs`。可用环境变量 `BIRDCULL_ENV_DIR` 指定环境路径、`BIRDCULL_PYTHON` 指定兼容解释器。失败后再次运行会重试；不兼容环境改名备份。安装不会修改系统 PATH。模型在首次点击“识别鸟类”时下载，之后缓存复用。
+
+### macOS
+
+先安装 arm64 Python 3.11/3.12，再运行 `启动-macOS.command`，默认自动安装包含 AI 的依赖；仅需基础功能可运行 `python3 bootstrap.py --base-only`。也可手动安装：
 
 macOS（Apple Silicon 使用 arm64 Python）：
 
@@ -39,15 +51,9 @@ python3 -m venv .venv
 
 ## 本地鸟类识别 / GPU
 
-在虚拟环境中安装：
+默认启动脚本已经安装 AI 依赖。基础模式用户重新运行默认脚本即可补齐；手动安装时在虚拟环境中运行 `python -m pip install ".[ai]"`。
 
-```bash
-python -m pip install -e '.[ai]'
-```
-
-Windows PowerShell 中用 `python -m pip install -e ".[ai]"`；确保这里的 python 是 `.venv` 中的解释器。
-
-- RTX：需 NVIDIA 驱动和支持 CUDA 的 PyTorch。按 [PyTorch 官方安装器](https://pytorch.org/get-started/locally/) 选择与你的驱动匹配的 CUDA wheel；仅安装 CPU wheel 无法使用 RTX。
+- RTX：Windows 脚本自动选择 CPU / CUDA 12.8 wheel。驱动门槛依据 [NVIDIA CUDA 12.8 文档](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/index.html)，wheel 来源为 [PyTorch 官方索引](https://download.pytorch.org/whl/cu128/torch/)。实际 GPU 运算仍需目标显卡验收。
 - Apple Silicon：自动使用 [PyTorch MPS](https://docs.pytorch.org/docs/stable/notes/mps.html)。不支持时自动选择 CPU；如果已选择的 GPU 在具体运算上报错，界面报告错误，不会假装完成。
 - 优先顺序 CUDA → MPS → CPU。设备名称显示在识别结果中。
 - 默认 [Ultralytics YOLO11n](https://docs.ultralytics.com/modes/predict/) 检测鸟类（含全图与重叠分块）；默认 [dima806 鸟种分类模型](https://huggingface.co/dima806/bird_species_image_detection) 对每个鸟框分类。首次分析需联网下载模型，之后缓存复用。照片不上传。
