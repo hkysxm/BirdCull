@@ -4,13 +4,14 @@ Windows 优先、macOS 共用的原生桌面工具。当前交付是可运行的
 
 ## 启动
 
-安装 **Python 3.11 或 3.12（64 位）**。Windows 装好 Python 3.12 后可双击 `启动-Windows.cmd`；macOS 可运行 `启动-macOS.command`。首次启动会自动安装基础依赖。也可以在本目录打开终端：
+安装 **Python 3.11 或 3.12（64 位）**。Windows 装好 Python 3.12 后可双击 `启动-Windows.cmd`；macOS 可运行 `启动-macOS.command`。首次启动会检查 Python 版本、升级虚拟环境中的 pip 并安装基础依赖。不支持的旧 `.venv` 会改名为 `.venv.backup-*` 保留。也可以在本目录打开终端：
 
 Windows PowerShell：
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python -m pip install -e .
+.\.venv\Scripts\python -m pip install --upgrade pip setuptools wheel
+.\.venv\Scripts\python -m pip install .
 .\.venv\Scripts\python -m birdcull
 ```
 
@@ -18,7 +19,8 @@ macOS（Apple Silicon 使用 arm64 Python）：
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -e .
+.venv/bin/python -m pip install --upgrade pip setuptools wheel
+.venv/bin/python -m pip install .
 .venv/bin/python -m birdcull
 ```
 
@@ -86,3 +88,13 @@ python -m PyInstaller --noconfirm --windowed --name BirdCull --collect-all rawpy
 输出在 `dist/BirdCull/`。AI 模式打包还需收集 torch、ultralytics、transformers 等依赖并验证目标 GPU；当前推荐使用虚拟环境安装 AI，而不是声称已有经过验证的 AI 单文件安装包。
 
 项目使用到的 Qt、RAW 解码、检测模型和分类权重有各自许可证。特别是 Ultralytics 使用 AGPL/商业许可，商用分发前需按实际使用方式处理依赖许可。
+
+## 旧版 pip 安装报错
+
+出现 `setup.py or setup.cfg not found` / `editable mode` 时，通常使用了不支持 PEP 660 的旧 pip。先检查 `python --version`：本项目至少需要 Python 3.10，推荐 3.12，macOS 自带的 Python 3.9 不适用。新版启动脚本会在安装前检查版本并使用普通安装。不要只升级系统 Python 3.9 的 pip。
+
+若 Python 3.12 不在 PATH 中，可指定解释器再启动：
+
+```bash
+BIRDCULL_PYTHON=/path/to/python3.12 python3 bootstrap.py
+```

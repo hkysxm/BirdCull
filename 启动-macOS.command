@@ -1,10 +1,9 @@
 #!/bin/zsh
-set -e
-cd "$(dirname "$0")"
-if [[ ! -x .venv/bin/python ]]; then
-  python3 -m venv .venv
+cd "$(dirname "$0")" || exit 1
+python3 bootstrap.py "$@"
+result=$?
+if (( result != 0 )); then
+  echo '\n启动未完成，请查看上方提示。按回车退出。'
+  read -r reply
 fi
-if ! .venv/bin/python -c 'import birdcull, PySide6, rawpy' 2>/dev/null; then
-  .venv/bin/python -m pip install -e .
-fi
-.venv/bin/python -m birdcull
+exit "$result"
