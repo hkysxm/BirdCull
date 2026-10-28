@@ -53,3 +53,5 @@
 - 安装版本：PySide6 Essentials 6.12.0、rawpy 0.27.1、torch 2.15.0、torchvision 0.29.2、transformers 4.57.6、ultralytics 8.4.191。pip check 无冲突。
 - torch.backends.mps.is_built() 为 True，is_available() 为 False：确认安装了支持 MPS 的 arm64 包，但当前执行环境未提供可用 MPS，不能宣称 Apple GPU 实际推理已通过。
 - macOS 依赖自动安装仍以已有兼容 Python 为前提，不自动下载 Python 安装器。建议使用原生 arm64 Python 3.11/3.12；当前下载的 torch wheel 要求 macOS 14 及以上。
+- 最终启动脚本再次安装校验成功；随后重复运行显示 Dependencies ready (native)，未重新安装依赖。
+- 共享启动代码更新后的 Windows 自动安装与 Qt 回归也已通过：[运行记录](https://github.com/hkysxm/BirdCull/actions/runs/40718100624)。
