@@ -61,3 +61,60 @@ def test_reimport_changed_file_and_extend_manual_group(tmp_path):
     assert len(window.photos)==2
     assert next(p.signature for p in window.photos if Path(p.path).name=='a.jpg')!=old_sig
     window.close()
+
+
+def test_import_some_files_and_analyze_exactly_one(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    app=QApplication.instance() or QApplication([])
+    paths=[]
+    for n in range(3):
+        p=tmp_path/f'{n}.jpg';Image.new('RGB',(400,300),'green').save(p);paths.append(p)
+    window=Window(tmp_path/'cache');window.import_paths([paths[0],paths[2]])
+    wait(app,window)
+    assert {p.path for p in window.photos}=={str(paths[0]),str(paths[2])}
+    called=[]
+    class Engine:
+        device='fake'
+        def analyze(self, photo): called.append(photo.path)
+    window.engine=Engine()
+    monkeypatch.setattr(QMessageBox,'question',lambda *a:QMessageBox.StandardButton.Yes)
+    window.film.setCurrentRow(0)
+    selected=window.current.path
+    window.analyze();wait(app,window)
+    assert called==[selected]
+    called.clear();window.analyze('visible');wait(app,window)
+    assert set(called)=={str(paths[0]),str(paths[2])}
+    window.close()
+
+
+def test_wheel_anchor_survives_preview_to_full_decode(tmp_path):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    app=QApplication.instance() or QApplication([])
+    p=tmp_path/'large.jpg';Image.new('RGB',(4200,2800),'green').save(p)
+    window=Window(tmp_path/'cache');window.show();window.import_paths([p]);wait(app,window)
+    viewer=window.viewer
+    pos=QPoint(viewer.viewport().width()*3//4,viewer.viewport().height()//3)
+    before=viewer.mapToScene(pos)
+    u,v=before.x()/viewer.pixmap.pixmap().width(),before.y()/viewer.pixmap.pixmap().height()
+    def wheel():
+        event=QWheelEvent(QPointF(pos),QPointF(viewer.viewport().mapToGlobal(pos)),QPoint(),QPoint(0,120),
+            Qt.MouseButton.NoButton,Qt.KeyboardModifier.NoModifier,Qt.ScrollPhase.NoScrollPhase,False)
+        viewer.wheelEvent(event);app.processEvents()
+    wheel();wait(app,window)
+    after=viewer.mapFromScene(QPointF(u*4200,v*2800))
+    assert (after-pos).manhattanLength()<=3
+    before=viewer.mapToScene(pos)
+    wheel()
+    assert (viewer.mapFromScene(before)-pos).manhattanLength()<=3
+    window.close()
+
+
+def test_location_saved_without_modifying_photo(tmp_path):
+    app=QApplication.instance() or QApplication([])
+    p=tmp_path/'bird.jpg';Image.new('RGB',(100,100)).save(p);before=p.read_bytes()
+    w=Window(tmp_path/'cache');w.location={'region':'中国香港','place':'米埔'};w.import_paths([p]);wait(app,w)
+    assert w.current.location==w.location
+    w.location={'region':'中国大陆','place':'深圳'};w.apply_location()
+    assert w.library.import_one(p).location==w.location and p.read_bytes()==before
+    w.close()

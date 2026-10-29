@@ -88,3 +88,76 @@ def test_no_detection_clears_stale_subject_score(tmp_path):
     engine.predict_boxes=lambda image: []
     engine.analyze(p)
     assert not p.birds and p.score<99 and '整图' in p.score_source
+
+
+def test_selected_import_never_copies_original(tmp_path):
+    import hashlib
+    source = tmp_path/'照片 原片'; source.mkdir()
+    path = source/'bird.jpg'; Image.new('RGB',(200,100),'red').save(path)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    cache = tmp_path/'cache'; photo = Library(cache).import_one(path)
+    assert photo.path == str(path.resolve())
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    assert photo.score == 0 and '待识别' in photo.score_source
+    assert {p.name for p in cache.iterdir()} == {'catalog.sqlite3', photo.signature+'.jpg'}
+
+
+def test_subject_focus_ignores_sharp_background():
+    from birdcull.core import subject_quality
+    rng = np.random.default_rng(4)
+    background = rng.integers(20,230,(300,300,3),dtype=np.uint8)
+    bird = Image.fromarray(rng.integers(20,230,(140,140,3),dtype=np.uint8))
+    sharp = Image.fromarray(background.copy()); sharp.paste(bird,(80,80))
+    blurred = Image.fromarray(background.copy()); blurred.paste(bird.filter(ImageFilter.GaussianBlur(4)),(80,80))
+    polygon = [(85,85),(215,85),(215,215),(85,215)]
+    assert subject_quality(sharp,polygon)[2] > subject_quality(blurred,polygon)[2] + 30
+    changed_bg = Image.new('RGB',(300,300),'black'); changed_bg.paste(bird,(80,80))
+    assert abs(subject_quality(sharp,polygon)[2]-subject_quality(changed_bg,polygon)[2]) < .1
+
+
+def test_tiny_and_nested_tile_detections_filtered():
+    from birdcull.inference import filter_boxes
+    boxes = [
+        {'box':[100,100,500,500],'confidence':.8},
+        {'box':[200,200,220,220],'confidence':.99},  # contained fragment
+        {'box':[800,800,804,804],'confidence':.9},  # anomalous tiny box
+        {'box':[600,100,700,200],'confidence':.7},  # separate real small bird
+        {'box':[float('nan'),1,10,10],'confidence':.8}]
+    result = filter_boxes(boxes,(1000,1000))
+    assert [x['box'] for x in result] == [[100,100,500,500],[600,100,700,200]]
+
+
+def test_bilingual_names_no_invented_translation():
+    from birdcull.names import bilingual
+    assert bilingual('HOUSE SPARROW')['name_zh'] == '家麻雀'
+    assert bilingual('MANDRIN DUCK')['name_zh']
+    assert bilingual('NOT A REAL SPECIES')['name_zh'] == ''
+
+
+def test_unsupported_raw_embedded_jpeg_is_explicit(tmp_path, monkeypatch):
+    import rawpy, exifread, io
+    from types import SimpleNamespace
+    from birdcull.core import read_image
+    buffer = io.BytesIO();Image.new('RGB',(100,60),'red').save(buffer,format='JPEG')
+    jpeg = buffer.getvalue()
+    path = tmp_path/'unsupported.ARW';path.write_bytes(b'0'*16+jpeg);original=path.read_bytes()
+    def unsupported(*args):raise rawpy.LibRawFileUnsupportedError('unsupported')
+    monkeypatch.setattr(rawpy,'imread',unsupported)
+    monkeypatch.setattr(exifread,'process_file',lambda *a,**k:{
+        'Image JPEGInterchangeFormat':SimpleNamespace(values=[16]),
+        'Image JPEGInterchangeFormatLength':SimpleNamespace(values=[len(jpeg)])})
+    im=read_image(path,full=True)
+    assert im.size==(100,60) and '内嵌 JPEG' in im.info['decode_source']
+    assert path.read_bytes()==original
+    im.close()
+
+
+def test_invalid_raw_jpeg_offsets_fail_safely(tmp_path, monkeypatch):
+    import exifread, pytest
+    from types import SimpleNamespace
+    from birdcull.core import embedded_preview
+    path=tmp_path/'bad.ARW';path.write_bytes(b'not a valid raw')
+    monkeypatch.setattr(exifread,'process_file',lambda *a,**k:{
+        'Image JPEGInterchangeFormat':SimpleNamespace(values=[-1]),
+        'Image JPEGInterchangeFormatLength':SimpleNamespace(values=[100000000])})
+    with pytest.raises(RuntimeError,match='没有可读'):embedded_preview(path)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -8,15 +9,15 @@ from datetime import datetime
 
 from PIL import Image
 from PIL.ImageQt import ImageQt
-from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QSize, QRectF, QStandardPaths, QTimer
+from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QSize, QRectF, QStandardPaths, QTimer, QPointF, QPoint
 from PySide6.QtGui import QAction, QKeySequence, QPixmap, QColor, QPen, QShortcut, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QListWidget, QListWidgetItem, QSplitter, QGraphicsView,
     QGraphicsScene, QAbstractItemView, QLineEdit, QProgressBar, QDialog, QFormLayout,
-    QSpinBox, QDoubleSpinBox, QDialogButtonBox, QCheckBox)
+    QSpinBox, QDoubleSpinBox, QDialogButtonBox, QCheckBox, QComboBox)
 
-from .core import Library, Photo, discover, group_photos, read_image, trash_photos, signature
+from .core import Library, Photo, discover, group_photos, read_image, trash_photos, signature, SUPPORTED
 
 STYLE = '''
 QWidget { background: #14191c; color: #dce3e6; font-size: 13px; }
@@ -72,12 +73,15 @@ class Viewer(QGraphicsView):
         super().__init__()
         self.setScene(QGraphicsScene(self))
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.pixmap = None
         self.photo = None
         self.full = False
         self.fitted = True
+        self.zoom_anchor = None
 
     def show_image(self, image, photo, full=False):
         self.scene().clear()
@@ -102,19 +106,37 @@ class Viewer(QGraphicsView):
     def fit(self):
         self.fitted = True
         if self.pixmap:
+            self.scene().setSceneRect(self.pixmap.boundingRect())
             self.fitInView(self.pixmap.boundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
             self.zoom_changed.emit('适应窗口')
+
+    def apply_zoom(self, factor, pos=None, point=None):
+        pos = pos if pos is not None else self.viewport().rect().center()
+        point = point if point is not None else self.mapToScene(pos)
+        self.fitted = False
+        rect = self.pixmap.boundingRect()
+        margin = max(rect.width(), rect.height(), self.viewport().width() / max(.03, factor))
+        self.scene().setSceneRect(rect.adjusted(-margin, -margin, margin, margin))
+        self.resetTransform()
+        scale = factor / self.devicePixelRatioF()
+        self.scale(scale, scale)
+        offset = self.viewport().rect().center() - pos
+        self.centerOn(point.x() + offset.x()/scale, point.y() + offset.y()/scale)
+        source = ('预览 · 解码中' if not self.full else
+                  self.photo.decode_source if self.photo and '内嵌' in self.photo.decode_source else '原图')
+        self.zoom_changed.emit(f'{factor * 100:.0f}% · {source}')
 
     def zoom(self, factor):
         if not self.pixmap:
             return
         if not self.full:
+            pos = self.viewport().rect().center()
+            point = self.mapToScene(pos)
+            size = self.pixmap.pixmap().size()
+            self.zoom_anchor = (point.x()/size.width(), point.y()/size.height(), pos.x(), pos.y(), None)
             self.needs_full.emit(factor)
             return
-        self.fitted = False
-        self.resetTransform()
-        self.scale(factor / self.devicePixelRatioF(), factor / self.devicePixelRatioF())
-        self.zoom_changed.emit(f'{factor * 100:.0f}% · 原图')
+        self.apply_zoom(factor)
 
     def focus_bird(self, bird):
         if not self.pixmap:
@@ -128,14 +150,21 @@ class Viewer(QGraphicsView):
     def wheelEvent(self, event):
         if not self.pixmap:
             return
-        if not self.full:
-            self.needs_full.emit(1.)
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if not delta:
+            event.ignore()
             return
-        self.fitted = False
+        pos = event.position().toPoint()
         scale = self.transform().m11() * self.devicePixelRatioF()
-        target = min(8., max(.03, scale * (1.2 if event.angleDelta().y() > 0 else 1/1.2)))
-        self.scale(target/scale, target/scale)
-        self.zoom_changed.emit(f'{target*100:.0f}% · 原图')
+        target = min(8., max(.03, scale * (1.2 if delta > 0 else 1/1.2)))
+        if not self.full:
+            point = self.mapToScene(pos)
+            size = self.pixmap.pixmap().size()
+            self.zoom_anchor = (point.x()/size.width(), point.y()/size.height(), pos.x(), pos.y(), size.width())
+            self.apply_zoom(target, pos)
+            self.needs_full.emit(target)
+        else:
+            self.apply_zoom(target, pos)
         event.accept()
 
     def mouseDoubleClickEvent(self, event):
@@ -159,10 +188,24 @@ class Settings(QDialog):
         self.distance.setSingleStep(.01); self.distance.setValue(parent.distance)
         self.detector = QLineEdit(parent.detector)
         self.classifier = QLineEdit(parent.classifier)
+        preset = QComboBox(); preset.addItems(['选择模型预设…', '快速：526 类（现有模型）', '扩展：BioCLIP 2（实验，约 1.7GB）'])
+        preset.currentIndexChanged.connect(lambda i: self.classifier.setText(
+            'imageomics/bioclip-2' if i == 2 else 'dima806/bird_species_image_detection') if i else None)
+        form.addRow('鸟种模型预设', preset)
         form.addRow('同机位最大间隔（分钟）', self.gap)
         form.addRow('场景差异阈值（越小越严格）', self.distance)
         form.addRow('检测模型路径 / 名称', self.detector)
         form.addRow('鸟种模型目录 / Hugging Face ID', self.classifier)
+        self.region = QComboBox()
+        self.region.addItems(['未指定', '中国大陆', '中国香港', '中国澳门', '中国台湾', '东亚', '东南亚', '南亚', '欧洲', '非洲', '北美洲', '南美洲', '大洋洲', '南极洲', '其他'])
+        self.region.setCurrentText(parent.location.get('region', '未指定'))
+        self.place = QLineEdit(parent.location.get('place', '')); self.place.setPlaceholderText('城市 / 保护区 / 经纬度')
+        self.min_area = QDoubleSpinBox(); self.min_area.setDecimals(3); self.min_area.setRange(.001, 5.)
+        self.min_area.setValue(parent.min_bird_area * 100); self.min_area.setSuffix('%')
+        form.addRow('拍摄地区（手动选择）', self.region)
+        form.addRow('拍摄地点', self.place)
+        form.addRow('最小鸟框占画面比例', self.min_area)
+        form.addRow(QLabel('地点仅记录于本地；目前不按地区排除鸟种，避免误排迁徙/迷鸟。'))
         note = QLabel('启动脚本默认安装 AI 依赖；首次分析会下载模型。\n照片仅在本机处理。GPU 自动选择 CUDA → MPS → CPU。\nMerlin 尚未接入；默认模型不覆盖所有鸟种。')
         note.setWordWrap(True); form.addRow(note)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -182,7 +225,17 @@ class Window(QMainWindow):
         self.pool = QThreadPool(self); self.pool.setMaxThreadCount(2)
         self.load_token = 0; self.full_pending = None
         self.gap, self.distance = 20, .09
-        self.detector, self.classifier = 'yolo11n.pt', 'dima806/bird_species_image_detection'
+        self.detector, self.classifier = 'yolo11s-seg.pt', 'dima806/bird_species_image_detection'
+        self.location = {'region': '未指定', 'place': ''}
+        self.min_bird_area = .0003
+        try:
+            config = json.loads((self.library.cache / 'preferences.json').read_text('utf-8'))
+            self.location = config.get('location', self.location)
+            self.detector = config.get('detector', self.detector)
+            self.classifier = config.get('classifier', self.classifier)
+            self.min_bird_area = float(config.get('min_bird_area', self.min_bird_area))
+        except (OSError, ValueError, TypeError):
+            pass
         self.engine = None
         base = QWidget(); self.setCentralWidget(base)
         outer = QVBoxLayout(base); outer.setContentsMargins(18, 14, 18, 8); outer.setSpacing(12)
@@ -192,7 +245,9 @@ class Window(QMainWindow):
         header.addStretch()
         self.settings_button = self.button('设置', self.settings, header)
         self.import_button = self.button('＋ 导入文件夹', self.import_folder, header, 'primary')
-        self.ai_button = self.button('识别鸟类', self.analyze, header)
+        self.import_files_button = self.button('＋ 选择照片', self.import_files, header)
+        self.ai_button = self.button('识别所选', self.analyze, header)
+        self.ai_all_button = self.button('识别当前视图', lambda: self.analyze('visible'), header)
         self.cancel_button = self.button('停止', self.cancel, header); self.cancel_button.hide()
         outer.addLayout(header)
         self.progress = QProgressBar(); self.progress.setTextVisible(False); self.progress.hide(); outer.addWidget(self.progress)
@@ -236,7 +291,12 @@ class Window(QMainWindow):
         self.info = QLabel('支持 RAW / JPEG / TIFF\n\n← → 切换照片\nP 保留 · X 待删除 · U 取消\nF 适应 · 1 / 2 原图倍率\n双击切换放大，左键拖动画面\nCtrl / ⌘ 多选后可合组')
         self.info.setWordWrap(True); self.info.setTextFormat(Qt.TextFormat.PlainText); rl.addWidget(self.info)
         label = QLabel('鸟主体 / 识别候选'); label.setObjectName('muted'); rl.addWidget(label)
-        self.bird_list = QListWidget(); self.bird_list.currentRowChanged.connect(self.focus_bird); rl.addWidget(self.bird_list, 1)
+        self.bird_list = QListWidget()
+        self.bird_list.setWordWrap(True); self.bird_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.bird_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.bird_list.currentRowChanged.connect(self.focus_bird); rl.addWidget(self.bird_list, 1)
+        self.remove_bird_button = self.button('删除所选误检鸟框', self.remove_bird, rl)
+        self.location_button = self.button('将设置中的地点应用到所选', self.apply_location, rl)
         self.auto_advance = QCheckBox('标记后自动下一张'); self.auto_advance.setChecked(True); rl.addWidget(self.auto_advance)
         self.keep_zoom = QCheckBox('切图保持倍率与位置'); self.keep_zoom.setChecked(True); rl.addWidget(self.keep_zoom)
         self.recycle_button = self.button('移入系统回收站', self.recycle, rl, 'danger'); self.recycle_button.hide()
@@ -276,7 +336,7 @@ class Window(QMainWindow):
 
     def set_busy(self, value):
         self.busy = value
-        for b in (self.import_button, self.ai_button, self.settings_button, self.regroup_button,
+        for b in (self.remove_bird_button, self.location_button, self.import_files_button, self.ai_all_button, self.import_button, self.ai_button, self.settings_button, self.regroup_button,
                   self.merge_button, self.split_button, self.recycle_button):
             b.setEnabled(not value)
         self.progress.setVisible(value); self.cancel_button.setVisible(value)
@@ -295,21 +355,40 @@ class Window(QMainWindow):
         if dialog.exec():
             self.gap, self.distance = dialog.gap.value(), dialog.distance.value()
             self.detector, self.classifier = dialog.detector.text().strip(), dialog.classifier.text().strip()
+            self.location = {'region': dialog.region.currentText(), 'place': dialog.place.text().strip()}
+            self.min_bird_area = dialog.min_area.value() / 100
+            (self.library.cache / 'preferences.json').write_text(json.dumps({
+                'location': self.location, 'detector': self.detector,
+                'classifier': self.classifier, 'min_bird_area': self.min_bird_area}, ensure_ascii=False), 'utf-8')
             self.engine = None
+
+    def import_files(self):
+        names, _ = QFileDialog.getOpenFileNames(self, '选择需要导入的照片（可多选）', '',
+            '照片 (' + ' '.join('*' + ext for ext in sorted(SUPPORTED)) + ')')
+        if names:
+            self.import_paths([Path(name) for name in names])
 
     def import_folder(self):
         folder = QFileDialog.getExistingDirectory(self, '选择照片文件夹')
         if folder: self.import_path(Path(folder))
 
     def import_path(self, root):
+        self.import_paths(root)
+
+    def import_paths(self, sources):
         existing = {p.path: p.signature for p in self.photos}
         def work(progress):
-            paths = list(discover(root)); added, errors = [], []
+            paths = list(discover(sources)) if isinstance(sources, Path) and sources.is_dir() else (
+                [sources] if isinstance(sources, Path) else list(sources))
+            paths = list(dict.fromkeys(Path(p).resolve() for p in paths if Path(p).suffix.lower() in SUPPORTED))
+            added, errors = [], []
             for n, path in enumerate(paths):
                 if self.cancelled: break
                 try:
                     if existing.get(str(path.resolve())) != signature(path):
-                        added.append(self.library.import_one(path))
+                        photo = self.library.import_one(path)
+                        if not photo.location: photo.location = dict(self.location)
+                        added.append(photo)
                 except Exception as exc: errors.append(f'{path.name}: {exc}')
                 progress.emit(n+1, len(paths), f'导入 {n+1}/{len(paths)} · {path.name}')
             return added, errors
@@ -419,7 +498,7 @@ class Window(QMainWindow):
             center = (point.x()/size.width(), point.y()/size.height())
         sig = item.data(Qt.ItemDataRole.UserRole)
         self.current = next(p for p in self.photos if p.signature == sig)
-        self.load_token += 1; self.full_pending = None
+        self.load_token += 1; self.full_pending = None; self.viewer.zoom_anchor = None
         with Image.open(self.current.preview) as im:
             self.viewer.show_image(im.convert('RGB'), self.current)
         self.update_info()
@@ -430,34 +509,64 @@ class Window(QMainWindow):
         if not p: return
         self.info.setText(f'{Path(p.path).name}\n\n{datetime.fromtimestamp(p.timestamp):%Y-%m-%d %H:%M:%S}\n{p.time_source}\n\n'
                           f'质量参考  {p.score:.1f} / 100\n锐度指标  {p.sharpness:.1f}\n曝光保留  {p.exposure:.1f}%\n{p.score_source}\n\n'
-                          f'{p.ai_status}\n\n{p.camera.replace("|", " ")}')
+                          f'{p.ai_status}\n{p.decode_source}\n拍摄地点：{p.location.get("region", "未指定")} {p.location.get("place", "")}\n\n{p.camera.replace("|", " ")}')
         self.bird_list.clear()
         for n, bird in enumerate(p.birds, 1):
-            text = f'{n}. {bird["species"]} · 质量 {bird["score"]:.1f}\n'
-            text += '\n'.join(f'{c["name"]}  {c["confidence"]:.0%}' for c in bird['candidates'])
+            text = f'{n}. {bird["species"]} · 主体分 {bird["score"]:.1f}\n{bird.get("focus_status", "待评估")}\n'
+            text += '\n'.join(f'{c["name"]}  {c["confidence"]:.0%} 候选分' for c in bird['candidates'])
             self.bird_list.addItem(text)
 
     def load_full(self, factor, center=None):
         if not self.current: return
         token = self.load_token; photo = self.current
+        anchor = self.viewer.zoom_anchor; self.viewer.zoom_anchor = None
         if self.full_pending and self.full_pending[0] == token:
-            self.full_pending = (token, factor, center); return
-        self.full_pending = (token, factor, center)
+            self.full_pending = (token, factor, center, anchor); return
+        self.full_pending = (token, factor, center, anchor)
         self.statusBar().showMessage('正在解码原始分辨率…')
         def done(image):
             if token == self.load_token:
                 target = self.full_pending[1] if self.full_pending else factor
                 focus = self.full_pending[2] if self.full_pending else center
-                self.viewer.show_image(image, photo, True); self.viewer.zoom(target)
-                if focus: self.viewer.centerOn(focus[0]*image.width, focus[1]*image.height)
+                pending_anchor = self.full_pending[3] if self.full_pending else anchor
+                self.viewer.show_image(image, photo, True)
+                if pending_anchor:
+                    u, v, px, py, preview_width = pending_anchor
+                    if preview_width:
+                        target *= preview_width / image.width
+                    self.viewer.apply_zoom(target, QPoint(px, py), QPointF(u*image.width, v*image.height))
+                else:
+                    self.viewer.zoom(target)
+                    if focus: self.viewer.centerOn(focus[0]*image.width, focus[1]*image.height)
                 self.full_pending = None
-                self.statusBar().showMessage(f'原图 {image.width} × {image.height} · 左键拖动 / 滚轮缩放')
+                self.statusBar().showMessage(f'{image.info.get("decode_source", "原图")} {image.width} × {image.height} · 左键拖动 / 滚轮缩放')
             image.close()
         self.run_job(lambda progress: read_image(Path(photo.path), full=True), done)
 
     def focus_bird(self, row):
         if self.current and 0 <= row < len(self.current.birds):
             self.viewer.focus_bird(self.current.birds[row])
+
+    def apply_location(self):
+        targets = self.selected_photos()
+        for photo in targets: photo.location = dict(self.location)
+        self.persist(targets); self.update_info()
+        self.statusBar().showMessage(f'已更新 {len(targets)} 张照片的拍摄地点')
+
+    def remove_bird(self):
+        if self.busy or not self.current: return
+        row = self.bird_list.currentRow()
+        if not 0 <= row < len(self.current.birds): return
+        p = self.current
+        del p.birds[row]
+        if p.birds:
+            weakest = min(p.birds, key=lambda b:b['score'])
+            p.sharpness, p.exposure, p.score = weakest['sharpness'], weakest['exposure'], weakest['score']
+        else:
+            p.sharpness = p.exposure = p.score = 0.
+            p.score_source = '无鸟主体（已人工移除误检）'
+        p.ai_status = f'人工复核 · {len(p.birds)} 只鸟'
+        self.persist([p]); self.refresh_groups()
 
     def selected_photos(self):
         ids = {i.data(Qt.ItemDataRole.UserRole) for i in self.film.selectedItems()}
@@ -502,24 +611,28 @@ class Window(QMainWindow):
         for p in self.selected_photos(): p.group = 'single-' + p.signature[:12]
         self.persist(); self.refresh_groups()
 
-    def analyze(self):
+    def analyze(self, scope="selected"):
         if not self.photos: return
-        targets = self.selected_photos() if len(self.selected_photos()) > 1 else self.visible_photos()
-        result = QMessageBox.question(self, '本地识别', f'分析当前视图 / 多选的 {len(targets)} 张照片。\n首次使用将下载检测和鸟种模型；照片不会上传。\n基础模式用户需重新运行默认启动脚本安装 AI 依赖。继续？')
+        targets = self.visible_photos() if scope == 'visible' else self.selected_photos()
+        if not targets:
+            self.statusBar().showMessage('请先选择要识别的照片')
+            return
+        result = QMessageBox.question(self, '本地识别', f'分析明确选择的 {len(targets)} 张照片。\n首次使用将下载检测和鸟种模型；BioCLIP 首次还需生成词表缓存，可能较慢。照片不会上传。\n基础模式用户需重新运行默认启动脚本安装 AI 依赖。继续？')
         if result != QMessageBox.StandardButton.Yes: return
         def work(progress):
             os.environ.setdefault('HF_HOME', str(self.library.cache / 'huggingface'))
             os.environ.setdefault('YOLO_CONFIG_DIR', str(self.library.cache / 'ultralytics'))
             from .inference import LocalBirdID
             detector = self.detector
-            if detector == 'yolo11n.pt':
+            if detector in ('yolo11n.pt', 'yolo11s-seg.pt', 'yolo11m-seg.pt'):
                 detector = str(self.library.cache / detector)
-            if self.engine is None: self.engine = LocalBirdID(detector, self.classifier)
+            if self.engine is None: self.engine = LocalBirdID(detector, self.classifier, min_area=self.min_bird_area, cache=self.library.cache / 'bioclip')
             results, errors = [], []
             for n, p in enumerate(targets):
                 if self.cancelled: break
                 copy = replace(p)
                 try:
+                    copy.location = dict(self.location)
                     self.engine.analyze(copy); results.append(copy)
                 except Exception as exc: errors.append(f'{Path(p.path).name}: {exc}')
                 progress.emit(n+1, len(targets), f'本地识别 {n+1}/{len(targets)} · {self.engine.device}')
@@ -530,7 +643,7 @@ class Window(QMainWindow):
             for p in self.photos:
                 if p.signature in index:
                     new = index[p.signature]
-                    p.birds, p.ai_status = new.birds, new.ai_status
+                    p.birds, p.ai_status, p.location, p.decode_source = new.birds, new.ai_status, new.location, new.decode_source
                     p.sharpness, p.exposure, p.score, p.score_source = new.sharpness, new.exposure, new.score, new.score_source
             self.persist(); self.refresh_groups()
             self.statusBar().showMessage(f'识别完成 {len(results)} 张，失败 {len(errors)} 张')

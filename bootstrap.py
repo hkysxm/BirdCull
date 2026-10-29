@@ -126,11 +126,11 @@ def install_dependencies(python, env, base_only, accelerator):
     # Include installation policy and project requirements so upgrades repair stale environments.
     fingerprint = hashlib.sha256((ROOT / 'pyproject.toml').read_bytes() +
                                  (ROOT / 'bootstrap.py').read_bytes() +
-                                 b''.join(p.read_bytes() for p in sorted((ROOT / 'birdcull').glob('*.py'))) + selected.encode()).hexdigest()
+                                 b''.join(p.read_bytes() for p in sorted((ROOT / 'birdcull').rglob('*')) if p.suffix in ('.py', '.json')) + selected.encode()).hexdigest()
     stamp = env / 'birdcull-install.json'
     imports = 'import PySide6, PIL, numpy, rawpy, exifread, send2trash'
     if not base_only:
-        imports += '; import torch, torchvision, ultralytics; from transformers import AutoImageProcessor, AutoModelForImageClassification'
+        imports += '; import torch, torchvision, ultralytics, open_clip; from transformers import AutoImageProcessor, AutoModelForImageClassification'
     if selected == 'cuda':
         imports += '; assert torch.version.cuda is not None, "CUDA wheel missing"'
     elif selected == 'cpu':
