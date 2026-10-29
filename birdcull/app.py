@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QGraphicsScene, QAbstractItemView, QLineEdit, QProgressBar, QDialog, QFormLayout,
     QSpinBox, QDoubleSpinBox, QDialogButtonBox, QCheckBox, QComboBox)
 
+from .cache import configured_cache, save_cache_location, relocate_cache
 from .core import Library, Photo, discover, group_photos, read_image, trash_photos, signature, SUPPORTED
 
 STYLE = '''
@@ -191,6 +192,18 @@ class Settings(QDialog):
         preset = QComboBox(); preset.addItems(['选择模型预设…', '快速：526 类（现有模型）', '扩展：BioCLIP 2（实验，约 1.7GB）'])
         preset.currentIndexChanged.connect(lambda i: self.classifier.setText(
             'imageomics/bioclip-2' if i == 2 else 'dima806/bird_species_image_detection') if i else None)
+        self.cache_path = QLineEdit(str(parent.library.cache))
+        cache_row = QHBoxLayout(); cache_row.addWidget(self.cache_path)
+        browse = QPushButton('选择…'); cache_row.addWidget(browse)
+        def choose_cache():
+            folder = QFileDialog.getExistingDirectory(self, '选择空的缓存目录', self.cache_path.text())
+            if folder: self.cache_path.setText(folder)
+        browse.clicked.connect(choose_cache)
+        self.migrate_cache = QCheckBox('迁移旧缓存（含预览、目录库、标记及应用内模型）；保留旧目录备份')
+        self.migrate_cache.setChecked(True)
+        form.addRow('缓存目录', cache_row)
+        form.addRow(self.migrate_cache)
+        form.addRow(QLabel('不迁移将使用空照片库。原始照片和 Python 依赖环境不会移动。'))
         form.addRow('鸟种模型预设', preset)
         form.addRow('同机位最大间隔（分钟）', self.gap)
         form.addRow('场景差异阈值（越小越严格）', self.distance)
@@ -218,8 +231,11 @@ class Window(QMainWindow):
         super().__init__()
         self.setWindowTitle('BirdCull · 鸟类摄影选片')
         self.resize(1450, 940)
-        cache = cache or Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)) / 'cache'
+        data_root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
+        self.cache_config = (Path(cache).parent if cache is not None else data_root) / 'cache-location.json'
+        cache = Path(cache).resolve() if cache is not None else configured_cache(self.cache_config, data_root / 'cache')
         self.library = Library(cache)
+        self.configure_model_cache()
         self.photos = []; self.current = None; self.mode = '@all'
         self.jobs = set(); self.busy = False; self.cancelled = False
         self.pool = QThreadPool(self); self.pool.setMaxThreadCount(2)
@@ -350,6 +366,47 @@ class Window(QMainWindow):
         self.full_pending = None
         QMessageBox.warning(self, '处理未完成', message)
 
+    def configure_model_cache(self):
+        os.environ['HF_HOME'] = str(self.library.cache / 'huggingface')
+        os.environ['YOLO_CONFIG_DIR'] = str(self.library.cache / 'ultralytics')
+
+    def change_cache(self, target, migrate=True):
+        target = Path(target).expanduser().resolve()
+        if target == self.library.cache.resolve(): return
+        if self.jobs:
+            self.error('请等待当前导入、预览或识别任务结束后再迁移缓存。'); return
+        self.library.save(self.photos)
+        active_ids = [p.signature for p in self.photos]
+        old_root = self.library.cache.resolve()
+        def work(progress):
+            destination = relocate_cache(old_root, target, migrate, progress.emit)
+            library = Library(destination)
+            save_cache_location(self.cache_config, destination)
+            return library
+        def done(library):
+            self.library = library
+            self.photos = [Photo(**library.records[sig]) for sig in active_ids if sig in library.records] if migrate else []
+            self.current = None; self.load_token += 1; self.full_pending = None
+            self.engine = None
+            for attr in ('detector', 'classifier'):
+                path = Path(getattr(self, attr))
+                if migrate and path.is_absolute() and path.resolve().is_relative_to(old_root):
+                    setattr(self, attr, str(target/path.resolve().relative_to(old_root)))
+            self.configure_model_cache()
+            self.save_preferences()
+            self.refresh_groups()
+            self.statusBar().showMessage(f'缓存已切换到 {target}；旧目录保留为备份')
+        self.setEnabled(False)
+        self.run_job(work, done, True)
+        # Migration holds an immutable snapshot; shortcuts cannot edit marks while copying.
+        job = next(job for job in self.jobs)
+        job.signals.finished.connect(lambda: self.setEnabled(True))
+
+    def save_preferences(self):
+        (self.library.cache / 'preferences.json').write_text(json.dumps({
+            'location': self.location, 'detector': self.detector,
+            'classifier': self.classifier, 'min_bird_area': self.min_bird_area}, ensure_ascii=False), 'utf-8')
+
     def settings(self):
         dialog = Settings(self)
         if dialog.exec():
@@ -357,10 +414,13 @@ class Window(QMainWindow):
             self.detector, self.classifier = dialog.detector.text().strip(), dialog.classifier.text().strip()
             self.location = {'region': dialog.region.currentText(), 'place': dialog.place.text().strip()}
             self.min_bird_area = dialog.min_area.value() / 100
-            (self.library.cache / 'preferences.json').write_text(json.dumps({
-                'location': self.location, 'detector': self.detector,
-                'classifier': self.classifier, 'min_bird_area': self.min_bird_area}, ensure_ascii=False), 'utf-8')
-            self.engine = None
+            try:
+                self.save_preferences()
+                self.engine = None
+                if not dialog.cache_path.text().strip(): raise ValueError('缓存路径不能为空')
+                self.change_cache(dialog.cache_path.text().strip(), dialog.migrate_cache.isChecked())
+            except (OSError, ValueError) as exc:
+                self.error(str(exc))
 
     def import_files(self):
         names, _ = QFileDialog.getOpenFileNames(self, '选择需要导入的照片（可多选）', '',
@@ -620,8 +680,7 @@ class Window(QMainWindow):
         result = QMessageBox.question(self, '本地识别', f'分析明确选择的 {len(targets)} 张照片。\n首次使用将下载检测和鸟种模型；BioCLIP 首次还需生成词表缓存，可能较慢。照片不会上传。\n基础模式用户需重新运行默认启动脚本安装 AI 依赖。继续？')
         if result != QMessageBox.StandardButton.Yes: return
         def work(progress):
-            os.environ.setdefault('HF_HOME', str(self.library.cache / 'huggingface'))
-            os.environ.setdefault('YOLO_CONFIG_DIR', str(self.library.cache / 'ultralytics'))
+            self.configure_model_cache()
             from .inference import LocalBirdID
             detector = self.detector
             if detector in ('yolo11n.pt', 'yolo11s-seg.pt', 'yolo11m-seg.pt'):

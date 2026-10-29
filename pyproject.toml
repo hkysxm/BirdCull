@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "birdcull"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local RAW bird photography culling for Windows and macOS"
 requires-python = ">=3.10"
 dependencies = ["PySide6-Essentials>=6.7,<7", "Pillow>=10", "numpy>=1.26,<3", "rawpy>=0.27.1", "ExifRead>=3", "Send2Trash>=1.8"]

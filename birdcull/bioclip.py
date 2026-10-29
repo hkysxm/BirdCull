@@ -10,9 +10,10 @@ class BioCLIPClassifier:
         import torch
         import open_clip
         self.torch, self.device = torch, device
-        self.model, _, self.preprocess = open_clip.create_model_and_transforms('hf-hub:' + model_id)
+        model_cache = str(Path(cache).parent / 'huggingface' / 'hub')
+        self.model, _, self.preprocess = open_clip.create_model_and_transforms('hf-hub:' + model_id, cache_dir=model_cache)
         self.model = self.model.to(device).eval()
-        tokenizer = open_clip.get_tokenizer('hf-hub:' + model_id)
+        tokenizer = open_clip.get_tokenizer('hf-hub:' + model_id, cache_dir=model_cache)
         self.labels = [x for x in taxonomy() if x.get('class') == 'Aves']
         if not self.labels: raise RuntimeError('缺少鸟类分类词表')
         texts = [f"a photo of {x['scientific']}, {x['en']}, a bird." for x in self.labels]

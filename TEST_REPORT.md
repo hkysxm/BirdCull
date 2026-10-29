@@ -68,3 +68,9 @@
 
 - 0.2.0 最终 Windows 验收：[GitHub Actions 运行记录](https://github.com/hkysxm/BirdCull/actions/runs/40801671128)，代码提交 fc6e7d59a6101137933076ff19839837e4e9b9bb。私有 Python 安装、基础及完整 AI 依赖安装、pip check、第二次启动复用环境均通过；CPU / Qt 离屏测试 **34 passed in 5.10s**。未验证 RTX 实机推理。
 - Mac arm64 启动脚本实际将已有环境从 0.1.0 升级为 0.2.0，完整依赖和 Qt 初始化检查通过；本机最终回归 **34 passed in 1.67s**。当前执行环境 MPS 不可用，实际模型推理使用 CPU。
+
+## 2026-10-29 · 0.2.1 缓存迁移
+
+- Mac arm64 / Qt 离屏回归：41 项通过。新增迁移后的目录库、标记、鸟种结果、预览路径、模型文件和原件不变校验，模拟写盘失败与暂存清理、非空/包含目录拒绝、不迁移切换、窗口切换和独立配置持久化。
+- 迁移使用目标盘暂存目录、逐文件 SHA-256 校验、SQLite backup 与 integrity_check，再提交目标目录与原子配置；旧目录保留备份。测试模型文件是小型夹具，未跨盘移动实际 GB 级权重；RTX/MPS 实际推理仍未验收。
+- 本轮 Windows 运行结果以 GitHub Actions 为准；此前 0.2.0 的 Windows 自动安装与 34 项测试通过，不等同于本轮迁移已在 Windows 实机验证。

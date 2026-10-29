@@ -71,8 +71,9 @@ class LocalBirdID:
             from .bioclip import BioCLIPClassifier
             self.bioclip = BioCLIPClassifier(self.device, cache or Path.home()/'.cache/birdcull/bioclip')
         else:
-            self.processor = AutoImageProcessor.from_pretrained(classifier)
-            self.classifier = AutoModelForImageClassification.from_pretrained(classifier).to(self.device).eval()
+            model_cache = str(Path(cache).parent / 'huggingface' / 'hub') if cache else None
+            self.processor = AutoImageProcessor.from_pretrained(classifier, cache_dir=model_cache)
+            self.classifier = AutoModelForImageClassification.from_pretrained(classifier, cache_dir=model_cache).to(self.device).eval()
         self.bird_classes = [int(k) for k, v in self.detector.names.items() if v.lower() == 'bird']
         if not self.bird_classes:
             raise ValueError('检测模型需要包含名为 bird 的类别')
