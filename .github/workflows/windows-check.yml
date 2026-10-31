@@ -2,14 +2,14 @@ name: Windows installation check
 on:
   push:
     branches: [main]
-    paths: ['bootstrap.py', 'windows-bootstrap.ps1', 'birdcull/**', 'tests/**', 'pyproject.toml', '.github/workflows/windows-check.yml']
+    paths: ['bootstrap.py', 'windows-bootstrap.ps1', 'birdcull/**', 'tests/**', 'scripts/**', 'pyproject.toml', '.github/workflows/windows-check.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: powershell
@@ -28,7 +28,15 @@ jobs:
           $python = Join-Path $env:LOCALAPPDATA 'BirdCull\venv\Scripts\python.exe'
           & $python -m pip install pytest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $python -m pytest -q
+          & $python -m pytest -vv -x -o faulthandler_timeout=90
+          exit $LASTEXITCODE
+      - name: Real BioCLIP 2.5 download and local import smoke test
+        timeout-minutes: 20
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          $python = Join-Path $env:LOCALAPPDATA 'BirdCull\venv\Scripts\python.exe'
+          & $python scripts/smoke_model.py --cache "$env:RUNNER_TEMP/bioclip25"
           exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()

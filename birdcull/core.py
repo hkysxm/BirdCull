@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -173,19 +174,19 @@ class Library:
         self.cache.mkdir(parents=True, exist_ok=True)
         self.catalog = cache / 'catalog.sqlite3'
         self.records: dict[str, dict] = {}
-        with sqlite3.connect(self.catalog) as db:
+        with closing(sqlite3.connect(self.catalog)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS photos (signature TEXT PRIMARY KEY, data TEXT NOT NULL)')
             self.records = {sig: json.loads(data) for sig, data in db.execute('SELECT signature, data FROM photos')}
 
     def save(self, photos: list[Photo]):
         updated = {p.signature: asdict(p) for p in photos}
-        with sqlite3.connect(self.catalog) as db:
+        with closing(sqlite3.connect(self.catalog)) as db, db:
             db.executemany('INSERT OR REPLACE INTO photos VALUES (?, ?)',
                 [(sig, json.dumps(data, ensure_ascii=False)) for sig, data in updated.items()])
         self.records.update(updated)
 
     def forget(self, signatures):
-        with sqlite3.connect(self.catalog) as db:
+        with closing(sqlite3.connect(self.catalog)) as db, db:
             db.executemany('DELETE FROM photos WHERE signature = ?', [(sig,) for sig in signatures])
         for sig in signatures:
             self.records.pop(sig, None)

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+from contextlib import closing
 import tempfile
 
 
@@ -64,7 +65,7 @@ def relocate_cache(source, destination, migrate=True, progress=None):
                     while block := f.read(4 * 1024 * 1024): check.update(block)
                 if digest.digest() != check.digest(): raise OSError(f'缓存校验失败：{path.name}')
                 if progress: progress(n+1, len(files), f'迁移并校验缓存 {n+1}/{len(files)} · {path.name}')
-            with sqlite3.connect(source/'catalog.sqlite3') as old, sqlite3.connect(stage/'catalog.sqlite3') as new:
+            with closing(sqlite3.connect(source/'catalog.sqlite3')) as old, closing(sqlite3.connect(stage/'catalog.sqlite3')) as new, new:
                 old.backup(new)
                 rows = list(new.execute('SELECT signature, data FROM photos'))
                 for sig, raw in rows:

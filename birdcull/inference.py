@@ -1,5 +1,6 @@
 """Local bird segmentation and classification; original images are never uploaded."""
 from __future__ import annotations
+from .models import DEFAULT_CLASSIFIER, model_spec
 from pathlib import Path
 import math
 from PIL import Image
@@ -57,7 +58,7 @@ def filter_boxes(boxes, size, min_area=.0003):
 
 
 class LocalBirdID:
-    def __init__(self, detector='yolo11s-seg.pt', classifier='dima806/bird_species_image_detection',
+    def __init__(self, detector='yolo11s-seg.pt', classifier=DEFAULT_CLASSIFIER,
                  min_area=.0003, cache=None):
         import torch
         from ultralytics import YOLO
@@ -67,13 +68,14 @@ class LocalBirdID:
         self.min_area = min_area
         self.detector = YOLO(detector)
         self.bioclip = None
-        if classifier == 'imageomics/bioclip-2':
+        kind, reference = model_spec(classifier)
+        if kind == 'openclip':
             from .bioclip import BioCLIPClassifier
-            self.bioclip = BioCLIPClassifier(self.device, cache or Path.home()/'.cache/birdcull/bioclip')
+            self.bioclip = BioCLIPClassifier(self.device, cache or Path.home()/'.cache/birdcull/bioclip', model_id=classifier)
         else:
             model_cache = str(Path(cache).parent / 'huggingface' / 'hub') if cache else None
-            self.processor = AutoImageProcessor.from_pretrained(classifier, cache_dir=model_cache)
-            self.classifier = AutoModelForImageClassification.from_pretrained(classifier, cache_dir=model_cache).to(self.device).eval()
+            self.processor = AutoImageProcessor.from_pretrained(reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=Path(reference).is_dir())
+            self.classifier = AutoModelForImageClassification.from_pretrained(reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=Path(reference).is_dir()).to(self.device).eval()
         self.bird_classes = [int(k) for k, v in self.detector.names.items() if v.lower() == 'bird']
         if not self.bird_classes:
             raise ValueError('检测模型需要包含名为 bird 的类别')

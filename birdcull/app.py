@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QGraphicsScene, QAbstractItemView, QLineEdit, QProgressBar, QDialog, QFormLayout,
     QSpinBox, QDoubleSpinBox, QDialogButtonBox, QCheckBox, QComboBox)
 
+from .models import DEFAULT_CLASSIFIER, PRESETS, model_spec
 from .cache import configured_cache, save_cache_location, relocate_cache
 from .core import Library, Photo, discover, group_photos, read_image, trash_photos, signature, SUPPORTED
 
@@ -189,9 +190,28 @@ class Settings(QDialog):
         self.distance.setSingleStep(.01); self.distance.setValue(parent.distance)
         self.detector = QLineEdit(parent.detector)
         self.classifier = QLineEdit(parent.classifier)
-        preset = QComboBox(); preset.addItems(['选择模型预设…', '快速：526 类（现有模型）', '扩展：BioCLIP 2（实验，约 1.7GB）'])
-        preset.currentIndexChanged.connect(lambda i: self.classifier.setText(
-            'imageomics/bioclip-2' if i == 2 else 'dima806/bird_species_image_detection') if i else None)
+        self.imported_models = list(parent.imported_models)
+        self.model_selector = QComboBox()
+        for label, value in PRESETS: self.model_selector.addItem(label, value)
+        for value in self.imported_models: self.model_selector.addItem('本地：' + Path(value).name, value)
+        self.model_selector.addItem('自定义模型（填写下方路径 / ID）', '')
+        def update_selector():
+            index = self.model_selector.findData(self.classifier.text().strip())
+            self.model_selector.blockSignals(True)
+            self.model_selector.setCurrentIndex(index if index >= 0 else self.model_selector.count()-1)
+            self.model_selector.blockSignals(False)
+        self.model_selector.currentIndexChanged.connect(lambda i: self.classifier.setText(self.model_selector.itemData(i)) if self.model_selector.itemData(i) else None)
+        self.classifier.textChanged.connect(update_selector); update_selector()
+        self.classifier.setPlaceholderText('本地目录 / Hugging Face ID；OpenCLIP ID 加 hf-hub:')
+        classifier_row = QHBoxLayout(); classifier_row.addWidget(self.classifier)
+        import_model = QPushButton('导入本地模型…'); classifier_row.addWidget(import_model)
+        import_model.clicked.connect(self.import_model)
+        detector_row = QHBoxLayout(); detector_row.addWidget(self.detector)
+        import_detector = QPushButton('选择权重…'); detector_row.addWidget(import_detector)
+        def choose_detector():
+            file, _ = QFileDialog.getOpenFileName(self, '选择含 bird 类别的 YOLO 模型', '', 'YOLO 模型 (*.pt)')
+            if file: self.detector.setText(file)
+        import_detector.clicked.connect(choose_detector)
         self.cache_path = QLineEdit(str(parent.library.cache))
         cache_row = QHBoxLayout(); cache_row.addWidget(self.cache_path)
         browse = QPushButton('选择…'); cache_row.addWidget(browse)
@@ -204,11 +224,11 @@ class Settings(QDialog):
         form.addRow('缓存目录', cache_row)
         form.addRow(self.migrate_cache)
         form.addRow(QLabel('不迁移将使用空照片库。原始照片和 Python 依赖环境不会移动。'))
-        form.addRow('鸟种模型预设', preset)
+        form.addRow('鸟种模型', self.model_selector)
         form.addRow('同机位最大间隔（分钟）', self.gap)
         form.addRow('场景差异阈值（越小越严格）', self.distance)
-        form.addRow('检测模型路径 / 名称', self.detector)
-        form.addRow('鸟种模型目录 / Hugging Face ID', self.classifier)
+        form.addRow('检测模型路径 / 名称', detector_row)
+        form.addRow('模型目录 / Hugging Face ID', classifier_row)
         self.region = QComboBox()
         self.region.addItems(['未指定', '中国大陆', '中国香港', '中国澳门', '中国台湾', '东亚', '东南亚', '南亚', '欧洲', '非洲', '北美洲', '南美洲', '大洋洲', '南极洲', '其他'])
         self.region.setCurrentText(parent.location.get('region', '未指定'))
@@ -219,11 +239,32 @@ class Settings(QDialog):
         form.addRow('拍摄地点', self.place)
         form.addRow('最小鸟框占画面比例', self.min_area)
         form.addRow(QLabel('地点仅记录于本地；目前不按地区排除鸟种，避免误排迁徙/迷鸟。'))
-        note = QLabel('启动脚本默认安装 AI 依赖；首次分析会下载模型。\n照片仅在本机处理。GPU 自动选择 CUDA → MPS → CPU。\nMerlin 尚未接入；默认模型不覆盖所有鸟种。')
+        note = QLabel('启动脚本默认安装 AI 依赖；首次分析会下载模型。\nBioCLIP 2.5 首次下载约 3.94GB，首次生成词表较慢。\n照片仅在本机处理。GPU 自动选择 CUDA → MPS → CPU。\nMerlin 尚未接入；默认模型不覆盖所有鸟种。')
         note.setWordWrap(True); form.addRow(note)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept); buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+
+
+    def select_model_directory(self, directory):
+        path = str(Path(directory).expanduser().resolve())
+        model_spec(path)
+        if path not in self.imported_models:
+            self.imported_models = [path] + self.imported_models[:9]
+            self.model_selector.insertItem(0, '本地：' + Path(path).name, path)
+        self.classifier.setText(path)
+
+    def import_model(self):
+        directory = QFileDialog.getExistingDirectory(self, '选择完整 OpenCLIP 或 Transformers 图像分类模型目录')
+        if directory:
+            try: self.select_model_directory(directory)
+            except (OSError, ValueError) as exc: QMessageBox.warning(self, '模型目录不完整', str(exc))
+
+    def accept(self):
+        try: model_spec(self.classifier.text())
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, '模型设置无效', str(exc)); return
+        super().accept()
 
 
 class Window(QMainWindow):
@@ -241,7 +282,8 @@ class Window(QMainWindow):
         self.pool = QThreadPool(self); self.pool.setMaxThreadCount(2)
         self.load_token = 0; self.full_pending = None
         self.gap, self.distance = 20, .09
-        self.detector, self.classifier = 'yolo11s-seg.pt', 'dima806/bird_species_image_detection'
+        self.detector, self.classifier = 'yolo11s-seg.pt', DEFAULT_CLASSIFIER
+        self.imported_models = []
         self.location = {'region': '未指定', 'place': ''}
         self.min_bird_area = .0003
         try:
@@ -249,6 +291,9 @@ class Window(QMainWindow):
             self.location = config.get('location', self.location)
             self.detector = config.get('detector', self.detector)
             self.classifier = config.get('classifier', self.classifier)
+            if not config.get('model_selection_version') and self.classifier == 'dima806/bird_species_image_detection':
+                self.classifier = DEFAULT_CLASSIFIER
+            self.imported_models = [p for p in config.get('imported_models', []) if isinstance(p,str)][:10]
             self.min_bird_area = float(config.get('min_bird_area', self.min_bird_area))
         except (OSError, ValueError, TypeError):
             pass
@@ -405,11 +450,13 @@ class Window(QMainWindow):
     def save_preferences(self):
         (self.library.cache / 'preferences.json').write_text(json.dumps({
             'location': self.location, 'detector': self.detector,
-            'classifier': self.classifier, 'min_bird_area': self.min_bird_area}, ensure_ascii=False), 'utf-8')
+            'classifier': self.classifier, 'min_bird_area': self.min_bird_area,
+            'model_selection_version': 1, 'imported_models': self.imported_models}, ensure_ascii=False), 'utf-8')
 
     def settings(self):
         dialog = Settings(self)
         if dialog.exec():
+            self.imported_models = dialog.imported_models
             self.gap, self.distance = dialog.gap.value(), dialog.distance.value()
             self.detector, self.classifier = dialog.detector.text().strip(), dialog.classifier.text().strip()
             self.location = {'region': dialog.region.currentText(), 'place': dialog.place.text().strip()}
