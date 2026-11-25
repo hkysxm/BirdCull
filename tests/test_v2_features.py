@@ -1442,4 +1442,90 @@ def test_v23_filmstrip_context_menu_and_os_open_commands(tmp_path, monkeypatch):
     win.close()
 
 
+def test_yolo_precision_kwargs_no_half_deprecation(monkeypatch):
+    """Ensure YOLO predict() uses quantize=16 on modern Ultralytics CUDA and never triggers deprecated half warning."""
+    import logging
+    from types import SimpleNamespace
+    from PIL import Image
+    from birdcull.birdid import BirdAnalysisEngine, _ultralytics_cfg_keys, _yolo_precision_kwargs
+
+    # 1. Pure unit matrix across devices and Ultralytics schema versions
+    modern_keys = {'imgsz', 'conf', 'device', 'quantize'}
+    legacy_keys = {'imgsz', 'conf', 'device', 'half'}
+
+    assert _yolo_precision_kwargs('cpu', cfg_keys=modern_keys) == {}
+    assert _yolo_precision_kwargs('mps', cfg_keys=modern_keys) == {}
+    assert _yolo_precision_kwargs('cpu', cfg_keys=legacy_keys) == {}
+    assert _yolo_precision_kwargs('mps', cfg_keys=legacy_keys) == {}
+    assert _yolo_precision_kwargs('cuda:0', cfg_keys=modern_keys) == {'quantize': 16}
+    assert _yolo_precision_kwargs('cuda:0', cfg_keys=legacy_keys) == {'half': True}
+    assert _yolo_precision_kwargs('cuda:0', cfg_keys=set()) == {'quantize': 16}
+
+    # 2. Verify BirdAnalysisEngine.predict_boxes forwards exact precision kwargs
+    recorded: list[dict] = []
+
+    class FakeDetector:
+        def predict(self, crops, **kwargs):
+            recorded.append(dict(kwargs))
+            return [SimpleNamespace(boxes=None, masks=None) for _ in crops]
+
+    engine = BirdAnalysisEngine.__new__(BirdAnalysisEngine)
+    engine.detector = FakeDetector()
+    engine.class_names = {14: 'bird'}
+    engine.bird_classes = [14]
+    engine.min_area = 0.002
+
+    img = Image.new('RGB', (640, 480), (80, 120, 90))
+
+    monkeypatch.setattr('birdcull.birdid._ultralytics_cfg_keys', lambda: set(modern_keys))
+    engine.device = 'cpu'
+    engine.predict_boxes(img, classes=[14], conf=0.35)
+    assert 'half' not in recorded[-1]
+    assert 'quantize' not in recorded[-1]
+
+    engine.device = 'cuda:0'
+    engine.predict_boxes(img, classes=[14], conf=0.35)
+    assert 'half' not in recorded[-1]
+    assert recorded[-1].get('quantize') == 16
+
+    monkeypatch.setattr('birdcull.birdid._ultralytics_cfg_keys', lambda: set(legacy_keys))
+    engine.device = 'cuda:0'
+    engine.predict_boxes(img, classes=[14], conf=0.35)
+    assert recorded[-1].get('half') is True
+    assert 'quantize' not in recorded[-1]
+
+    # 3. When real ultralytics is installed (e.g. Windows CI), validate against real get_cfg with zero warnings
+    monkeypatch.undo()
+    try:
+        from ultralytics.cfg import get_cfg
+        from ultralytics.utils import LOGGER
+    except ImportError:
+        return
+
+    keys = _ultralytics_cfg_keys()
+    assert keys, 'Expected non-empty Ultralytics DEFAULT_CFG keys'
+
+    records: list[str] = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = _CaptureHandler()
+    LOGGER.addHandler(handler)
+    try:
+        for dev in ('cpu', 'cuda:0'):
+            kw = _yolo_precision_kwargs(dev)
+            cfg = get_cfg(overrides={'imgsz': 960, 'conf': 0.35, 'verbose': False, **kw})
+            if dev == 'cuda:0' and 'quantize' in keys:
+                assert kw == {'quantize': 16}
+                assert getattr(cfg, 'quantize', None) == 16
+            elif dev == 'cpu':
+                assert kw == {}
+    finally:
+        LOGGER.removeHandler(handler)
+
+    assert not any("'half' is deprecated" in msg for msg in records), f'Unexpected deprecation warning: {records}'
+
+
 

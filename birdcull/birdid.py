@@ -1,6 +1,7 @@
 """Multi-bird & general-subject detection, pluggable BirdID classifiers, and focus evaluation."""
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import math
@@ -63,6 +64,42 @@ def choose_device(torch) -> str:
     if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
         return 'mps'
     return 'cpu'
+
+
+def _ultralytics_cfg_keys() -> set[str]:
+    """Return valid Ultralytics config keys from the installed ultralytics package."""
+    for mod_name in ('ultralytics.utils', 'ultralytics.cfg'):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        cfg_dict = getattr(mod, 'DEFAULT_CFG_DICT', None)
+        if isinstance(cfg_dict, dict) and cfg_dict:
+            return set(cfg_dict.keys())
+        cfg_keys = getattr(mod, 'DEFAULT_CFG_KEYS', None)
+        if cfg_keys is not None:
+            keys = set(cfg_keys)
+            if keys:
+                return keys
+    return set()
+
+
+def _yolo_precision_kwargs(device: str, cfg_keys: set[str] | None = None) -> dict[str, Any]:
+    """Build version-safe Ultralytics ``predict()`` precision kwargs without deprecation warnings.
+
+    - On CPU / MPS, omit precision kwargs completely so Ultralytics uses FP32 without
+      emitting ``WARNING 'half' is deprecated and will be removed in the future. Use 'quantize' instead.``
+    - On CUDA, use ``quantize=16`` on Ultralytics versions supporting ``quantize`` (8.4+),
+      and fall back to ``half=True`` only on legacy Ultralytics 8.3.x installs.
+    """
+    if not str(device or '').lower().startswith('cuda'):
+        return {}
+    keys = _ultralytics_cfg_keys() if cfg_keys is None else set(cfg_keys)
+    if 'quantize' in keys:
+        return {'quantize': 16}
+    if 'half' in keys:
+        return {'half': True}
+    return {'quantize': 16}
 
 
 def area(box) -> float:
@@ -787,15 +824,15 @@ class BirdAnalysisEngine:
         crops = [image if r == (0, 0, w, h) else image.crop(r) for r in regions]
         try:
             # Single batched GPU call across all tiles!
-            use_half = self.device.startswith('cuda')
+            precision_kwargs = _yolo_precision_kwargs(self.device)
             results = self.detector.predict(
                 crops,
                 classes=classes,
                 conf=conf,
                 imgsz=960,
                 device=self.device,
-                half=use_half,
                 verbose=False,
+                **precision_kwargs,
             )
         finally:
             for idx, c_im in enumerate(crops):
