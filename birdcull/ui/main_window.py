@@ -50,6 +50,7 @@ from ..focus import aggregate_subject_scores, assess_subject_focus
 from ..grouping import group_photos
 from ..location import empty_location, format_location, normalize_location
 from ..models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo
+from ..os_open import open_with_default_app, open_with_dialog, reveal_in_file_manager
 from ..raw_io import SUPPORTED, discover, read_image, signature
 from ..runtime import (
     detect_current_runtime_dir,
@@ -151,7 +152,7 @@ class Window(QMainWindow):
         self.use_regional_prior = True
         self.min_bird_area = 0.0003
         self.detect_non_bird = True
-        self.focus_mode: str = DEFAULT_FOCUS_MODE  # First-run default: 'linked' (智能联动焦点)
+        self.focus_mode: str = DEFAULT_FOCUS_MODE  # First-run default: 'detected' (视觉识别焦点)
         self.use_camera_af = self.focus_mode in ('linked', 'camera_af')
         self.multi_bird_policy = 'primary'
         self.api_config: dict[str, Any] = {}
@@ -159,6 +160,7 @@ class Window(QMainWindow):
         self._pref_keep_zoom = True
         self.load_preferences()
         self.engine = None
+        self._engine_sig: tuple | None = None
 
         self._build_ui()
         self._bind_shortcuts()
@@ -448,6 +450,8 @@ class Window(QMainWindow):
         self.loaded_icons: set[int] = set()
         self.film.currentItemChanged.connect(self.select_photo)
         self.film.itemSelectionChanged.connect(self._update_trash_buttons)
+        self.film.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.film.customContextMenuRequested.connect(self._show_film_context_menu)
         ml.addWidget(self.film)
         self.main_splitter.addWidget(middle)
 
@@ -465,7 +469,8 @@ class Window(QMainWindow):
             'F 适应 · 1 (100%) · 2 (200%) · F11 全屏\n'
             '滚轮围绕鼠标缩放（最大 200%）· 左键拖动\n'
             'A 对准拍摄焦点 · R 手动框选测焦\n'
-            '[ / ] / \\ 调节预览曝光（不改动原件）'
+            '[ / ] / \\ 调节预览曝光（不改动原件）\n'
+            '右键缩略图可在资源管理器打开或选择打开方式'
         )
         self.info.setWordWrap(True)
         self.info.setTextFormat(Qt.TextFormat.PlainText)
@@ -480,6 +485,16 @@ class Window(QMainWindow):
         self.bird_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.bird_list.currentRowChanged.connect(self.focus_bird)
         rl.addWidget(self.bird_list, 1)
+
+        file_row = QHBoxLayout()
+        file_row.setContentsMargins(0, 0, 0, 0)
+        file_row.setSpacing(6)
+        reveal_lbl = '在访达中显示' if sys.platform == 'darwin' else '打开所在位置'
+        self.reveal_button = self.button(reveal_lbl, lambda: self.reveal_photo_in_explorer(self.current), file_row)
+        self.reveal_button.setToolTip('在系统文件管理器中打开并高亮定位当前原图文件')
+        self.open_with_button = self.button('打开方式…', lambda: self.open_photo_with(self.current), file_row)
+        self.open_with_button.setToolTip('选择 Lightroom / Photoshop / 看图软件等打开当前原图')
+        rl.addLayout(file_row)
 
         self.remove_bird_button = self.button('删除所选误检框', self.remove_bird, rl)
         self.location_button = self.button('将设置地点应用到所选', self.apply_location, rl)
@@ -868,6 +883,145 @@ class Window(QMainWindow):
             json.dumps(payload, ensure_ascii=False, indent=2), 'utf-8'
         )
 
+    def _engine_signature(self) -> tuple:
+        """Identity fingerprint of the heavy AI weights currently required.
+
+        Changing shooting location, focus mode, grouping thresholds, min bird area,
+        non-bird detection, regional prior toggle, or eBird API key does NOT change
+        this signature, allowing the loaded model to stay resident in GPU/RAM.
+        """
+        cls = str(self.classifier or '').strip()
+        api_sig: tuple[str, ...] = ()
+        if cls.lower() == 'api:dongniao':
+            api_sig = (str(self.api_config.get('dongniao_api_key', '')).strip(),)
+        elif cls.lower() == 'api:custom':
+            api_sig = (
+                str(self.api_config.get('custom_endpoint', '')).strip(),
+                str(self.api_config.get('custom_api_key', '')).strip(),
+            )
+        return (
+            str(self.detector or '').strip(),
+            cls,
+            str((self.library.cache / 'bioclip').resolve()),
+            api_sig,
+        )
+
+    def _sync_engine_options(self, focus_mode: str | None = None) -> None:
+        """Apply updated lightweight options onto an already-loaded engine in-place."""
+        if self.engine is None:
+            return
+        if hasattr(self.engine, 'update_options'):
+            self.engine.update_options(
+                min_area=self.min_bird_area,
+                detect_non_bird=self.detect_non_bird,
+                use_regional_prior=self.use_regional_prior,
+                multi_bird_policy=self.multi_bird_policy,
+                focus_mode=focus_mode or self.focus_mode,
+                api_config=self.api_config,
+            )
+
+    def _photo_for_film_item(self, item: QListWidgetItem | None) -> Photo | None:
+        if item is None:
+            return None
+        sig = item.data(Qt.ItemDataRole.UserRole)
+        return next((p for p in self.photos if p.signature == sig), None)
+
+    def reveal_photo_in_explorer(self, photo: Photo | None = None) -> None:
+        target = photo or self.current
+        if target is None:
+            self.statusBar().showMessage('请先选择一张照片')
+            return
+        try:
+            reveal_in_file_manager(target.path)
+            self.statusBar().showMessage(f'已在文件管理器中定位：{Path(target.path).name}')
+        except Exception as exc:
+            self.error(f'无法打开所在位置：{exc}')
+
+    def open_photo_default(self, photo: Photo | None = None) -> None:
+        target = photo or self.current
+        if target is None:
+            self.statusBar().showMessage('请先选择一张照片')
+            return
+        try:
+            open_with_default_app(target.path)
+            self.statusBar().showMessage(f'已使用系统默认程序打开：{Path(target.path).name}')
+        except Exception as exc:
+            self.error(f'无法使用默认程序打开：{exc}')
+
+    def open_photo_with(self, photo: Photo | None = None) -> None:
+        target = photo or self.current
+        if target is None:
+            self.statusBar().showMessage('请先选择一张照片')
+            return
+        try:
+            cmd = open_with_dialog(target.path, parent=self)
+            if cmd is not None:
+                self.statusBar().showMessage(f'已启动外部打开方式：{Path(target.path).name}')
+        except Exception as exc:
+            self.error(f'无法启动打开方式：{exc}')
+
+    def copy_photo_path(self, photo: Photo | None = None) -> None:
+        target = photo or self.current
+        if target is None:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(str(target.path))
+        self.statusBar().showMessage(f'已复制原文件路径：{target.path}')
+
+    def _build_film_context_menu(self, photo: Photo) -> QMenu:
+        menu = QMenu(self)
+        reveal_text = '在访达 (Finder) 中显示原图' if sys.platform == 'darwin' else '在资源管理器中打开所在位置'
+        act_reveal = QAction(reveal_text, menu)
+        act_reveal.triggered.connect(lambda: self.reveal_photo_in_explorer(photo))
+        menu.addAction(act_reveal)
+
+        act_default = QAction('使用默认程序打开原图', menu)
+        act_default.triggered.connect(lambda: self.open_photo_default(photo))
+        menu.addAction(act_default)
+
+        act_open_with = QAction('打开方式…', menu)
+        act_open_with.triggered.connect(lambda: self.open_photo_with(photo))
+        menu.addAction(act_open_with)
+
+        act_copy = QAction('复制原文件路径', menu)
+        act_copy.triggered.connect(lambda: self.copy_photo_path(photo))
+        menu.addAction(act_copy)
+
+        menu.addSeparator()
+        act_analyze = QAction('识别所选照片', menu)
+        act_analyze.setEnabled(not (self.busy or self.analyzing))
+        act_analyze.triggered.connect(lambda: self.analyze('selected'))
+        menu.addAction(act_analyze)
+
+        act_pick = QAction('✓ 标记为保留 (P)', menu)
+        act_pick.setEnabled(not self.busy)
+        act_pick.triggered.connect(lambda: self.mark('pick'))
+        menu.addAction(act_pick)
+
+        act_reject = QAction('× 标记为待删除 (X)', menu)
+        act_reject.setEnabled(not self.busy)
+        act_reject.triggered.connect(lambda: self.mark('reject'))
+        menu.addAction(act_reject)
+
+        act_unmark = QAction('取消标记 (U)', menu)
+        act_unmark.setEnabled(not self.busy)
+        act_unmark.triggered.connect(lambda: self.mark(''))
+        menu.addAction(act_unmark)
+        return menu
+
+    def _show_film_context_menu(self, pos) -> None:
+        item = self.film.itemAt(pos)
+        if item is None:
+            return
+        if not item.isSelected():
+            self.film.setCurrentItem(item)
+        photo = self._photo_for_film_item(item)
+        if photo is None:
+            return
+        menu = self._build_film_context_menu(photo)
+        menu.exec(self.film.viewport().mapToGlobal(pos))
+
     def change_cache(self, target, migrate: bool = True) -> None:
         target = Path(target).expanduser().resolve()
         if target == self.library.cache.resolve():
@@ -896,6 +1050,7 @@ class Window(QMainWindow):
             self.load_token += 1
             self.full_pending = None
             self.engine = None
+            self._engine_sig = None
             for attr in ('detector', 'classifier'):
                 path = Path(getattr(self, attr))
                 if migrate and path.is_absolute() and path.resolve().is_relative_to(old_root):
@@ -941,6 +1096,7 @@ class Window(QMainWindow):
     def settings(self) -> None:
         dialog = Settings(self)
         if dialog.exec():
+            before_sig = self._engine_sig or self._engine_signature()
             self.imported_models = dialog.imported_models
             self.gap = dialog.gap.value()
             self.burst_gap = dialog.burst_gap.value()
@@ -962,7 +1118,14 @@ class Window(QMainWindow):
             }
             try:
                 self.save_preferences()
-                self.engine = None
+                new_sig = self._engine_signature()
+                if self.engine is not None:
+                    if new_sig != before_sig:
+                        # Only drop loaded weights when model/detector/cache/API endpoint actually changed!
+                        self.engine = None
+                        self._engine_sig = None
+                    else:
+                        self._sync_engine_options()
                 new_cache = dialog.cache_path.text().strip()
                 new_runtime = dialog.runtime_path.text().strip()
                 if not new_cache:
@@ -1358,7 +1521,9 @@ class Window(QMainWindow):
                     reg_tag = ' ★本地'
                 else:
                     reg_tag = ''
-                lines.append(f'  • {c["name"]}{sci}  {c["confidence"]:.0%}{reg_tag}')
+                conf = float(c.get('confidence', 0.0))
+                conf_str = f'{conf:.1%}' if 0.0 < conf < 0.01 else f'{conf:.0%}'
+                lines.append(f'  • {c["name"]}{sci}  {conf_str}{reg_tag}')
             self.bird_list.addItem('\n'.join(lines))
 
         if self.is_fullscreen:
@@ -1693,6 +1858,13 @@ class Window(QMainWindow):
         if save_def_loc or save_def_focus:
             self.save_preferences()
 
+        expected_sig = self._engine_signature()
+        if self.engine is not None and self._engine_sig is not None and self._engine_sig != expected_sig:
+            self.engine = None
+            self._engine_sig = None
+        if self.engine is not None:
+            self._sync_engine_options(focus_mode=chosen_focus_mode)
+
         def work(progress, item_done):
             self.configure_model_cache()
             from ..birdid import BirdAnalysisEngine
@@ -1702,7 +1874,7 @@ class Window(QMainWindow):
             photo_span = 1000 - init_weight
 
             if need_init:
-                progress.emit(5, 1000, '正在加载检测与鸟种识别模型…')
+                progress.emit(5, 1000, '首次加载检测与鸟种识别模型（加载后将常驻显存/内存）…')
                 detector = self.detector
                 if detector in ('yolo11n.pt', 'yolo11s-seg.pt', 'yolo11m-seg.pt', 'yolo11l-seg.pt'):
                     detector = str(self.library.cache / detector)
@@ -1724,7 +1896,11 @@ class Window(QMainWindow):
                     api_config=self.api_config,
                     progress=_init_progress,
                 )
-                progress.emit(init_weight, 1000, f'模型就绪 ({self.engine.device})，开始逐张识别…')
+                self._engine_sig = expected_sig
+                progress.emit(init_weight, 1000, f'模型已加载并常驻 ({self.engine.device})，开始逐张识别…')
+            else:
+                self._sync_engine_options(focus_mode=chosen_focus_mode)
+                progress.emit(1, 1000, f'复用已常驻模型 ({self.engine.device})，开始逐张识别…')
 
             results: list[Photo] = []
             errors: list[str] = []

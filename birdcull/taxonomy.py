@@ -179,26 +179,30 @@ _CORRECTIONS = {
 }
 
 # Mapping from location.py realm names to compact codes stored in data/species_ranges.json
-_REALM_NAME_TO_CODE: dict[str, str] = {
-    'east_asia': 'ea',
-    'southeast_asia': 'sea',
-    'south_asia': 'sa',
-    'europe': 'eu',
-    'africa': 'af',
-    'north_america': 'na',
-    'south_america': 'sam',
-    'oceania': 'oc',
-    'antarctica': 'an',
+_REALM_NAME_TO_CODE: dict[str, tuple[str, ...]] = {
+    'east_asia': ('ea',),
+    'taiwan': ('ea', 'tw'),
+    'japan': ('ea', 'jp'),
+    'southeast_asia': ('sea',),
+    'south_asia': ('sa',),
+    'europe': ('eu',),
+    'africa': ('af',),
+    'north_america': ('na',),
+    'south_america': ('sam',),
+    'oceania': ('oc',),
+    'antarctica': ('an',),
     # Also accept compact codes directly
-    'ea': 'ea',
-    'sea': 'sea',
-    'sa': 'sa',
-    'eu': 'eu',
-    'af': 'af',
-    'na': 'na',
-    'sam': 'sam',
-    'oc': 'oc',
-    'an': 'an',
+    'ea': ('ea',),
+    'tw': ('ea', 'tw'),
+    'jp': ('ea', 'jp'),
+    'sea': ('sea',),
+    'sa': ('sa',),
+    'eu': ('eu',),
+    'af': ('af',),
+    'na': ('na',),
+    'sam': ('sam',),
+    'oc': ('oc',),
+    'an': ('an',),
 }
 
 
@@ -369,7 +373,8 @@ def bilingual(label: str) -> dict[str, str]:
 
 def is_species_in_realm(scientific: str, realm: str) -> bool:
     """Return True iff the exact species occurs in ``realm`` (IOC v15.2 species-level range)."""
-    code = _REALM_NAME_TO_CODE.get((realm or '').strip().lower(), '')
-    if not code or not scientific:
+    codes = _REALM_NAME_TO_CODE.get((realm or '').strip().lower(), ())
+    if not codes or not scientific:
         return False
-    return code in species_realms(scientific)
+    sp_realms = species_realms(scientific)
+    return any(code in sp_realms for code in codes)

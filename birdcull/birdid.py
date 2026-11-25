@@ -15,7 +15,7 @@ from PIL import Image
 
 from .ebird import fetch_ebird_local_species
 from .focus import aggregate_subject_scores, assess_subject_focus, detect_salient_subject_region
-from .location import location_to_dongniao_area, location_to_realm
+from .location import location_to_dongniao_area, location_to_realm, location_to_species_realm
 from .models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo, model_spec
 from .raw_io import read_image
 from .taxonomy import bilingual, is_species_in_realm
@@ -511,13 +511,13 @@ def _rerank_supervised_candidates(
     """Apply soft species-level regional prior (eBird or IOC v15.2) to supervised model candidates."""
     if not candidates:
         return []
-    realm = location_to_realm(location)
+    realm = location_to_species_realm(location)
     if not use_regional_prior or (not local_species and not realm):
         return candidates[:top_k]
 
     boosted: list[dict[str, Any]] = []
     source = 'eBird' if local_species else 'IOC'
-    factor = 1.65 if local_species else 1.40
+    factor = 1.45 if local_species else 1.25
     for c in candidates:
         sci = str(c.get('scientific') or '').strip()
         is_local = (
@@ -540,17 +540,64 @@ def _rerank_supervised_candidates(
     return top
 
 
-DEFAULT_FOCUS_MODE = 'linked'
+def _prepare_classifier_crop(
+    full: Image.Image,
+    bounds: tuple[int, int, int, int],
+    pad_ratio: float = 0.18,
+) -> Image.Image:
+    """Create a square, context-preserving bird crop so OpenCLIP's CenterCrop never cuts off heads/bills/legs."""
+    x1, y1, x2, y2 = bounds
+    bw = max(1, x2 - x1)
+    bh = max(1, y2 - y1)
+    side = max(bw, bh)
+    target_side = max(48, int(round(side * (1.0 + 2.0 * pad_ratio))))
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+
+    sx1 = int(round(cx - target_side * 0.5))
+    sy1 = int(round(cy - target_side * 0.5))
+    sx2 = sx1 + target_side
+    sy2 = sy1 + target_side
+
+    # Clamp intersection to full image bounds
+    ix1 = max(0, sx1)
+    iy1 = max(0, sy1)
+    ix2 = min(full.width, sx2)
+    iy2 = min(full.height, sy2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return full.crop((max(0, x1), max(0, y1), min(full.width, x2), min(full.height, y2)))
+
+    crop = full.crop((ix1, iy1, ix2, iy2))
+    # If square stays completely inside the frame, return directly!
+    if sx1 == ix1 and sy1 == iy1 and sx2 == ix2 and sy2 == iy2:
+        return crop
+
+    # Near frame edges: letterbox-pad gently with the crop's average color to keep exact 1:1 aspect
+    try:
+        from PIL import ImageStat
+
+        means = ImageStat.Stat(crop.resize((8, 8), Image.Resampling.BILINEAR)).mean
+        fill = (int(means[0]), int(means[1]), int(means[2]))
+    except Exception:
+        fill = (64, 64, 64)
+
+    canvas = Image.new('RGB', (target_side, target_side), fill)
+    canvas.paste(crop, (ix1 - sx1, iy1 - sy1))
+    crop.close()
+    return canvas
+
+
+DEFAULT_FOCUS_MODE = 'detected'
 
 FOCUS_MODES: list[tuple[str, str]] = [
-    ('智能联动焦点（默认 · 识别主体与相机拍摄焦点协同）', 'linked'),
-    ('仅识别焦点（只按 AI 识别主体峰值锐度）', 'detected'),
+    ('视觉识别焦点（默认 · AI 识别主体局部峰值锐度）', 'detected'),
+    ('智能联动焦点（识别主体与相机拍摄焦点协同）', 'linked'),
     ('相机拍摄焦点优先（优先按相机 EXIF / MakerNote 对焦点）', 'camera_af'),
 ]
 
 FOCUS_MODE_SHORT: dict[str, str] = {
+    'detected': '视觉识别焦点',
     'linked': '智能联动焦点',
-    'detected': '仅识别焦点',
     'camera_af': '相机拍摄焦点优先',
 }
 
@@ -656,6 +703,36 @@ class BirdAnalysisEngine:
         self.bird_classes = [k for k, v in self.class_names.items() if v.lower() == 'bird']
         if not self.bird_classes:
             raise ValueError('检测模型需要包含名为 bird 的类别')
+
+    def update_options(
+        self,
+        *,
+        min_area: float | None = None,
+        detect_non_bird: bool | None = None,
+        use_regional_prior: bool | None = None,
+        multi_bird_policy: str | None = None,
+        focus_mode: str | None = None,
+        api_config: dict[str, Any] | None = None,
+    ) -> None:
+        """Update lightweight analysis parameters in-place without reloading AI model weights."""
+        if min_area is not None:
+            self.min_area = float(min_area)
+        if detect_non_bird is not None:
+            self.detect_non_bird = bool(detect_non_bird)
+        if use_regional_prior is not None:
+            self.use_regional_prior = bool(use_regional_prior)
+        if multi_bird_policy is not None:
+            self.multi_bird_policy = str(multi_bird_policy)
+        if focus_mode is not None:
+            self.focus_mode = normalize_focus_mode(focus_mode)
+            self.use_camera_af = self.focus_mode in ('linked', 'camera_af')
+        if api_config is not None:
+            old_ebird = str((self.api_config or {}).get('ebird_api_key', '')).strip()
+            new_cfg = dict(api_config)
+            new_ebird = str(new_cfg.get('ebird_api_key', '')).strip()
+            self.api_config = new_cfg
+            if old_ebird != new_ebird and hasattr(self, '_ebird_mem_cache'):
+                self._ebird_mem_cache.clear()
 
     def _effective_focus_mode(self, override: str | None = None) -> str:
         if override:
@@ -767,7 +844,7 @@ class BirdAnalysisEngine:
     def classify(self, crop: Image.Image, location: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         local_species = self._resolve_ebird_species(location)
         if self.bioclip is not None:
-            realm = location_to_realm(location)
+            realm = location_to_species_realm(location)
             return self.bioclip.classify(
                 crop,
                 realm=realm,
@@ -962,18 +1039,9 @@ class BirdAnalysisEngine:
                             '原图分割掩膜·局部峰值锐度' if polygon else '原图主体区域·局部峰值锐度'
                         )
 
-                    # Species classification only for bird subjects, with +12% context padding
+                    # Species classification only for bird subjects, with square context-preserving padding
                     if subj.get('category', 'bird') == 'bird':
-                        bw = bounds[2] - bounds[0]
-                        bh = bounds[3] - bounds[1]
-                        pad_x, pad_y = int(bw * 0.12), int(bh * 0.12)
-                        cls_bounds = (
-                            max(0, bounds[0] - pad_x),
-                            max(0, bounds[1] - pad_y),
-                            min(full.width, bounds[2] + pad_x),
-                            min(full.height, bounds[3] + pad_y),
-                        )
-                        cls_crop = full.crop(cls_bounds)
+                        cls_crop = _prepare_classifier_crop(full, bounds, pad_ratio=0.18)
                         try:
                             candidates = self.classify(cls_crop, location=photo.location)
                         finally:

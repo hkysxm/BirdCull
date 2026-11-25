@@ -973,30 +973,30 @@ def test_species_level_regional_ranges_never_mark_foreign_ducks_local_in_china()
     assert all(c['regional_boost'] is False for c in ebird_reranked if c['scientific'] != 'Anas zonorhyncha')
 
 
-def test_three_focus_modes_linked_default_detected_and_camera_af(tmp_path):
-    """Verify first-run default is 'linked', switching/persisting works, and all 3 modes behave distinctly."""
+def test_three_focus_modes_detected_default_linked_and_camera_af(tmp_path):
+    """Verify first-run default is 'detected' (视觉识别焦点), switching/persisting works, and all 3 modes behave distinctly."""
     from PySide6.QtWidgets import QApplication
     from birdcull.app import Window
     from birdcull.birdid import BirdAnalysisEngine, DEFAULT_FOCUS_MODE
 
     app = QApplication.instance() or QApplication([])
 
-    # 1. First-run Window defaults to 'linked' (智能联动焦点) and persists mode switches cleanly
+    # 1. First-run Window defaults to 'detected' (视觉识别焦点) and persists mode switches cleanly
     cache = tmp_path / 'ui_cache'
     w1 = Window(cache)
-    assert DEFAULT_FOCUS_MODE == 'linked'
-    assert w1.focus_mode == 'linked'
-    assert w1.focus_mode_actions['linked'].isChecked() is True
-    assert w1.viewer.show_camera_af is True
-
-    w1.set_focus_mode('detected', persist=True)
+    assert DEFAULT_FOCUS_MODE == 'detected'
     assert w1.focus_mode == 'detected'
     assert w1.focus_mode_actions['detected'].isChecked() is True
     assert w1.viewer.show_camera_af is False
+
+    w1.set_focus_mode('linked', persist=True)
+    assert w1.focus_mode == 'linked'
+    assert w1.focus_mode_actions['linked'].isChecked() is True
+    assert w1.viewer.show_camera_af is True
     w1.close()
 
     w2 = Window(cache)
-    assert w2.focus_mode == 'detected'
+    assert w2.focus_mode == 'linked'
     w2.set_focus_mode('camera_af', persist=True)
     assert w2.focus_mode == 'camera_af'
     w2.close()
@@ -1026,8 +1026,8 @@ def test_three_focus_modes_linked_default_detected_and_camera_af(tmp_path):
         eng.device = 'cpu'
         eng.api_provider = None
         eng.detect_non_bird = True
-        eng.focus_mode = 'linked'
-        eng.use_camera_af = True
+        eng.focus_mode = 'detected'
+        eng.use_camera_af = False
         eng.multi_bird_policy = 'primary'
         eng.bird_classes = [14]
         eng.predict_boxes = lambda image, classes=None, conf=0.35: [dict(b) for b in boxes_list]
@@ -1057,7 +1057,7 @@ def test_three_focus_modes_linked_default_detected_and_camera_af(tmp_path):
     _make_engine(two_boxes).analyze(rec_det, focus_mode='detected')
     assert all(b['is_camera_af_target'] is False for b in rec_det.birds)
     assert all(b['af_fusion_state'] == 'detected_only' for b in rec_det.birds)
-    assert '仅识别焦点' in rec_det.score_source
+    assert '视觉识别焦点' in rec_det.score_source
 
     # Mode C: 'camera_af' directly prioritizes camera AF point
     rec_af = lib.import_one(p)
@@ -1070,12 +1070,10 @@ def test_three_focus_modes_linked_default_detected_and_camera_af(tmp_path):
     # 3. Smart Linkage Advantage: AF box lags onto soft feathers while bird's eye is tack-sharp!
     lag_img = Image.new('RGB', (800, 500), (45, 65, 50))
     lag_draw = ImageDraw.Draw(lag_img)
-    # Tack-sharp eye area in top-left of bird box [200..600, 100..400] -> [230..330, 130..230]
     for y in range(130, 230, 4):
         lag_draw.line([(230, y), (330, y)], fill=(245, 245, 245), width=2)
     for x in range(230, 330, 4):
         lag_draw.line([(x, 130), (x, 230)], fill=(15, 15, 15), width=1)
-    # Bottom-right of bird box [460..580, 280..380] is completely smooth (soft belly/lagged AF)
     p_lag = tmp_path / 'lagged_af_bird.jpg'
     lag_img.save(p_lag, quality=95)
 
@@ -1110,8 +1108,8 @@ def test_three_focus_modes_linked_default_detected_and_camera_af(tmp_path):
     assert rec_bg_cam.score < 20.0
 
 
-def test_pre_recognition_dialog_region_choice_and_focus_mode_override(tmp_path, monkeypatch):
-    """Pre-recognition dialog lets user either keep settings region or type a new region + pick focus mode."""
+def test_pre_recognition_dialog_region_search_and_focus_mode_override(tmp_path, monkeypatch):
+    """Pre-recognition dialog provides region/place search box (no manual lat/lon) + focus mode selector."""
     from PySide6.QtWidgets import QApplication, QDialog
     from birdcull.app import Window
     from birdcull.ui.dialogs import AnalyzeConfirmDialog
@@ -1138,14 +1136,13 @@ def test_pre_recognition_dialog_region_choice_and_focus_mode_override(tmp_path, 
 
     win.engine = CaptureEngine()
 
-    # Case 1: Manually enter a new region (青海湖) + switch focus mode to 'detected' + save both as default!
+    # Search for 青海湖 (no manual lat/lon input box!) + switch focus mode to 'linked' + save both as default
     def simulate_manual_region(self):
+        assert not hasattr(self, 'coords')
         self.use_manual_loc.setChecked(True)
-        self.region.setCurrentText('中国大陆')
-        self.place.setText('青海湖')
-        self.coords.setText('36.89, 100.20')
+        self.location_search.set_query('青海湖')
         self.save_as_default_loc.setChecked(True)
-        idx = self.focus_mode.findData('detected')
+        idx = self.focus_mode.findData('linked')
         self.focus_mode.setCurrentIndex(idx)
         self.save_default_focus.setChecked(True)
         return QDialog.DialogCode.Accepted
@@ -1158,17 +1155,18 @@ def test_pre_recognition_dialog_region_choice_and_focus_mode_override(tmp_path, 
     loc_used, mode_used = seen_calls[0]
     assert loc_used['region'] == '中国大陆'
     assert loc_used['place'] == '青海湖'
+    assert loc_used['country_code'] == 'CN'
     assert loc_used['lat'] == pytest.approx(36.89)
-    assert mode_used == 'detected'
+    assert mode_used == 'linked'
     assert win.current.location['place'] == '青海湖'
     assert win.location['place'] == '青海湖'
-    assert win.focus_mode == 'detected'
+    assert win.focus_mode == 'linked'
     win.close()
 
     # Restart -> both newly saved default location & default focus mode persisted!
     win2 = Window(cache)
     assert win2.location['place'] == '青海湖'
-    assert win2.focus_mode == 'detected'
+    assert win2.focus_mode == 'linked'
     win2.close()
 
 
@@ -1222,5 +1220,226 @@ def test_ebird_api_client_geo_region_and_disk_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(ebird_mod.urllib.request, 'urlopen', fail_urlopen)
     loc_offline = {'region': '日本', 'place': '东京', 'lat': None, 'lon': None, 'country_code': 'JP'}
     assert ebird_mod.fetch_ebird_local_species('test-token-123', loc_offline, cache_dir=tmp_path) is None
+
+
+# ---------------------------------------------------------------------------
+# 10. v2.3 Features: Model Single-Load Reuse, Location Search Box (No Manual Lat/Lon),
+#     IOC v15.2 Migratory Ranges & Square Bird Crop, FilmStrip Explorer / Open With
+# ---------------------------------------------------------------------------
+
+def test_v23_model_loaded_once_and_reused_across_settings_and_recognitions(tmp_path, monkeypatch):
+    """Changing location/focus/grouping/options keeps the loaded AI engine resident; only model change reloads it."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from birdcull.app import Window
+    from birdcull.ui.dialogs import AnalyzeConfirmDialog, Settings
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    p = tmp_path / 'shorebird.jpg'
+    Image.new('RGB', (400, 300), (50, 90, 110)).save(p)
+
+    win = Window(tmp_path / 'cache')
+    win.import_paths([p])
+    wait(app, win)
+    win.film.setCurrentRow(0)
+
+    updated_options: list[dict] = []
+    analyze_calls: list[str] = []
+
+    class ResidentFakeEngine:
+        device = 'cuda:0'
+
+        def update_options(self, **kwargs):
+            updated_options.append(kwargs)
+
+        def analyze(self, photo, sub_progress=None, focus_mode=None):
+            analyze_calls.append(Path(photo.path).name)
+            photo.ai_status = 'cuda:0 · 检出 1 只鸟 · 合焦清晰'
+
+    eng = ResidentFakeEngine()
+    win.engine = eng
+    win._engine_sig = win._engine_signature()
+
+    # Confirm dialog detects resident model and displays reuse hint
+    confirm = AnalyzeConfirmDialog(win, '选中的', 1)
+    assert '已常驻' in confirm.findChildren(type(win.title))[0].text()
+    confirm.close()
+
+    # 1. Open Settings and change location, focus mode, eBird key, min_area -> engine MUST stay resident!
+    def change_non_model_settings(self):
+        assert not hasattr(self, 'coords')
+        self.location_search.set_query('盐城')
+        self.focus_mode.setCurrentIndex(self.focus_mode.findData('linked'))
+        self.ebird_api_key.setText('new-ebird-token')
+        self.min_area.setValue(0.05)
+        self.detect_non_bird.setChecked(False)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(Settings, 'exec', change_non_model_settings)
+    win.settings()
+    assert win.engine is eng
+    assert win.location['region'] == '中国大陆'
+    assert '盐城' in win.location['place']
+    assert len(updated_options) >= 1
+    assert updated_options[-1]['focus_mode'] == 'linked'
+    assert updated_options[-1]['detect_non_bird'] is False
+
+    # 2. Run analyze twice consecutively -> exact same engine object reused both times!
+    monkeypatch.setattr(AnalyzeConfirmDialog, 'exec', lambda self: QDialog.DialogCode.Accepted)
+    win.analyze('selected')
+    wait(app, win)
+    win.analyze('selected')
+    wait(app, win)
+    assert win.engine is eng
+    assert len(analyze_calls) == 2
+
+    # 3. Open Settings and actually switch classifier model -> engine MUST be cleared to load new model!
+    def change_classifier_model(self):
+        self.classifier.setText('imageomics/bioclip-2')
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(Settings, 'exec', change_classifier_model)
+    win.settings()
+    assert win.engine is None
+    assert win.classifier == 'imageomics/bioclip-2'
+    win.close()
+
+
+def test_v23_location_search_catalog_ioc_migratory_ranges_and_square_crop():
+    """Verify offline location search, IOC breeding+nonbreeding migratory ranges, and square bird crops."""
+    from birdcull.birdid import _prepare_classifier_crop
+    from birdcull.location import (
+        location_to_species_realm,
+        resolve_location_query,
+        search_locations,
+    )
+
+    # 1. Offline location search (Chinese, English, pinyin, hotspots, countries, free text)
+    yc_matches = search_locations('盐城')
+    assert yc_matches and yc_matches[0]['region'] == '中国大陆' and yc_matches[0]['country_code'] == 'CN'
+
+    yc_py = resolve_location_query('yancheng')
+    assert yc_py['region'] == '中国大陆' and yc_py['country_code'] == 'CN'
+
+    yc_custom = resolve_location_query('江苏省盐城市条子泥湿地')
+    assert yc_custom['region'] == '中国大陆'
+    assert yc_custom['place'] == '江苏省盐城市条子泥湿地'
+    assert location_to_species_realm(yc_custom) == 'east_asia'
+
+    tw = resolve_location_query('台北')
+    assert tw['region'] == '中国台湾'
+    assert location_to_species_realm(tw) == 'taiwan'
+
+    jp = resolve_location_query('Japan')
+    assert jp['region'] == '东亚（日韩等）' and jp['country_code'] == 'JP'
+    assert location_to_species_realm(jp) == 'japan'
+
+    uk = resolve_location_query('英国')
+    assert uk['region'] == '欧洲' and uk['country_code'] == 'GB'
+    assert location_to_species_realm(uk) == 'europe'
+
+    cleared = resolve_location_query('')
+    assert cleared['region'] == '未指定' and location_to_species_realm(cleared) == ''
+
+    # 2. IOC v15.2 Breeding + Nonbreeding ranges: Yancheng coastal migrants MUST be in east_asia,
+    #    while European/West-Siberian/Christmas-Island/Taiwan-endemic species must NOT pollute China mainland!
+    for migrant in (
+        'Pluvialis squatarola',      # 灰斑鸻 (Arctic breeder, worldwide coastal migrant!)
+        'Tringa nebularia',          # 青脚鹬
+        'Calidris alpina',           # 黑腹滨鹬
+        'Anarhynchus alexandrinus',  # 环颈鸻
+        'Saundersilarus saundersi',  # 黑嘴鸥
+        'Platalea leucorodia',       # 白琵鹭
+        'Grus japonensis',           # 丹顶鹤
+    ):
+        assert is_species_in_realm(migrant, 'east_asia') is True, f'{migrant} should be local in east_asia'
+
+    for non_mainland in (
+        'Lanius collurio',       # 红背伯劳 (Europe / West Siberia -> Africa)
+        'Fregata andrewsi',      # 白腹军舰鸟 (Christmas Island / tropical SE Asia)
+        'Staphida castaniceps',  # 栗耳凤鹛 (Himalayas to NW Thailand)
+        'Pyrrhula owstoni',      # 台湾灰头灰雀 (Taiwan island endemic)
+    ):
+        assert is_species_in_realm(non_mainland, 'east_asia') is False, f'{non_mainland} should NOT pollute east_asia'
+
+    # Taiwan endemic IS recognized as local when shooting in Taiwan!
+    assert is_species_in_realm('Pyrrhula owstoni', 'taiwan') is True
+
+    # 3. Square context-preserving classifier crop (keeps full bird width+height for OpenCLIP CenterCrop!)
+    full = Image.new('RGB', (1000, 700), (80, 100, 120))
+    sq_mid = _prepare_classifier_crop(full, (300, 250, 500, 330))  # wide 200x80 shorebird
+    assert sq_mid.width == sq_mid.height
+    assert sq_mid.width >= 240  # wider than bird + context padding
+    sq_mid.close()
+
+    sq_edge = _prepare_classifier_crop(full, (0, 0, 90, 40))  # touching top-left corner
+    assert sq_edge.width == sq_edge.height
+    assert sq_edge.width >= 90
+    sq_edge.close()
+    full.close()
+
+
+def test_v23_filmstrip_context_menu_and_os_open_commands(tmp_path, monkeypatch):
+    """Candidate thumbnails expose right-click Explorer reveal & Open With actions with correct OS commands."""
+    from PySide6.QtWidgets import QApplication
+    from birdcull.app import Window
+    from birdcull.os_open import (
+        build_open_default_command,
+        build_open_with_command,
+        build_reveal_command,
+    )
+    from test_ui import wait
+
+    # 1. Verify cross-platform OS command builders (Windows, macOS, Linux)
+    win_path = Path('D:/Photos/Yancheng/DSC01554.ARW')
+    assert build_reveal_command(win_path, 'win32') == ['explorer.exe', '/select,D:\\Photos\\Yancheng\\DSC01554.ARW']
+    assert build_open_with_command(win_path, 'win32') == [
+        'rundll32.exe', 'shell32.dll,OpenAs_RunDLL', 'D:\\Photos\\Yancheng\\DSC01554.ARW'
+    ]
+    assert build_reveal_command('/Users/me/DSC01554.ARW', 'darwin') == ['open', '-R', '/Users/me/DSC01554.ARW']
+    assert build_open_with_command('/Users/me/DSC01554.ARW', 'darwin', '/Applications/Lightroom.app') == [
+        'open', '-a', '/Applications/Lightroom.app', '/Users/me/DSC01554.ARW'
+    ]
+    assert build_open_default_command('/tmp/a.jpg', 'linux') == ['xdg-open', '/tmp/a.jpg']
+
+    # 2. Verify FilmStrip context menu builds and triggers actions on the right-clicked photo
+    app = QApplication.instance() or QApplication([])
+    p = tmp_path / 'DSC01554.jpg'
+    Image.new('RGB', (400, 300), (60, 100, 90)).save(p)
+
+    win = Window(tmp_path / 'cache')
+    win.import_paths([p])
+    wait(app, win)
+    win.film.setCurrentRow(0)
+
+    called: list[tuple[str, str]] = []
+    monkeypatch.setattr('birdcull.ui.main_window.reveal_in_file_manager', lambda path: called.append(('reveal', str(path))))
+    monkeypatch.setattr('birdcull.ui.main_window.open_with_default_app', lambda path: called.append(('default', str(path))))
+    monkeypatch.setattr('birdcull.ui.main_window.open_with_dialog', lambda path, parent=None: called.append(('open_with', str(path))) or ['cmd'])
+
+    menu = win._build_film_context_menu(win.current)
+    texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+    assert any('打开所在位置' in t or '访达' in t for t in texts)
+    assert any('默认程序' in t for t in texts)
+    assert any('打开方式' in t for t in texts)
+    assert any('复制原文件路径' in t for t in texts)
+
+    for act in menu.actions():
+        t = act.text()
+        if '打开所在位置' in t or '访达' in t:
+            act.trigger()
+        elif '默认程序' in t:
+            act.trigger()
+        elif '打开方式' in t:
+            act.trigger()
+        elif '复制原文件路径' in t:
+            act.trigger()
+
+    assert ('reveal', str(p.resolve())) in called
+    assert ('default', str(p.resolve())) in called
+    assert ('open_with', str(p.resolve())) in called
+    assert QApplication.clipboard().text() == str(p.resolve())
+    win.close()
+
 
 

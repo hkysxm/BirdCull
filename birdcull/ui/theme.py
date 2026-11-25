@@ -105,22 +105,22 @@ QPushButton#danger {
 QPushButton#danger:hover {
     background: #49282a;
 }
-QListWidget {
+QListWidget, QListView {
     background: #171d21;
     border: 1px solid #242d33;
     border-radius: 6px;
     outline: 0;
     padding: 4px;
 }
-QListWidget::item {
+QListWidget::item, QListView::item {
     padding: 7px 8px;
     border-radius: 5px;
 }
-QListWidget::item:selected {
+QListWidget::item:selected, QListView::item:selected {
     background: #2c3f2e;
     color: #e4f8c6;
 }
-QListWidget::item:hover {
+QListWidget::item:hover, QListView::item:hover {
     background: #222b30;
 }
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {

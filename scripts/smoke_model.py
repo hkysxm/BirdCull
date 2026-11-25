@@ -54,9 +54,20 @@ print(
 )
 started = time.time()
 engine = bioclip.BioCLIPClassifier(device, args.cache / 'bioclip', DEFAULT_CLASSIFIER)
+assert engine.features.dtype == torch.float32
+logit_scale_val = float(engine.model.logit_scale.exp().item())
+assert logit_scale_val >= 1.0, f'Unexpected logit_scale.exp(): {logit_scale_val}'
 first = engine.classify(image, realm='east_asia', use_regional_prior=False)
 assert len(first) == 3 and all(0 <= x['confidence'] <= 1 for x in first)
-print('REMOTE_LOAD_AND_INFERENCE_OK', json.dumps(first, ensure_ascii=True), 'seconds', round(time.time() - started, 2), flush=True)
+regional = engine.classify(image, realm='east_asia', use_regional_prior=True)
+assert len(regional) == 3 and all(0 <= x['confidence'] <= 1 for x in regional)
+print(
+    'REMOTE_LOAD_AND_INFERENCE_OK',
+    json.dumps({'logit_scale': round(logit_scale_val, 3), 'top3': first}, ensure_ascii=True),
+    'seconds',
+    round(time.time() - started, 2),
+    flush=True,
+)
 del engine
 gc.collect()
 config = hf_hub_download(DEFAULT_CLASSIFIER, 'open_clip_config.json', cache_dir=str(args.cache / 'huggingface/hub'))
