@@ -160,14 +160,47 @@ QGraphicsView {
     background: #0a0d10;
 }
 QProgressBar {
-    border: none;
-    background: #20282d;
-    max-height: 5px;
-    border-radius: 2px;
+    border: 1px solid #2b363d;
+    background: #1a2126;
+    min-height: 10px;
+    max-height: 10px;
+    border-radius: 5px;
 }
 QProgressBar::chunk {
     background: #bce98b;
+    border-radius: 4px;
+}
+QLabel#progressPct {
+    color: #c9f28e;
+    font-weight: 700;
+    font-size: 13px;
+    min-width: 52px;
+}
+QWidget#progressWrap {
+    background: #161d21;
+    border: 1px solid #273238;
+    border-radius: 6px;
+}
+QWidget#fullscreenHud {
+    background: #0e1316;
+    border-bottom: 1px solid #253036;
+}
+QSlider::groove:horizontal {
+    height: 4px;
+    background: #2b373e;
     border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: #88c96b;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #d3f5a4;
+    border: 1px solid #1d262b;
+    width: 12px;
+    height: 12px;
+    margin: -4px 0;
+    border-radius: 6px;
 }
 QSplitter::handle {
     background: #232b30;

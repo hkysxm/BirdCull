@@ -1,6 +1,7 @@
-"""Main desktop culling workspace for BirdCull v2."""
+"""Main desktop culling workspace for BirdCull v2.1."""
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -11,10 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from PySide6.QtCore import QObject, QRunnable, QSize, QStandardPaths, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRunnable, QStandardPaths, QThreadPool, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSlider,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -37,12 +38,20 @@ from PySide6.QtWidgets import (
 from ..birdid import analyze_non_bird_focus
 from ..cache import configured_cache, relocate_cache, save_cache_location
 from ..catalog import Library, trash_photos
+from ..exposure import MAX_EV, MIN_EV, clamp_ev
 from ..focus import aggregate_subject_scores, assess_subject_focus
 from ..grouping import group_photos
 from ..location import empty_location, format_location, normalize_location
 from ..models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo
 from ..raw_io import SUPPORTED, discover, read_image, signature
+from ..runtime import (
+    detect_current_runtime_dir,
+    relocate_runtime,
+    runtime_config_file,
+    save_runtime_location,
+)
 from .dialogs import Settings
+from .filmstrip import FilmStrip
 from .theme import STYLE
 from .viewer import Viewer
 
@@ -51,22 +60,35 @@ class Signals(QObject):
     done = Signal(object)
     error = Signal(str)
     progress = Signal(int, int, str)
+    item_done = Signal(object)
     finished = Signal()
 
 
 class Job(QRunnable):
-    def __init__(self, work):
+    def __init__(self, work, pass_item_done: bool = False):
         super().__init__()
         self.work = work
+        self.pass_item_done = pass_item_done
         self.signals = Signals()
 
     def run(self) -> None:
         try:
-            self.signals.done.emit(self.work(self.signals.progress))
+            if self.pass_item_done:
+                result = self.work(self.signals.progress, self.signals.item_done)
+            else:
+                result = self.work(self.signals.progress)
+            self.signals.done.emit(result)
         except Exception as exc:
             self.signals.error.emit(f'{type(exc).__name__}: {exc}')
         finally:
             self.signals.finished.emit()
+
+
+def _format_ev(ev: float) -> str:
+    ev = clamp_ev(ev)
+    if abs(ev) < 1e-3:
+        return '0.00 EV'
+    return f'{ev:+.2f} EV'
 
 
 class Window(QMainWindow):
@@ -77,10 +99,19 @@ class Window(QMainWindow):
         self.setAcceptDrops(True)
 
         data_root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
-        self.cache_config = (Path(cache).parent if cache is not None else data_root) / 'cache-location.json'
-        resolved_cache = Path(cache).resolve() if cache is not None else configured_cache(self.cache_config, data_root / 'cache')
+        env_cache = os.environ.get('BIRDCULL_CACHE_DIR')
+        explicit_cache = cache if cache is not None else (Path(env_cache) if env_cache else None)
+        self.cache_config = (Path(explicit_cache).parent if explicit_cache is not None else data_root) / 'cache-location.json'
+        resolved_cache = (
+            Path(explicit_cache).expanduser().resolve()
+            if explicit_cache is not None
+            else configured_cache(self.cache_config, data_root / 'cache')
+        )
         self.library = Library(resolved_cache)
         self.configure_model_cache()
+
+        self.runtime_config = runtime_config_file()
+        self.runtime_dir = detect_current_runtime_dir()
 
         self.photos: list[Photo] = []
         self.current: Photo | None = None
@@ -88,12 +119,19 @@ class Window(QMainWindow):
         self.sort_mode = 'score_desc'
         self.jobs: set[Job] = set()
         self.busy = False
+        self.analyzing = False
         self.cancelled = False
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self.load_token = 0
         self.full_pending: tuple | None = None
         self._sticky_zoom: tuple[float, tuple[float, float]] | None = None
+
+        # Fullscreen viewing state
+        self.is_fullscreen = False
+        self._was_maximized = False
+        self._saved_splitter_sizes: list[int] | None = None
+        self._last_progress_pct: float = 0.0
 
         # User preferences (all persisted to preferences.json!)
         self.gap = 20
@@ -106,6 +144,7 @@ class Window(QMainWindow):
         self.use_regional_prior = True
         self.min_bird_area = 0.0003
         self.detect_non_bird = True
+        self.use_camera_af = True
         self.multi_bird_policy = 'primary'
         self.api_config: dict[str, Any] = {}
         self._pref_auto_advance = True
@@ -132,12 +171,14 @@ class Window(QMainWindow):
     def _build_ui(self) -> None:
         base = QWidget()
         self.setCentralWidget(base)
-        outer = QVBoxLayout(base)
-        outer.setContentsMargins(16, 12, 16, 8)
-        outer.setSpacing(10)
+        self.outer_layout = QVBoxLayout(base)
+        self.outer_layout.setContentsMargins(16, 12, 16, 8)
+        self.outer_layout.setSpacing(10)
 
         # ---- Header ----
-        header = QHBoxLayout()
+        self.header_widget = QWidget()
+        header = QHBoxLayout(self.header_widget)
+        header.setContentsMargins(0, 0, 0, 0)
         brand = QLabel('BirdCull')
         brand.setObjectName('brand')
         header.addWidget(brand)
@@ -158,7 +199,7 @@ class Window(QMainWindow):
         act_unanalyzed.triggered.connect(lambda: self.analyze('unanalyzed'))
         act_visible = QAction('识别当前视图全部', self)
         act_visible.triggered.connect(lambda: self.analyze('visible'))
-        act_quick_focus = QAction('普通照片主体测焦（无需 AI 模型）', self)
+        act_quick_focus = QAction('普通照片 / 相机对焦点测焦（无需 AI 模型）', self)
         act_quick_focus.triggered.connect(lambda: self.quick_focus_selected())
         ai_menu.addAction(act_group)
         ai_menu.addAction(act_unanalyzed)
@@ -172,20 +213,36 @@ class Window(QMainWindow):
         self.settings_button = self.button('设置', self.settings, header)
         self.cancel_button = self.button('停止', self.cancel, header, 'danger')
         self.cancel_button.hide()
-        outer.addLayout(header)
+        self.outer_layout.addWidget(self.header_widget)
 
+        # ---- Continuous 0.1%-precision progress strip ----
+        self.progress_wrap = QWidget()
+        self.progress_wrap.setObjectName('progressWrap')
+        pw_layout = QHBoxLayout(self.progress_wrap)
+        pw_layout.setContentsMargins(10, 6, 10, 6)
+        pw_layout.setSpacing(10)
+        self.progress_msg = QLabel('准备中…')
+        self.progress_msg.setObjectName('muted')
         self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
         self.progress.setTextVisible(False)
-        self.progress.hide()
-        outer.addWidget(self.progress)
+        self.progress_pct = QLabel('0.0%')
+        self.progress_pct.setObjectName('progressPct')
+        self.progress_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        pw_layout.addWidget(self.progress_msg)
+        pw_layout.addWidget(self.progress, 1)
+        pw_layout.addWidget(self.progress_pct)
+        self.progress_wrap.hide()
+        self.outer_layout.addWidget(self.progress_wrap)
 
         # ---- Main 3-Pane Splitter ----
-        split = QSplitter()
-        outer.addWidget(split, 1)
+        self.main_splitter = QSplitter()
+        self.outer_layout.addWidget(self.main_splitter, 1)
 
         # Left sidebar: Library & Burst Groups
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
+        self.left_pane = QWidget()
+        left_layout = QVBoxLayout(self.left_pane)
         left_layout.setContentsMargins(0, 0, 8, 0)
         left_layout.setSpacing(6)
         lbl = QLabel('照片库与连拍分组')
@@ -203,15 +260,47 @@ class Window(QMainWindow):
         self.merge_button = self.button('合并所选', self.merge, grp_row)
         self.split_button = self.button('独立分组', self.split_selected, grp_row)
         left_layout.addLayout(grp_row)
-        split.addWidget(left)
+        self.main_splitter.addWidget(self.left_pane)
 
-        # Center workspace: Toolbar + Viewer + Controls + Filmstrip
+        # Center workspace: Fullscreen HUD + Toolbar + Viewer + Controls/Exposure + Filmstrip
         middle = QWidget()
         ml = QVBoxLayout(middle)
         ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(6)
 
-        toolbar = QHBoxLayout()
+        # Minimal Fullscreen HUD (shown ONLY in fullscreen mode)
+        self.fullscreen_hud = QWidget()
+        self.fullscreen_hud.setObjectName('fullscreenHud')
+        fs_layout = QHBoxLayout(self.fullscreen_hud)
+        fs_layout.setContentsMargins(14, 6, 14, 6)
+        fs_layout.setSpacing(10)
+        self.fs_title = QLabel('')
+        self.fs_title.setObjectName('heading')
+        self.fs_focus = QLabel('')
+        self.fs_focus.setObjectName('badgeNeutral')
+        self.fs_zoom = QLabel('适应窗口')
+        self.fs_zoom.setObjectName('badgeNeutral')
+        self.fs_ev = QLabel('0.00 EV')
+        self.fs_ev.setObjectName('badgeNeutral')
+        self.fs_mark = QLabel('')
+        self.fs_mark.setObjectName('badgeNeutral')
+        fs_layout.addWidget(self.fs_title)
+        fs_layout.addWidget(self.fs_focus)
+        fs_layout.addWidget(self.fs_zoom)
+        fs_layout.addWidget(self.fs_ev)
+        fs_layout.addWidget(self.fs_mark)
+        fs_layout.addStretch()
+        self.button('适应 F', lambda: self.viewer.fit(), fs_layout)
+        self.button('100%', lambda: self.viewer.zoom(1.0), fs_layout)
+        self.button('200%', lambda: self.viewer.zoom(2.0), fs_layout)
+        self.button('退出全屏 Esc', lambda: self.toggle_fullscreen(False), fs_layout, 'accent')
+        self.fullscreen_hud.hide()
+        ml.addWidget(self.fullscreen_hud)
+
+        self.toolbar_widget = QWidget()
+        toolbar = QHBoxLayout(self.toolbar_widget)
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(6)
         self.title = QLabel('导入照片，开始挑选')
         self.title.setObjectName('heading')
         toolbar.addWidget(self.title)
@@ -231,26 +320,44 @@ class Window(QMainWindow):
         self.overlay_button.toggled.connect(lambda checked: self.viewer.set_overlays_visible(checked))
         toolbar.addWidget(self.overlay_button)
 
-        self.roi_button = QPushButton('框选测焦 R')
+        self.af_jump_button = self.button('焦点 A', self.jump_to_camera_af, toolbar)
+        self.af_jump_button.setToolTip('若照片含相机拍摄对焦点（Sony/富士/EXIF/ExifTool），一键放大 100% 对准该焦点')
+
+        self.roi_button = QPushButton('测焦 R')
         self.roi_button.setCheckable(True)
         self.roi_button.setToolTip('在画面任意位置拖动矩形，立即评估该局部 1:1 焦点清晰度（适用于鸟眼或非鸟类主体）')
         self.roi_button.toggled.connect(self._toggle_roi_mode)
         toolbar.addWidget(self.roi_button)
 
         self.button('适应 F', lambda: self.viewer.fit(), toolbar)
-        self.button('100%  1', lambda: self.viewer.zoom(1.0), toolbar)
-        self.button('200%  2', lambda: self.viewer.zoom(2.0), toolbar)
-        ml.addLayout(toolbar)
+        self.button('100%', lambda: self.viewer.zoom(1.0), toolbar)
+        self.button('200%', lambda: self.viewer.zoom(2.0), toolbar)
+
+        self.fullscreen_button = QPushButton('全屏 F11')
+        self.fullscreen_button.setCheckable(True)
+        self.fullscreen_button.setToolTip('切换全屏看图模式（F11 切换，Esc 退出）')
+        self.fullscreen_button.clicked.connect(lambda checked: self.toggle_fullscreen(checked))
+        toolbar.addWidget(self.fullscreen_button)
+        ml.addWidget(self.toolbar_widget)
 
         self.viewer = Viewer()
         self.viewer.needs_full.connect(self.load_full)
         self.viewer.roi_selected.connect(self._evaluate_manual_roi)
         ml.addWidget(self.viewer, 1)
 
+        # Bottom controls panel: Row 1 (Zoom + Focus + Cull marks) & Row 2 (Non-destructive Preview Exposure)
+        self.controls_widget = QWidget()
+        controls_outer = QVBoxLayout(self.controls_widget)
+        controls_outer.setContentsMargins(0, 0, 0, 0)
+        controls_outer.setSpacing(5)
+
         controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(6)
         self.zoom_label = QLabel('适应窗口')
         self.zoom_label.setObjectName('badgeNeutral')
-        self.viewer.zoom_changed.connect(self.zoom_label.setText)
+        self.zoom_label.setMinimumWidth(128)
+        self.viewer.zoom_changed.connect(self._on_zoom_text_changed)
         controls.addWidget(self.zoom_label)
 
         self.focus_badge = QLabel('焦点：待评估')
@@ -261,28 +368,65 @@ class Window(QMainWindow):
         self.button('✓ 保留 P', lambda: self.mark('pick'), controls)
         self.button('× 待删除 X', lambda: self.mark('reject'), controls)
         self.button('取消标记 U', lambda: self.mark(''), controls)
-        ml.addLayout(controls)
+        controls_outer.addLayout(controls)
 
-        self.film = QListWidget()
-        self.film.setViewMode(QListWidget.ViewMode.IconMode)
-        self.film.setFlow(QListWidget.Flow.LeftToRight)
-        self.film.setWrapping(False)
-        self.film.setMovement(QListWidget.Movement.Static)
-        self.film.setIconSize(QSize(150, 100))
-        self.film.setGridSize(QSize(184, 158))
-        self.film.setFixedHeight(180)
-        self.film.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        # Non-destructive preview exposure bar (single photo / same group, never touches originals)
+        ev_bar = QHBoxLayout()
+        ev_bar.setContentsMargins(0, 0, 0, 0)
+        ev_bar.setSpacing(6)
+        ev_title = QLabel('预览曝光')
+        ev_title.setObjectName('muted')
+        ev_title.setToolTip('仅调整软件预览亮度，绝不修改原始 RAW / JPEG 文件（快捷键 [ / ] / \\）')
+        ev_bar.addWidget(ev_title)
+
+        self.ev_minus_button = self.button('-0.5', lambda: self.nudge_exposure_ev(-0.5), ev_bar)
+        self.ev_minus_button.setToolTip('预览曝光 -0.5 EV（快捷键 [）')
+
+        self.ev_slider = QSlider(Qt.Orientation.Horizontal)
+        self.ev_slider.setRange(int(MIN_EV * 100), int(MAX_EV * 100))
+        self.ev_slider.setSingleStep(10)
+        self.ev_slider.setPageStep(50)
+        self.ev_slider.setValue(0)
+        self.ev_slider.setFixedWidth(160)
+        self.ev_slider.setToolTip('预览曝光微调 (-3.0 ~ +3.0 EV)，绝不修改原文件')
+        self.ev_slider.valueChanged.connect(self._on_ev_slider_changed)
+        self.ev_slider.sliderReleased.connect(self._persist_current_ev)
+        ev_bar.addWidget(self.ev_slider)
+
+        self.ev_plus_button = self.button('+0.5', lambda: self.nudge_exposure_ev(0.5), ev_bar)
+        self.ev_plus_button.setToolTip('预览曝光 +0.5 EV（快捷键 ]）')
+
+        self.ev_label = QLabel('0.00 EV')
+        self.ev_label.setObjectName('badgeNeutral')
+        self.ev_label.setFixedWidth(86)
+        self.ev_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ev_bar.addWidget(self.ev_label)
+
+        self.ev_reset_button = self.button('重置', lambda: self.set_exposure_ev(0.0), ev_bar)
+        self.ev_reset_button.setToolTip('将当前照片预览曝光重置为 0.00 EV（快捷键 \\）')
+        self.ev_group_button = self.button('应用到同组', self.apply_exposure_to_group, ev_bar)
+        self.ev_group_button.setToolTip('将当前预览曝光同步应用到同一连拍组的所有照片（仅影响预览，不改动原文件）')
+        ev_bar.addStretch()
+
+        ev_hint = QLabel('仅预览生效 · 绝不改动原文件')
+        ev_hint.setObjectName('muted')
+        ev_bar.addWidget(ev_hint)
+        controls_outer.addLayout(ev_bar)
+
+        ml.addWidget(self.controls_widget)
+
+        # Horizontal-only thumbnail filmstrip (wheel scrolls left/right, no vertical jitter!)
+        self.film = FilmStrip()
         self.film.horizontalScrollBar().valueChanged.connect(self.load_visible_icons)
         self.loaded_icons: set[int] = set()
-        self.film.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.film.currentItemChanged.connect(self.select_photo)
         self.film.itemSelectionChanged.connect(self._update_trash_buttons)
         ml.addWidget(self.film)
-        split.addWidget(middle)
+        self.main_splitter.addWidget(middle)
 
         # Right inspector
-        right = QWidget()
-        rl = QVBoxLayout(right)
+        self.right_pane = QWidget()
+        rl = QVBoxLayout(self.right_pane)
         rl.setContentsMargins(8, 0, 0, 0)
         rl.setSpacing(6)
         rlbl = QLabel('照片详情与焦点')
@@ -291,10 +435,10 @@ class Window(QMainWindow):
         self.info = QLabel(
             '支持 RAW (含 Sony A7R6) / JPEG / TIFF\n\n'
             '← → 切换照片 · P 保留 · X 待删除 · U 取消\n'
-            'F 适应 · 1 (100%) · 2 (200%)\n'
-            '滚轮围绕鼠标缩放（最大 200%）\n'
-            '双击该处 100% 放大 · 左键拖动\n'
-            'R 框选任意区域 1:1 测焦'
+            'F 适应 · 1 (100%) · 2 (200%) · F11 全屏\n'
+            '滚轮围绕鼠标缩放（最大 200%）· 左键拖动\n'
+            'A 对准拍摄焦点 · R 手动框选测焦\n'
+            '[ / ] / \\ 调节预览曝光（不改动原件）'
         )
         self.info.setWordWrap(True)
         self.info.setTextFormat(Qt.TextFormat.PlainText)
@@ -332,12 +476,12 @@ class Window(QMainWindow):
         note.setWordWrap(True)
         note.setObjectName('muted')
         rl.addWidget(note)
-        split.addWidget(right)
+        self.main_splitter.addWidget(self.right_pane)
 
-        split.setSizes([235, 935, 310])
-        left.setMinimumWidth(195)
-        right.setMinimumWidth(260)
-        right.setMaximumWidth(390)
+        self.main_splitter.setSizes([235, 935, 310])
+        self.left_pane.setMinimumWidth(195)
+        self.right_pane.setMinimumWidth(260)
+        self.right_pane.setMaximumWidth(390)
 
     def _bind_shortcuts(self) -> None:
         self.shortcuts = []
@@ -349,7 +493,13 @@ class Window(QMainWindow):
             ('1', lambda: self.viewer.zoom(1.0)),
             ('2', lambda: self.viewer.zoom(2.0)),
             ('B', lambda: self.overlay_button.toggle()),
+            ('A', self.jump_to_camera_af),
             ('R', lambda: self.roi_button.toggle()),
+            ('F11', lambda: self.toggle_fullscreen()),
+            ('Escape', self._on_escape),
+            ('[', lambda: self.nudge_exposure_ev(-0.5)),
+            (']', lambda: self.nudge_exposure_ev(0.5)),
+            ('\\', lambda: self.set_exposure_ev(0.0)),
             ('Right', lambda: self.move(1)),
             ('Left', lambda: self.move(-1)),
         ]
@@ -358,13 +508,160 @@ class Window(QMainWindow):
             shortcut.activated.connect(lambda f=fn: f() if not self.search.hasFocus() else None)
             self.shortcuts.append(shortcut)
 
+    def _on_escape(self) -> None:
+        if self.roi_button.isChecked():
+            self.roi_button.setChecked(False)
+        elif self.is_fullscreen:
+            self.toggle_fullscreen(False)
+
+    def _on_zoom_text_changed(self, text: str) -> None:
+        self.zoom_label.setText(text)
+        self.fs_zoom.setText(text)
+
+    # ---- Fullscreen Viewing ----
+    def toggle_fullscreen(self, enabled: bool | None = None) -> None:
+        target = (not self.is_fullscreen) if enabled is None else bool(enabled)
+        if target == self.is_fullscreen:
+            return
+        self.is_fullscreen = target
+        self.fullscreen_button.blockSignals(True)
+        self.fullscreen_button.setChecked(target)
+        self.fullscreen_button.blockSignals(False)
+
+        if target:
+            self._was_maximized = self.isMaximized()
+            self._saved_splitter_sizes = self.main_splitter.sizes()
+            self.header_widget.hide()
+            self.left_pane.hide()
+            self.right_pane.hide()
+            self.toolbar_widget.hide()
+            self.controls_widget.hide()
+            self.film.hide()
+            self.statusBar().hide()
+            self.outer_layout.setContentsMargins(0, 0, 0, 0)
+            self.outer_layout.setSpacing(0)
+            self.fullscreen_hud.show()
+            self._update_fullscreen_hud()
+            self.showFullScreen()
+        else:
+            self.fullscreen_hud.hide()
+            self.header_widget.show()
+            self.left_pane.show()
+            self.right_pane.show()
+            self.toolbar_widget.show()
+            self.controls_widget.show()
+            self.film.show()
+            self.statusBar().show()
+            self.outer_layout.setContentsMargins(16, 12, 16, 8)
+            self.outer_layout.setSpacing(10)
+            if self._saved_splitter_sizes:
+                self.main_splitter.setSizes(self._saved_splitter_sizes)
+            if self._was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+
+        QTimer.singleShot(0, lambda: self.viewer.fit() if self.viewer.fitted and self.viewer.pixmap else None)
+
+    def _update_fullscreen_hud(self) -> None:
+        p = self.current
+        if not p:
+            self.fs_title.setText('当前无照片')
+            self.fs_focus.setText('焦点：—')
+            self.fs_ev.setText('0.00 EV')
+            self.fs_mark.setText('')
+            return
+        idx = self.film.currentRow() + 1
+        total = self.film.count()
+        self.fs_title.setText(f'{idx}/{total} · {Path(p.path).name}')
+        self.fs_focus.setText(f'焦点：{p.focus_status} ({p.score:.1f}分)' if p.score > 0 else f'焦点：{p.focus_status}')
+        self.fs_ev.setText(f'曝光 {_format_ev(p.exposure_ev)}')
+        mark_map = {'pick': '✓ 已保留', 'reject': '× 待删除', '': '○ 未标记'}
+        self.fs_mark.setText(mark_map.get(p.mark, ''))
+
+    # ---- Non-Destructive Preview Exposure ----
+    def _sync_exposure_controls(self, photo: Photo | None) -> None:
+        ev = clamp_ev(photo.exposure_ev) if photo else 0.0
+        self.ev_slider.blockSignals(True)
+        self.ev_slider.setValue(int(round(ev * 100)))
+        self.ev_slider.blockSignals(False)
+        self.ev_label.setText(_format_ev(ev))
+        has_photo = photo is not None
+        self.ev_slider.setEnabled(has_photo)
+        self.ev_minus_button.setEnabled(has_photo)
+        self.ev_plus_button.setEnabled(has_photo)
+        self.ev_reset_button.setEnabled(has_photo)
+        self.ev_group_button.setEnabled(has_photo)
+
+    def _on_ev_slider_changed(self, raw_val: int) -> None:
+        if not self.current:
+            return
+        ev = clamp_ev(raw_val / 100.0)
+        self.current.exposure_ev = ev
+        self.ev_label.setText(_format_ev(ev))
+        self.viewer.set_exposure_ev(ev)
+        if self.is_fullscreen:
+            self._update_fullscreen_hud()
+
+    def _persist_current_ev(self) -> None:
+        if self.current:
+            self.persist([self.current])
+            self.statusBar().showMessage(
+                f'预览曝光已调整为 {_format_ev(self.current.exposure_ev)}（仅预览，绝不改动原文件）'
+            )
+
+    def set_exposure_ev(self, ev: float, persist: bool = True) -> None:
+        if not self.current:
+            return
+        ev = clamp_ev(ev)
+        self.current.exposure_ev = ev
+        self._sync_exposure_controls(self.current)
+        self.viewer.set_exposure_ev(ev)
+        if persist:
+            self.persist([self.current])
+        if self.is_fullscreen:
+            self._update_fullscreen_hud()
+        self.statusBar().showMessage(f'预览曝光：{_format_ev(ev)}（仅软件预览，未改动原文件）')
+
+    def nudge_exposure_ev(self, delta: float) -> None:
+        if not self.current:
+            return
+        self.set_exposure_ev(self.current.exposure_ev + delta, persist=True)
+
+    def apply_exposure_to_group(self) -> None:
+        """Apply current photo's preview EV to all photos in the same burst group (originals untouched)."""
+        if not self.current:
+            return
+        ev = clamp_ev(self.current.exposure_ev)
+        gid = self.current.group
+        if gid:
+            targets = [p for p in self.photos if p.group == gid]
+        else:
+            targets = self.selected_photos() or [self.current]
+        for photo in targets:
+            photo.exposure_ev = ev
+        self.persist(targets)
+        self.viewer.set_exposure_ev(ev)
+        self.statusBar().showMessage(
+            f'已将预览曝光 {_format_ev(ev)} 同步应用到同组 {len(targets)} 张照片（仅预览，未改动任何原文件）'
+        )
+
+    def jump_to_camera_af(self) -> None:
+        if not self.current:
+            return
+        if self.viewer.focus_camera_af():
+            src = (self.current.exif or {}).get('af_point', {}).get('source', '相机拍摄对焦点')
+            self.statusBar().showMessage(f'已放大至{src}')
+        else:
+            self.statusBar().showMessage('该照片未检出相机拍摄对焦点（Sony/富士原生支持；佳能/尼康可安装系统 ExifTool 自动识别）')
+
     # ---- Drag-and-drop import ----
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
-        if self.busy:
+        if self.busy or self.analyzing:
             return
         urls = event.mimeData().urls()
         dropped = [Path(u.toLocalFile()) for u in urls if u.isLocalFile()]
@@ -380,27 +677,45 @@ class Window(QMainWindow):
         layout.addWidget(button)
         return button
 
-    def run_job(self, work, done, blocking: bool = False) -> Job:
-        job = Job(work)
+    def run_job(
+        self,
+        work,
+        done,
+        blocking: bool = False,
+        item_done=None,
+        analyzing: bool = False,
+    ) -> Job:
+        job = Job(work, pass_item_done=(item_done is not None))
         self.jobs.add(job)
         job.signals.done.connect(done)
         job.signals.error.connect(self.error)
         job.signals.progress.connect(self.report)
+        if item_done is not None:
+            job.signals.item_done.connect(item_done)
         job.signals.finished.connect(lambda j=job: self.jobs.discard(j))
-        if blocking:
+        if analyzing:
+            self.set_analyzing(True)
+            job.signals.finished.connect(lambda: self.set_analyzing(False))
+        elif blocking:
             self.set_busy(True)
             job.signals.finished.connect(lambda: self.set_busy(False))
         self.pool.start(job)
         return job
 
     def report(self, n: int, total: int, message: str) -> None:
-        self.progress.setRange(0, max(1, total))
-        self.progress.setValue(min(n, max(1, total)))
-        self.statusBar().showMessage(message)
+        pct = max(0.0, min(100.0, (float(n) / float(max(1, total))) * 100.0))
+        self._last_progress_pct = pct
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(int(round(pct * 10.0)))
+        self.progress_pct.setText(f'{pct:.1f}%')
+        self.progress_msg.setText(message)
+        self.statusBar().showMessage(f'[{pct:.1f}%] {message}')
+        if self.is_fullscreen:
+            self._update_fullscreen_hud()
 
-    def set_busy(self, value: bool) -> None:
-        self.busy = value
-        widgets = (
+    def _sync_action_enabled_state(self) -> None:
+        locked = self.busy or self.analyzing
+        batch_widgets = (
             self.remove_bird_button,
             self.location_button,
             self.import_files_button,
@@ -416,12 +731,28 @@ class Window(QMainWindow):
             self.recycle_all_button,
             self.roi_button,
         )
-        for w in widgets:
-            w.setEnabled(not value)
-        self.progress.setVisible(value)
-        self.cancel_button.setVisible(value)
+        for w in batch_widgets:
+            w.setEnabled(not locked)
+        self.progress_wrap.setVisible(locked)
+        self.cancel_button.setVisible(locked)
+        if not locked:
+            self._update_trash_buttons()
+        if self.is_fullscreen:
+            self._update_fullscreen_hud()
+
+    def set_busy(self, value: bool) -> None:
+        self.busy = value
         if value:
             self.cancelled = False
+            self.report(0, 1000, '准备任务…')
+        self._sync_action_enabled_state()
+
+    def set_analyzing(self, value: bool) -> None:
+        self.analyzing = value
+        if value:
+            self.cancelled = False
+            self.report(0, 1000, '正在准备识别…')
+        self._sync_action_enabled_state()
 
     def cancel(self) -> None:
         self.cancelled = True
@@ -451,6 +782,7 @@ class Window(QMainWindow):
             self.distance = float(config.get('distance', self.distance))
             self.use_regional_prior = bool(config.get('use_regional_prior', self.use_regional_prior))
             self.detect_non_bird = bool(config.get('detect_non_bird', self.detect_non_bird))
+            self.use_camera_af = bool(config.get('use_camera_af', self.use_camera_af))
             self.multi_bird_policy = str(config.get('multi_bird_policy', self.multi_bird_policy))
             self.api_config = dict(config.get('api_config', {})) if isinstance(config.get('api_config'), dict) else {}
             self._pref_auto_advance = bool(config.get('auto_advance', True))
@@ -469,6 +801,7 @@ class Window(QMainWindow):
             'distance': self.distance,
             'use_regional_prior': self.use_regional_prior,
             'detect_non_bird': self.detect_non_bird,
+            'use_camera_af': self.use_camera_af,
             'multi_bird_policy': self.multi_bird_policy,
             'api_config': self.api_config,
             'auto_advance': self.auto_advance.isChecked() if hasattr(self, 'auto_advance') else self._pref_auto_advance,
@@ -519,7 +852,35 @@ class Window(QMainWindow):
 
         self.setEnabled(False)
         job = self.run_job(work, done, blocking=True)
-        # Connect directly to the returned job (fixes StopIteration race condition!)
+        job.signals.finished.connect(lambda: self.setEnabled(True))
+
+    def change_runtime(self, target, migrate: bool = True) -> None:
+        """Safely relocate the Python dependency environment directory after installation."""
+        target = Path(target).expanduser().resolve()
+        old_root = Path(self.runtime_dir).expanduser().resolve()
+        if target == old_root:
+            return
+        if self.jobs:
+            self.error('请等待当前后台任务结束后再迁移依赖安装位置。')
+            return
+
+        def work(progress):
+            destination = relocate_runtime(old_root, target, migrate=migrate, progress=progress.emit)
+            save_runtime_location(self.runtime_config, destination)
+            return destination
+
+        def done(destination: Path):
+            self.runtime_dir = destination
+            self.statusBar().showMessage(f'依赖安装位置已切换到 {destination}（旧目录保留备份，下次启动自动使用新位置）')
+            QMessageBox.information(
+                self,
+                '依赖安装位置已更新',
+                f'Python 依赖环境已安全配置到：\n{destination}\n\n'
+                '旧环境保留为备份；下次启动 BirdCull 时将自动使用新位置的依赖。',
+            )
+
+        self.setEnabled(False)
+        job = self.run_job(work, done, blocking=True)
         job.signals.finished.connect(lambda: self.setEnabled(True))
 
     def settings(self) -> None:
@@ -534,6 +895,7 @@ class Window(QMainWindow):
             self.location = dialog.location_payload()
             self.use_regional_prior = dialog.use_regional_prior.isChecked()
             self.detect_non_bird = dialog.detect_non_bird.isChecked()
+            self.use_camera_af = dialog.use_camera_af.isChecked()
             self.multi_bird_policy = str(dialog.multi_bird_policy.currentData() or 'primary')
             self.min_bird_area = dialog.min_area.value() / 100.0
             self.api_config = {
@@ -544,9 +906,21 @@ class Window(QMainWindow):
             try:
                 self.save_preferences()
                 self.engine = None
-                if not dialog.cache_path.text().strip():
+                new_cache = dialog.cache_path.text().strip()
+                new_runtime = dialog.runtime_path.text().strip()
+                if not new_cache:
                     raise ValueError('缓存路径不能为空')
-                self.change_cache(dialog.cache_path.text().strip(), dialog.migrate_cache.isChecked())
+                cache_changed = Path(new_cache).expanduser().resolve() != self.library.cache.resolve()
+                runtime_changed = bool(new_runtime) and (
+                    Path(new_runtime).expanduser().resolve() != Path(self.runtime_dir).expanduser().resolve()
+                )
+                if cache_changed and runtime_changed:
+                    self.error('请分两次保存：先迁移软件缓存目录，再迁移依赖安装位置。')
+                    self.change_cache(new_cache, dialog.migrate_cache.isChecked())
+                elif cache_changed:
+                    self.change_cache(new_cache, dialog.migrate_cache.isChecked())
+                elif runtime_changed:
+                    self.change_runtime(new_runtime, dialog.migrate_runtime.isChecked())
             except (OSError, ValueError) as exc:
                 self.error(str(exc))
 
@@ -590,8 +964,9 @@ class Window(QMainWindow):
                 try:
                     if existing.get(str(path.resolve())) != signature(path):
                         photo = self.library.import_one(path)
-                        # Preserve EXIF GPS location if present; otherwise apply default settings location
-                        if not photo.location or photo.location.get('region', '未指定') == '未指定' and not photo.location.get('place'):
+                        if not photo.location or (
+                            photo.location.get('region', '未指定') == '未指定' and not photo.location.get('place')
+                        ):
                             photo.location = dict(default_loc)
                         added.append(photo)
                 except Exception as exc:
@@ -604,7 +979,6 @@ class Window(QMainWindow):
             replaced_paths = {p.path for p in added}
             self.photos = [p for p in self.photos if p.path not in replaced_paths] + added
 
-            # Respect persisted manual grouping; assign new photos cleanly
             old_groups = {p.signature: p.group for p in self.photos if p.group}
             group_photos(self.photos, self.gap * 60, self.distance, self.burst_gap)
             retained: dict[str, set[str]] = {}
@@ -635,6 +1009,20 @@ class Window(QMainWindow):
         self.sort_mode = str(self.sort_combo.currentData() or 'score_desc')
         self.refresh_film()
 
+    def _group_label(self, index: int, grp_photos: list[Photo]) -> str:
+        best = max((p.score for p in grp_photos), default=0.0)
+        top_sp = ''
+        for p in grp_photos:
+            for b in p.birds:
+                sp = str(b.get('species', ''))
+                if sp and '待确认' not in sp:
+                    top_sp = sp.split(' / ')[0].removeprefix('疑似：')
+                    break
+            if top_sp:
+                break
+        extra = f' · {top_sp}' if top_sp else (f' · 最高 {best:.0f}分' if best > 0 else '')
+        return f'组 {index:02d}  ({len(grp_photos)} 张){extra}\n{datetime.fromtimestamp(grp_photos[0].timestamp):%m-%d %H:%M}'
+
     def refresh_groups(self) -> None:
         mode = self.mode
         self.groups.blockSignals(True)
@@ -650,19 +1038,7 @@ class Window(QMainWindow):
         for p in sorted(self.photos, key=lambda item: item.timestamp):
             counts.setdefault(p.group, []).append(p)
         for n, (gid, grp_photos) in enumerate(counts.items(), 1):
-            best = max((p.score for p in grp_photos), default=0.0)
-            top_sp = ''
-            for p in grp_photos:
-                for b in p.birds:
-                    sp = str(b.get('species', ''))
-                    if sp and '待确认' not in sp:
-                        top_sp = sp.split(' / ')[0].removeprefix('疑似：')
-                        break
-                if top_sp:
-                    break
-            extra = f' · {top_sp}' if top_sp else (f' · 最高 {best:.0f}分' if best > 0 else '')
-            label = f'组 {n:02d}  ({len(grp_photos)} 张){extra}\n{datetime.fromtimestamp(grp_photos[0].timestamp):%m-%d %H:%M}'
-            entries.append((gid, label))
+            entries.append((gid, self._group_label(n, grp_photos)))
 
         selected = 0
         for idx, (gid, label) in enumerate(entries):
@@ -675,6 +1051,19 @@ class Window(QMainWindow):
         self.groups.blockSignals(False)
         self.mode = entries[selected][0]
         self.refresh_film()
+
+    def _update_group_sidebar_label(self, gid: str) -> None:
+        """Update a single group's sidebar label in-place during live streaming without resetting view."""
+        if not gid:
+            return
+        grp_photos = sorted((p for p in self.photos if p.group == gid), key=lambda item: item.timestamp)
+        if not grp_photos:
+            return
+        for row in range(4, self.groups.count()):
+            item = self.groups.item(row)
+            if item and item.data(Qt.ItemDataRole.UserRole) == gid:
+                item.setText(self._group_label(row - 3, grp_photos))
+                break
 
     def select_group(self, item, previous) -> None:
         if item:
@@ -740,7 +1129,6 @@ class Window(QMainWindow):
         for i, p in enumerate(visible):
             item = QListWidgetItem(self._film_item_text(p))
             item.setData(Qt.ItemDataRole.UserRole, p.signature)
-            # Prefer fast 320px thumbnail over 2560px preview for smooth scrolling
             thumb_src = p.thumb if (p.thumb and Path(p.thumb).is_file()) else p.preview
             item.setData(Qt.ItemDataRole.UserRole + 1, thumb_src)
             item.setToolTip(p.path)
@@ -760,14 +1148,15 @@ class Window(QMainWindow):
         else:
             self.current = None
             self.load_token += 1
-            self.viewer.scene().clear()
-            self.viewer.pixmap = None
-            self.viewer.photo = None
+            self.viewer.clear_view()
+            self._sync_exposure_controls(None)
             self.info.setText('当前视图没有照片')
             self.focus_badge.setText('焦点：—')
             self.focus_badge.setObjectName('badgeNeutral')
             self.focus_badge.style().polish(self.focus_badge)
             self.bird_list.clear()
+            if self.is_fullscreen:
+                self._update_fullscreen_hud()
 
     def _update_trash_buttons(self) -> None:
         in_reject = self.mode == '@reject'
@@ -777,9 +1166,9 @@ class Window(QMainWindow):
             sel_count = sum(1 for p in self.selected_photos() if p.mark == 'reject')
             total_rej = sum(1 for p in self.photos if p.mark == 'reject')
             self.recycle_button.setText(f'移入回收站（所选 {sel_count} 张）')
-            self.recycle_button.setEnabled(sel_count > 0 and not self.busy)
+            self.recycle_button.setEnabled(sel_count > 0 and not (self.busy or self.analyzing))
             self.recycle_all_button.setText(f'一键全部移入回收站（共 {total_rej} 张）')
-            self.recycle_all_button.setEnabled(total_rej > 0 and not self.busy)
+            self.recycle_all_button.setEnabled(total_rej > 0 and not (self.busy or self.analyzing))
 
     def load_visible_icons(self) -> None:
         first = max(0, self.film.horizontalScrollBar().value() // 184 - 2)
@@ -802,7 +1191,6 @@ class Window(QMainWindow):
     def select_photo(self, item, previous) -> None:
         if not item:
             return
-        # Preserve zoom & pan across burst switching even if previous full decode was still pending!
         zoom = None
         center = None
         if self.keep_zoom.isChecked() and self.viewer.pixmap and not self.viewer.fitted:
@@ -827,13 +1215,15 @@ class Window(QMainWindow):
 
         with Image.open(self.current.preview) as im:
             self.viewer.show_image(im.convert('RGB'), self.current, full=False)
+        self._sync_exposure_controls(self.current)
         self.update_info()
+        if self.is_fullscreen:
+            self._update_fullscreen_hud()
+
         if zoom and zoom > 0.05:
             u, v = center if center else (0.5, 0.5)
             sz = self.viewer.pixmap.pixmap().size()
             vp_center = self.viewer.viewport().rect().center()
-            from PySide6.QtCore import QPointF
-
             self.viewer.apply_zoom(zoom, vp_center, QPointF(u * sz.width(), v * sz.height()))
             self.load_full(zoom, center)
 
@@ -866,6 +1256,9 @@ class Window(QMainWindow):
             if x
         )
         cam_line = ' '.join(x for x in (exif.get('body', ''), exif.get('lens', '')) if x) or p.camera.replace('|', ' ').strip()
+        af = exif.get('af_point')
+        af_line = f'拍摄焦点：{af.get("source", "已读取")} ({af["u"]:.2f}, {af["v"]:.2f})\n' if isinstance(af, dict) and 'u' in af else ''
+        ev_line = f'预览曝光：{_format_ev(p.exposure_ev)}（未改动原件）\n' if abs(p.exposure_ev) >= 1e-3 else ''
 
         self.info.setText(
             f'{Path(p.path).name}  ({p.width} × {p.height})\n'
@@ -874,19 +1267,23 @@ class Window(QMainWindow):
             f'{specs + chr(10) if specs else ""}\n'
             f'焦点综合  {p.score:.1f} / 100 · {p.focus_status}\n'
             f'主体细节  {p.sharpness:.1f} · 曝光保留 {p.exposure:.1f}%\n'
-            f'{p.score_source}\n\n'
+            f'{p.score_source}\n'
+            f'{af_line}'
+            f'{ev_line}\n'
             f'状态：{p.ai_status}\n'
             f'解码：{p.decode_source or "预览"}\n'
             f'地点：{format_location(p.location)}'
         )
         self._style_focus_badge(p.focus_status, p.score)
+        self.af_jump_button.setEnabled(isinstance(af, dict) and 'u' in af)
 
         self.bird_list.clear()
         for n, subj in enumerate(p.birds, 1):
             bg_c = subj.get('bg_contrast')
             bg_str = f' · 焦外对比 {bg_c:.1f}x' if isinstance(bg_c, (int, float)) and bg_c != 1.0 else ''
+            af_tag = ' ◎相机焦点' if subj.get('is_camera_af_target') else ''
             lines = [
-                f'{n}. {subj.get("species", "主体")} · {subj.get("score", 0.0):.1f}分',
+                f'{n}. {subj.get("species", "主体")} · {subj.get("score", 0.0):.1f}分{af_tag}',
                 f'{subj.get("focus_status", "待评估")}{bg_str}',
             ]
             for c in subj.get('candidates', []):
@@ -894,6 +1291,9 @@ class Window(QMainWindow):
                 reg_tag = ' ★本地' if c.get('regional_boost') else ''
                 lines.append(f'  • {c["name"]}{sci}  {c["confidence"]:.0%}{reg_tag}')
             self.bird_list.addItem('\n'.join(lines))
+
+        if self.is_fullscreen:
+            self._update_fullscreen_hud()
 
     def load_full(self, factor: float, center: tuple[float, float] | None = None) -> None:
         if not self.current:
@@ -936,12 +1336,12 @@ class Window(QMainWindow):
 
     def _evaluate_manual_roi(self, x1: float, y1: float, x2: float, y2: float) -> None:
         self.roi_button.setChecked(False)
-        if not self.current or self.busy:
+        if not self.current or self.busy or self.analyzing:
             return
         photo = self.current
 
         def work(progress):
-            progress.emit(1, 2, '正在原图 1:1 评估手动框选区域焦点…')
+            progress.emit(250, 1000, '正在原图 1:1 评估手动框选区域焦点…')
             full = read_image(Path(photo.path), full=True)
             try:
                 pw = photo.preview_width or 1
@@ -966,6 +1366,7 @@ class Window(QMainWindow):
             finally:
                 full.close()
 
+            progress.emit(1000, 1000, '手动测焦完成')
             fp = metrics.get('focus_point')
             preview_fp = [round((bounds[0] + fp[0]) / sx, 1), round((bounds[1] + fp[1]) / sy, 1)] if fp else None
             subj = {
@@ -1006,7 +1407,7 @@ class Window(QMainWindow):
         self.run_job(work, done, blocking=True)
 
     def apply_location(self) -> None:
-        if self.busy:
+        if self.busy or self.analyzing:
             return
         targets = self.selected_photos()
         if not targets:
@@ -1018,7 +1419,7 @@ class Window(QMainWindow):
         self.statusBar().showMessage(f'已更新 {len(targets)} 张照片的拍摄地点（未改写原件）')
 
     def remove_bird(self) -> None:
-        if self.busy or not self.current:
+        if self.busy or self.analyzing or not self.current:
             return
         row = self.bird_list.currentRow()
         if not 0 <= row < len(self.current.birds):
@@ -1041,11 +1442,13 @@ class Window(QMainWindow):
         self.persist([p])
         self.viewer.redraw_overlays()
         self.update_info()
-        # Update only the film item text instead of reloading the entire viewer
+        self._update_film_item_text(p)
+
+    def _update_film_item_text(self, photo: Photo) -> None:
         for i in range(self.film.count()):
             it = self.film.item(i)
-            if it and it.data(Qt.ItemDataRole.UserRole) == p.signature:
-                it.setText(self._film_item_text(p))
+            if it and it.data(Qt.ItemDataRole.UserRole) == photo.signature:
+                it.setText(self._film_item_text(photo))
                 break
 
     def selected_photos(self) -> list[Photo]:
@@ -1053,6 +1456,7 @@ class Window(QMainWindow):
         return [p for p in self.photos if p.signature in ids]
 
     def mark(self, mark: str) -> None:
+        # Allowed even while background AI recognition is streaming results!
         if self.busy:
             return
         selected = self.selected_photos()
@@ -1064,7 +1468,6 @@ class Window(QMainWindow):
         self.persist(selected)
 
         if self.mode in ('@pick', '@reject', '@unmarked'):
-            # Update sidebar counts + refresh filtered film cleanly
             self.refresh_groups()
             if self.auto_advance.isChecked() and len(selected) == 1 and self.film.count() > 0:
                 self.film.setCurrentRow(min(row, self.film.count() - 1))
@@ -1078,20 +1481,22 @@ class Window(QMainWindow):
                 item.setText(self._film_item_text(p))
             if self.auto_advance.isChecked() and len(selected) == 1 and self.film.count() > 0:
                 self.film.setCurrentRow(min(row + 1, self.film.count() - 1))
+        if self.is_fullscreen:
+            self._update_fullscreen_hud()
 
     def move(self, step: int) -> None:
         if self.film.count():
             self.film.setCurrentRow(max(0, min(self.film.count() - 1, self.film.currentRow() + step)))
 
     def regroup(self) -> None:
-        if self.busy:
+        if self.busy or self.analyzing:
             return
         group_photos(self.photos, self.gap * 60, self.distance, self.burst_gap)
         self.persist()
         self.refresh_groups()
 
     def merge(self) -> None:
-        if self.busy:
+        if self.busy or self.analyzing:
             return
         selected = self.selected_photos()
         if len(selected) < 2:
@@ -1103,7 +1508,7 @@ class Window(QMainWindow):
         self.refresh_groups()
 
     def split_selected(self) -> None:
-        if self.busy:
+        if self.busy or self.analyzing:
             return
         selected = self.selected_photos()
         if not selected:
@@ -1113,49 +1518,71 @@ class Window(QMainWindow):
         self.persist()
         self.refresh_groups()
 
+    def _apply_live_photo_result(self, new: Photo) -> None:
+        """Stream an individual photo's completed analysis immediately into UI & SQLite."""
+        target = next((p for p in self.photos if p.signature == new.signature), None)
+        if target is None:
+            return
+        # Update ONLY recognition/focus fields; preserve user's live mark, group, and exposure_ev!
+        target.birds = new.birds
+        target.ai_status = new.ai_status
+        target.location = new.location
+        target.decode_source = new.decode_source
+        target.width, target.height = new.width, new.height
+        target.sharpness = new.sharpness
+        target.exposure = new.exposure
+        target.score = new.score
+        target.focus_status = new.focus_status
+        target.score_source = new.score_source
+
+        self.persist([target])
+        self._update_film_item_text(target)
+        self._update_group_sidebar_label(target.group)
+        if self.current and self.current.signature == target.signature:
+            self.viewer.redraw_overlays()
+            self.update_info()
+
     def quick_focus_selected(self) -> None:
-        """Pure-CV non-bird subject focus evaluation (works even without PyTorch / AI deps!)."""
-        if self.busy:
+        """Pure-CV / camera-AF focus evaluation with streaming live results and 0.1% progress."""
+        if self.busy or self.analyzing:
             return
         targets = self.selected_photos() or self.visible_photos()
         if not targets:
             self.statusBar().showMessage('请先导入或选择照片')
             return
+        use_af = self.use_camera_af
 
-        def work(progress):
+        def work(progress, item_done):
             results: list[Photo] = []
             errors: list[str] = []
+            total = max(1, len(targets))
             for n, p in enumerate(targets):
                 if self.cancelled:
                     break
+                name = Path(p.path).name
+                progress.emit(int(round(((n + 0.25) / total) * 1000)), 1000, f'主体测焦 {n + 1}/{total} · {name}')
                 copy = replace(p)
                 try:
-                    analyze_non_bird_focus(copy)
+                    analyze_non_bird_focus(copy, use_camera_af=use_af)
                     results.append(copy)
+                    item_done.emit(copy)
                 except Exception as exc:
-                    errors.append(f'{Path(p.path).name}: {exc}')
-                progress.emit(n + 1, len(targets), f'主体测焦 {n + 1}/{len(targets)} · {Path(p.path).name}')
+                    errors.append(f'{name}: {exc}')
+                progress.emit(int(round(((n + 1) / total) * 1000)), 1000, f'已完成 {n + 1}/{total} · {name}')
             return results, errors
 
         def done(result):
             results, errors = result
-            index = {p.signature: p for p in results}
-            for p in self.photos:
-                if p.signature in index:
-                    new = index[p.signature]
-                    p.birds, p.ai_status, p.decode_source = new.birds, new.ai_status, new.decode_source
-                    p.sharpness, p.exposure, p.score = new.sharpness, new.exposure, new.score
-                    p.focus_status, p.score_source = new.focus_status, new.score_source
             self.persist()
             self.refresh_groups()
-            self.statusBar().showMessage(f'通用主体测焦完成 {len(results)} 张，失败 {len(errors)} 张')
+            self.statusBar().showMessage(f'主体测焦完成 {len(results)} 张，失败 {len(errors)} 张')
             if errors:
                 self.error('\n'.join(errors[:20]))
 
-        self.run_job(work, done, blocking=True)
+        self.run_job(work, done, item_done=self._apply_live_photo_result, analyzing=True)
 
     def analyze(self, scope: str = 'selected') -> None:
-        if not self.photos or self.busy:
+        if not self.photos or self.busy or self.analyzing:
             return
         if scope == 'visible':
             targets = self.visible_photos()
@@ -1183,8 +1610,9 @@ class Window(QMainWindow):
         result = QMessageBox.question(
             self,
             '开始识别与主体焦点分析',
-            f'将分析{scope_desc} {len(targets)} 张照片。\n'
+            f'将分析{scope_desc} {len(targets)} 张照片（识别过程中已完成的将立即展示，可随时浏览与选片）。\n'
             f'模型/接口：{self.classifier}\n'
+            f'优先使用相机拍摄对焦点：{"已开启" if self.use_camera_af else "已关闭"}\n'
             f'非鸟类普通照片焦点识别：{"已开启" if self.detect_non_bird else "已关闭"}\n'
             '首次使用本地大模型会下载权重并构建物种特征缓存；照片仅在本地处理（云端 BirdID 接口除外）。继续？',
         )
@@ -1192,15 +1620,27 @@ class Window(QMainWindow):
             return
 
         default_loc = dict(self.location)
+        use_af = self.use_camera_af
 
-        def work(progress):
+        def work(progress, item_done):
             self.configure_model_cache()
             from ..birdid import BirdAnalysisEngine
 
-            detector = self.detector
-            if detector in ('yolo11n.pt', 'yolo11s-seg.pt', 'yolo11m-seg.pt', 'yolo11l-seg.pt'):
-                detector = str(self.library.cache / detector)
-            if self.engine is None:
+            need_init = self.engine is None
+            init_weight = 150 if need_init else 0  # 0.0% -> 15.0% for model init, 15.0% -> 100.0% for photos
+            photo_span = 1000 - init_weight
+
+            if need_init:
+                progress.emit(5, 1000, '正在加载检测与鸟种识别模型…')
+                detector = self.detector
+                if detector in ('yolo11n.pt', 'yolo11s-seg.pt', 'yolo11m-seg.pt', 'yolo11l-seg.pt'):
+                    detector = str(self.library.cache / detector)
+
+                def _init_progress(cur: int, tot: int, msg: str) -> None:
+                    frac = float(cur) / float(max(1, tot))
+                    val = int(round(10 + frac * (init_weight - 10)))
+                    progress.emit(min(init_weight, max(5, val)), 1000, msg)
+
                 self.engine = BirdAnalysisEngine(
                     detector=detector,
                     classifier=self.classifier,
@@ -1209,53 +1649,65 @@ class Window(QMainWindow):
                     detect_non_bird=self.detect_non_bird,
                     use_regional_prior=self.use_regional_prior,
                     multi_bird_policy=self.multi_bird_policy,
+                    use_camera_af=use_af,
                     api_config=self.api_config,
-                    progress=progress.emit,
+                    progress=_init_progress,
                 )
+                progress.emit(init_weight, 1000, f'模型就绪 ({self.engine.device})，开始逐张识别…')
 
             results: list[Photo] = []
             errors: list[str] = []
+            total = max(1, len(targets))
             for n, p in enumerate(targets):
                 if self.cancelled:
                     break
+                name = Path(p.path).name
                 copy = replace(p)
+                slice_start = init_weight + (photo_span * n) / total
+                slice_width = photo_span / total
+
+                def _sub_progress(frac: float, stage: str, _s=slice_start, _w=slice_width, _idx=n, _nm=name) -> None:
+                    val = int(round(_s + frac * _w))
+                    progress.emit(
+                        min(1000, max(0, val)),
+                        1000,
+                        f'识别与测焦 {_idx + 1}/{total} · {_nm} · {stage}',
+                    )
+
                 try:
-                    # Only fill location if photo has none (NEVER overwrite EXIF GPS or custom location!)
-                    if not copy.location or (copy.location.get('region', '未指定') == '未指定' and not copy.location.get('place')):
+                    if not copy.location or (
+                        copy.location.get('region', '未指定') == '未指定' and not copy.location.get('place')
+                    ):
                         copy.location = dict(default_loc)
-                    self.engine.analyze(copy)
+                    try:
+                        self.engine.analyze(copy, sub_progress=_sub_progress)
+                    except TypeError:
+                        # Backward compatibility for custom/mocked engines without sub_progress arg
+                        self.engine.analyze(copy)
                     results.append(copy)
+                    item_done.emit(copy)
                 except Exception as exc:
-                    errors.append(f'{Path(p.path).name}: {exc}')
-                progress.emit(n + 1, len(targets), f'识别与测焦 {n + 1}/{len(targets)} · {self.engine.device}')
+                    errors.append(f'{name}: {exc}')
+                done_val = int(round(init_weight + (photo_span * (n + 1)) / total))
+                progress.emit(
+                    min(1000, done_val),
+                    1000,
+                    f'已完成 {n + 1}/{total} · {name} · {self.engine.device}',
+                )
             return results, errors
 
         def done(res):
             results, errors = res
-            index = {p.signature: p for p in results}
-            for p in self.photos:
-                if p.signature in index:
-                    new = index[p.signature]
-                    p.birds = new.birds
-                    p.ai_status = new.ai_status
-                    p.location = new.location
-                    p.decode_source = new.decode_source
-                    p.width, p.height = new.width, new.height
-                    p.sharpness = new.sharpness
-                    p.exposure = new.exposure
-                    p.score = new.score
-                    p.focus_status = new.focus_status
-                    p.score_source = new.score_source
             self.persist()
             self.refresh_groups()
             self.statusBar().showMessage(f'分析完成 {len(results)} 张，失败 {len(errors)} 张')
             if errors:
                 self.error('\n'.join(errors[:20]))
 
-        self.run_job(work, done, blocking=True)
+        self.run_job(work, done, item_done=self._apply_live_photo_result, analyzing=True)
 
     def recycle(self, all_rejected: bool = False) -> None:
-        if self.busy:
+        if self.busy or self.analyzing:
             return
         if all_rejected:
             targets = [p for p in self.photos if p.mark == 'reject']
@@ -1307,15 +1759,18 @@ class Window(QMainWindow):
 
 
 def main() -> None:
-    app = QApplication(sys.argv)
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--cache-dir', default=None)
+    known, remaining = parser.parse_known_args(sys.argv[1:])
+
+    app = QApplication([sys.argv[0], *remaining])
     app.setApplicationName('BirdCull')
     app.setOrganizationName('BirdCull')
     app.setStyle('Fusion')
     app.setStyleSheet(STYLE)
-    window = Window()
+    window = Window(cache=known.cache_dir)
     window.show()
-    if len(sys.argv) > 1:
-        inputs = [Path(arg) for arg in sys.argv[1:] if Path(arg).exists()]
-        if inputs:
-            window.import_paths(inputs)
+    inputs = [Path(arg) for arg in remaining if not arg.startswith('-') and Path(arg).exists()]
+    if inputs:
+        window.import_paths(inputs)
     sys.exit(app.exec())

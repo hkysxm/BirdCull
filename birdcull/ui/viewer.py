@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
     QGraphicsView,
 )
 
+from ..exposure import apply_exposure_ev, clamp_ev
+
 MAX_ZOOM = 2.0  # Strict 200% original-pixel zoom ceiling per photographer culling spec
 
 
@@ -50,6 +52,10 @@ class Viewer(QGraphicsView):
         self.highlighted_subject = -1
         self.zoom_anchor = None
 
+        # Cached unadjusted RGB image for instant non-destructive exposure EV previews
+        self._base_image: Image.Image | None = None
+        self._exposure_ev: float = 0.0
+
         # True original image dimensions (known even while displaying preview)
         self._orig_w = 1
         self._orig_h = 1
@@ -60,6 +66,51 @@ class Viewer(QGraphicsView):
         self._roi_mode = False
         self._roi_origin: QPointF | None = None
         self._roi_item: QGraphicsRectItem | None = None
+
+    def _set_base_image(self, image: Image.Image) -> Image.Image:
+        old = self._base_image
+        self._base_image = image.convert('RGB').copy()
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        return self._base_image
+
+    def _render_display_pixmap(self, base: Image.Image, ev: float) -> QPixmap:
+        ev = clamp_ev(ev)
+        if abs(ev) < 1e-3:
+            return pil_to_pixmap(base)
+        adjusted = apply_exposure_ev(base, ev)
+        try:
+            return pil_to_pixmap(adjusted)
+        finally:
+            adjusted.close()
+
+    def clear_view(self) -> None:
+        self.scene().clear()
+        self._roi_item = None
+        self.pixmap = None
+        self.photo = None
+        self.full = False
+        if self._base_image is not None:
+            try:
+                self._base_image.close()
+            except Exception:
+                pass
+            self._base_image = None
+        self._exposure_ev = 0.0
+
+    def set_exposure_ev(self, ev: float) -> None:
+        """Apply non-destructive preview EV immediately without resetting zoom, pan, or overlays."""
+        ev = clamp_ev(ev)
+        if self.pixmap is None or self._base_image is None:
+            self._exposure_ev = ev
+            return
+        if abs(ev - self._exposure_ev) < 1e-3:
+            return
+        self._exposure_ev = ev
+        self.pixmap.setPixmap(self._render_display_pixmap(self._base_image, ev))
 
     def set_roi_mode(self, enabled: bool) -> None:
         self._roi_mode = bool(enabled)
@@ -131,7 +182,9 @@ class Viewer(QGraphicsView):
     def show_image(self, image: Image.Image, photo, full: bool = False) -> None:
         self.scene().clear()
         self._roi_item = None
-        self.pixmap = self.scene().addPixmap(pil_to_pixmap(image))
+        base = self._set_base_image(image)
+        self._exposure_ev = clamp_ev(getattr(photo, 'exposure_ev', 0.0))
+        self.pixmap = self.scene().addPixmap(self._render_display_pixmap(base, self._exposure_ev))
         self.pixmap.setZValue(0)
         self.photo = photo
         self.full = full
@@ -148,7 +201,7 @@ class Viewer(QGraphicsView):
         self.fit()
 
     def swap_full_image(self, image: Image.Image, photo) -> None:
-        """Seamlessly swap preview pixmap for full-res image preserving live zoom & pan."""
+        """Seamlessly swap preview pixmap for full-res image preserving live zoom, pan, and preview EV."""
         was_fitted = self.fitted
         live_zoom = self.current_true_zoom()
         u, v = self.current_normalized_center()
@@ -157,7 +210,9 @@ class Viewer(QGraphicsView):
 
         self.scene().clear()
         self._roi_item = None
-        self.pixmap = self.scene().addPixmap(pil_to_pixmap(image))
+        base = self._set_base_image(image)
+        self._exposure_ev = clamp_ev(getattr(photo, 'exposure_ev', self._exposure_ev))
+        self.pixmap = self.scene().addPixmap(self._render_display_pixmap(base, self._exposure_ev))
         self.pixmap.setZValue(0)
         self.photo = photo
         self.full = True
@@ -198,8 +253,10 @@ class Viewer(QGraphicsView):
         pw, ph = self._preview_dims()
         if pw <= 0 or ph <= 0:
             return
-        sx = self.pixmap.pixmap().width() / pw
-        sy = self.pixmap.pixmap().height() / ph
+        pix_w = float(self.pixmap.pixmap().width())
+        pix_h = float(self.pixmap.pixmap().height())
+        sx = pix_w / pw
+        sy = pix_h / ph
 
         label_font = QFont()
         label_font.setPointSize(9)
@@ -211,7 +268,9 @@ class Viewer(QGraphicsView):
             cat = subj.get('category', 'bird')
             selected = n == self.highlighted_subject
 
-            if cat in ('salient', 'manual', 'person', 'object'):
+            if cat == 'camera_af':
+                color = QColor('#ffb84d')
+            elif cat in ('salient', 'manual', 'person', 'object'):
                 color = QColor('#64d2ff')
             elif '跑焦' in subj.get('focus_status', '') or score < 35.0:
                 color = QColor('#ff7b72')
@@ -239,7 +298,7 @@ class Viewer(QGraphicsView):
             rect_item = self.scene().addRect(a * sx, b * sy, (c - a) * sx, (d - b) * sy, pen)
             rect_item.setZValue(2)
 
-            # Draw peak-focus hotspot crosshair (bird eye/head sharpest plane)
+            # Draw peak-focus hotspot crosshair (bird eye/head or camera AF point)
             fp = subj.get('focus_point')
             if fp and len(fp) == 2:
                 fx, fy = float(fp[0]) * sx, float(fp[1]) * sy
@@ -255,7 +314,12 @@ class Viewer(QGraphicsView):
             species_short = str(subj.get('species', '')).split(' / ')[0]
             if len(species_short) > 16:
                 species_short = species_short[:15] + '…'
-            tag_text = f'#{n + 1} {species_short} · {score:.0f}分' if species_short else f'#{n + 1} · {score:.0f}分'
+            af_prefix = '◎ ' if subj.get('is_camera_af_target') else ''
+            tag_text = (
+                f'{af_prefix}#{n + 1} {species_short} · {score:.0f}分'
+                if species_short
+                else f'{af_prefix}#{n + 1} · {score:.0f}分'
+            )
             text_item = QGraphicsSimpleTextItem(tag_text)
             text_item.setFont(label_font)
             text_item.setBrush(QBrush(QColor('#0d1210')))
@@ -269,6 +333,50 @@ class Viewer(QGraphicsView):
             text_item.setParentItem(pill)
             text_item.setPos(5, 2)
             self.scene().addItem(pill)
+
+        # Draw camera's real shooting AF point reticle when embedded in EXIF/MakerNote
+        exif = self.photo.exif if isinstance(self.photo.exif, dict) else {}
+        af = exif.get('af_point')
+        if isinstance(af, dict) and 'u' in af and 'v' in af:
+            try:
+                u, v = float(af['u']), float(af['v'])
+                fw = float(af.get('w', 0.06) or 0.06)
+                fh = float(af.get('h', 0.06) or 0.06)
+            except (TypeError, ValueError):
+                u = v = -1.0
+            if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0:
+                ax, ay = u * pix_w, v * pix_h
+                rw = max(24.0, fw * pix_w)
+                rh = max(24.0, fh * pix_h)
+                af_color = QColor('#ffb84d')
+                af_pen = QPen(af_color, 1.8, Qt.PenStyle.DashLine)
+                af_pen.setCosmetic(True)
+                af_rect = self.scene().addRect(ax - rw * 0.5, ay - rh * 0.5, rw, rh, af_pen)
+                af_rect.setZValue(5)
+                dot_pen = QPen(af_color, 1.8)
+                dot_pen.setCosmetic(True)
+                arm = max(5.0, min(14.0, rw * 0.2))
+                c1 = self.scene().addLine(ax - arm, ay, ax + arm, ay, dot_pen)
+                c2 = self.scene().addLine(ax, ay - arm, ax, ay + arm, dot_pen)
+                c1.setZValue(5)
+                c2.setZValue(5)
+
+                af_text = QGraphicsSimpleTextItem('◎ 拍摄对焦点')
+                af_font = QFont()
+                af_font.setPointSize(8)
+                af_font.setBold(True)
+                af_text.setFont(af_font)
+                af_text.setBrush(QBrush(QColor('#1a1204')))
+                tb = af_text.boundingRect()
+                af_pill = QGraphicsRectItem(0, 0, tb.width() + 8, tb.height() + 3)
+                af_pill.setBrush(QBrush(QColor(255, 184, 77, 230)))
+                af_pill.setPen(QPen(Qt.PenStyle.NoPen))
+                af_pill.setFlag(af_pill.GraphicsItemFlag.ItemIgnoresTransformations, True)
+                af_pill.setPos(max(0.0, ax - rw * 0.5), min(pix_h - 4.0, ay + rh * 0.5))
+                af_pill.setZValue(6)
+                af_text.setParentItem(af_pill)
+                af_text.setPos(4, 1)
+                self.scene().addItem(af_pill)
 
     def fit(self) -> None:
         self.fitted = True
@@ -400,6 +508,31 @@ class Viewer(QGraphicsView):
             self.apply_zoom(target_zoom, vp_center, center_pt)
         else:
             self.centerOn(cx, cy)
+
+    def focus_camera_af(self) -> bool:
+        """Center and zoom 100% directly onto the camera's shooting AF point if available."""
+        if not self.pixmap or not self.photo:
+            return False
+        exif = self.photo.exif if isinstance(self.photo.exif, dict) else {}
+        af = exif.get('af_point')
+        if not isinstance(af, dict) or 'u' not in af or 'v' not in af:
+            return False
+        try:
+            u, v = float(af['u']), float(af['v'])
+        except (TypeError, ValueError):
+            return False
+        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            return False
+        pix_w = float(self.pixmap.pixmap().width())
+        pix_h = float(self.pixmap.pixmap().height())
+        target_pt = QPointF(u * pix_w, v * pix_h)
+        vp_center = self.viewport().rect().center()
+        target_zoom = max(1.0, self.current_true_zoom()) if not self.fitted else 1.0
+        target_zoom = min(MAX_ZOOM, target_zoom)
+        if not self.full:
+            self._maybe_request_full(target_zoom, vp_center, target_pt)
+        self.apply_zoom(target_zoom, vp_center, target_pt)
+        return True
 
     def wheelEvent(self, event) -> None:
         if not self.pixmap:

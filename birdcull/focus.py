@@ -72,6 +72,7 @@ def assess_subject_focus(
     polygon: list[list[float]] | list[tuple[float, float]] | None = None,
     context_image: Image.Image | None = None,
     context_box: tuple[int, int, int, int] | None = None,
+    af_point_local: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Evaluate focus precision, local peak sharpness, noise floor, and bokeh contrast.
 
@@ -85,6 +86,10 @@ def assess_subject_focus(
         Optional larger image + ``(x1, y1, x2, y2)`` coordinates of ``image``
         inside ``context_image`` so a surrounding background ring can be compared
         against the subject for front/back-focus miss detection.
+    af_point_local:
+        Optional camera shooting AF coordinate ``(ax, ay)`` in ``image`` coordinates.
+        When provided inside the subject, measures 1:1 sharpness directly around the
+        camera's shooting focus point and incorporates it into the focus verdict.
     """
     w, h = image.size
     if min(w, h) < 16:
@@ -97,10 +102,11 @@ def assess_subject_focus(
             'score': 0.0,
             'focus_status': '主体像素不足，无法评估',
             'focus_point': None,
+            'used_camera_af': False,
         }
 
     # Preserve native 1:1 micro-contrast up to 2400px; for giant close-ups (>2400px),
-    # stride-crop or cap gently at 2400px so 1:1 eye texture stays sharp and fast.
+    # cap gently at 2400px so 1:1 eye texture stays sharp and fast.
     scale = 1.0
     if max(w, h) > 2400:
         scale = 2400.0 / max(w, h)
@@ -127,7 +133,6 @@ def assess_subject_focus(
 
     active = np.asarray(mask)[1:-1, 1:-1] > 0
     if int(active.sum()) < 48:
-        # Retry with un-eroded inner mask if polygon was very thin
         active = np.asarray(mask)[1:-1, 1:-1] > 0
         if int(active.sum()) < 24:
             return {
@@ -139,9 +144,9 @@ def assess_subject_focus(
                 'score': 0.0,
                 'focus_status': '主体有效像素不足，无法评估',
                 'focus_point': None,
+                'used_camera_af': False,
             }
 
-    # Slight 0.5px blur suppresses sub-pixel color-filter noise without losing optical focus edges
     gray_im = sample.convert('L')
     gray_raw = np.asarray(gray_im, dtype=np.float32)
     gray_smooth = np.asarray(gray_im.filter(ImageFilter.GaussianBlur(0.5)), dtype=np.float32)
@@ -150,14 +155,11 @@ def assess_subject_focus(
     _, _, raw_noise_sigma = _modified_laplacian_and_tenengrad(gray_raw)
     noise_floor = max(noise_sigma, raw_noise_sigma * 0.7)
 
-    # Noise variance penalty on both Laplacian^2 and Tenengrad
     noise_var = noise_floor * noise_floor
     combined_map = np.maximum(0.0, 0.55 * (ml * ml) + 0.45 * tenengrad - 3.2 * noise_var)
 
-    # Body mean detail inside mask
     body_energy = float(np.mean(combined_map[active]))
 
-    # Local peak-focus patch grid (finds head/eye/sharpest in-focus plane inside subject)
     mh, mw = combined_map.shape
     patch = max(12, min(48, min(mw, mh) // 5))
     stride = max(6, patch // 2)
@@ -184,6 +186,24 @@ def assess_subject_focus(
         peak_energy = body_energy
         peak_point = [round(w * 0.5, 1), round(h * 0.5, 1)]
 
+    # Direct camera shooting AF point measurement when available inside the subject
+    used_camera_af = False
+    af_energy = None
+    if af_point_local is not None:
+        ax_s = float(af_point_local[0]) * scale - 1.0
+        ay_s = float(af_point_local[1]) * scale - 1.0
+        if 0.0 <= ax_s < mw and 0.0 <= ay_s < mh:
+            rad = max(10, min(64, int(min(mw, mh) * 0.14)))
+            x0, x1 = max(0, int(ax_s - rad)), min(mw, int(ax_s + rad))
+            y0, y1 = max(0, int(ay_s - rad)), min(mh, int(ay_s + rad))
+            sub_m = active[y0:y1, x0:x1]
+            if int(sub_m.sum()) >= 24:
+                af_vals = combined_map[y0:y1, x0:x1][sub_m]
+                # Use upper-half mean in the AF box to evaluate actual edge crispness at AF point
+                af_energy = float(np.mean(np.sort(af_vals)[len(af_vals) // 2 :]))
+                used_camera_af = True
+                peak_point = [round(float(af_point_local[0]), 1), round(float(af_point_local[1]), 1)]
+
     # Background ring sharpness contrast (detect back/front focus miss!)
     bg_contrast = 1.0
     bg_energy = 0.0
@@ -206,7 +226,6 @@ def assess_subject_focus(
                 rg = np.asarray(ring_crop.convert('L').filter(ImageFilter.GaussianBlur(0.5)), dtype=np.float32)
                 rml, rten, rnoise = _modified_laplacian_and_tenengrad(rg)
                 rmap = np.maximum(0.0, 0.55 * (rml * rml) + 0.45 * rten - 3.2 * rnoise * rnoise)
-                # Exclude the inner subject box
                 ix1 = max(0, int(round((bx1 - rx1) * scale)) - 1)
                 iy1 = max(0, int(round((by1 - ry1) * scale)) - 1)
                 ix2 = min(rmap.shape[1], int(round((bx2 - rx1) * scale)) + 1)
@@ -215,20 +234,25 @@ def assess_subject_focus(
                 ring_mask[iy1:iy2, ix1:ix2] = False
                 if int(ring_mask.sum()) >= 64:
                     bg_energy = float(np.percentile(rmap[ring_mask], 85))
-                    bg_contrast = round((peak_energy + 10.0) / (bg_energy + 10.0), 2)
+                    ref_energy = af_energy if af_energy is not None else peak_energy
+                    bg_contrast = round((ref_energy + 10.0) / (bg_energy + 10.0), 2)
             finally:
                 ring_crop.close()
 
-    # Exposure clipping check strictly inside subject mask
     pixels = gray_raw[1:-1, 1:-1][active]
     clipped = float(np.mean((pixels < 5.0) | (pixels > 250.0)))
     exposure = round(max(0.0, 100.0 * (1.0 - clipped)), 1)
 
     peak_score = _energy_to_score(peak_energy, ref=2400.0)
     body_score = _energy_to_score(body_energy, ref=1200.0)
-    raw_score = 0.65 * peak_score + 0.35 * body_score
+    if af_energy is not None:
+        af_score = _energy_to_score(af_energy, ref=2200.0)
+        raw_score = 0.55 * af_score + 0.30 * peak_score + 0.15 * body_score
+        eff_peak = af_energy
+    else:
+        raw_score = 0.65 * peak_score + 0.35 * body_score
+        eff_peak = peak_energy
 
-    # Mild penalty if background is significantly sharper than subject (classic focus miss)
     focus_miss = bg_energy > 120.0 and bg_contrast < 0.45 and peak_score < 62.0
     if focus_miss:
         raw_score *= 0.78
@@ -247,13 +271,14 @@ def assess_subject_focus(
 
     return {
         'sharpness': round(body_energy, 1),
-        'peak_sharpness': round(peak_energy, 1),
+        'peak_sharpness': round(eff_peak, 1),
         'noise_floor': round(noise_floor, 2),
         'bg_contrast': bg_contrast,
         'exposure': exposure,
         'score': score,
         'focus_status': status,
         'focus_point': peak_point,
+        'used_camera_af': used_camera_af,
     }
 
 
@@ -381,14 +406,18 @@ def aggregate_subject_scores(subjects: list[dict[str, Any]], policy: str = 'prim
     elif policy == 'max':
         chosen = max(subjects, key=lambda s: s.get('score', 0.0))
     else:
-        def hero_weight(s: dict[str, Any]) -> float:
-            box = s.get('box', [0, 0, 1, 1])
-            area_val = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
-            conf = float(s.get('confidence', 0.5))
-            score_val = float(s.get('score', 0.0))
-            return math.sqrt(area_val) * (0.5 + conf) * (0.4 + score_val / 100.0)
+        af_targets = [s for s in subjects if s.get('is_camera_af_target') or s.get('used_camera_af')]
+        if af_targets:
+            chosen = max(af_targets, key=lambda s: float(s.get('score', 0.0)))
+        else:
+            def hero_weight(s: dict[str, Any]) -> float:
+                box = s.get('box', [0, 0, 1, 1])
+                area_val = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
+                conf = float(s.get('confidence', 0.5))
+                score_val = float(s.get('score', 0.0))
+                return math.sqrt(area_val) * (0.5 + conf) * (0.4 + score_val / 100.0)
 
-        chosen = max(subjects, key=hero_weight)
+            chosen = max(subjects, key=hero_weight)
 
     return {
         'sharpness': float(chosen.get('sharpness', 0.0)),

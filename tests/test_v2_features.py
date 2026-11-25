@@ -478,3 +478,427 @@ def test_manual_roi_focus_and_analyze_preserves_custom_photo_location(tmp_path, 
     assert w.current.birds[0]['category'] == 'manual'
     assert w.current.score > 40.0
     w.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. v2.1 Features: Camera AF Point, FilmStrip Horizontal Scroll, 0.1% Progress,
+#    Streaming Live Results, Fullscreen Mode, Non-Destructive Preview Exposure
+# ---------------------------------------------------------------------------
+
+def test_camera_af_point_extraction_sony_fuji_exif_and_exiftool(tmp_path, monkeypatch):
+    from birdcull.af_point import extract_camera_af_point
+
+    dummy = tmp_path / 'sample.ARW'
+    dummy.write_bytes(b'raw')
+
+    # Sony FocusLocation (0x2027) in landscape (orientation 1)
+    sony_tags = {
+        'Image Orientation': SimpleNamespace(values=[1]),
+        'MakerNote Tag 0x2027': SimpleNamespace(values=[6000, 4000, 1500, 1000]),
+        'MakerNote Tag 0x2037': SimpleNamespace(values=[300, 200]),
+    }
+    af_land = extract_camera_af_point(dummy, tags=sony_tags, allow_exiftool=False)
+    assert af_land is not None
+    assert af_land['u'] == pytest.approx(0.25, abs=1e-4)
+    assert af_land['v'] == pytest.approx(0.25, abs=1e-4)
+    assert af_land['w'] == pytest.approx(0.05, abs=1e-4)
+    assert af_land['h'] == pytest.approx(0.05, abs=1e-4)
+    assert 'Sony' in af_land['source']
+
+    # Sony FocusLocation in portrait (orientation 6 = 90 deg CW: u' = 1 - v, v' = u)
+    sony_portrait = {
+        'Image Orientation': SimpleNamespace(values=[6]),
+        'MakerNote Tag 0x2027': SimpleNamespace(values=[6000, 4000, 1500, 1200]),
+        'MakerNote Tag 0x2037': SimpleNamespace(values=[600, 200]),
+    }
+    af_port = extract_camera_af_point(dummy, tags=sony_portrait, allow_exiftool=False)
+    assert af_port is not None
+    assert af_port['u'] == pytest.approx(1.0 - 0.30, abs=1e-4)
+    assert af_port['v'] == pytest.approx(0.25, abs=1e-4)
+    assert af_port['w'] == pytest.approx(0.05, abs=1e-4)  # swapped h -> w
+    assert af_port['h'] == pytest.approx(0.10, abs=1e-4)  # swapped w -> h
+
+    # Fujifilm FocusPixel (0x1023)
+    fuji_tags = {
+        'EXIF ExifImageWidth': SimpleNamespace(values=[4000]),
+        'EXIF ExifImageLength': SimpleNamespace(values=[3000]),
+        'MakerNote FocusPixel': SimpleNamespace(values=[2000, 900]),
+    }
+    af_fuji = extract_camera_af_point(dummy, tags=fuji_tags, allow_exiftool=False)
+    assert af_fuji is not None and af_fuji['u'] == pytest.approx(0.5) and af_fuji['v'] == pytest.approx(0.3)
+
+    # Standard EXIF SubjectArea
+    exif_tags = {
+        'EXIF ExifImageWidth': SimpleNamespace(values=[4000]),
+        'EXIF ExifImageLength': SimpleNamespace(values=[2000]),
+        'EXIF SubjectArea': SimpleNamespace(values=[1000, 1500, 400, 200]),
+    }
+    af_std = extract_camera_af_point(dummy, tags=exif_tags, allow_exiftool=False)
+    assert af_std is not None and af_std['u'] == pytest.approx(0.25) and af_std['v'] == pytest.approx(0.75)
+
+    # Automatic reuse of system exiftool for Canon AFPointsInFocus
+    import birdcull.af_point as af_mod
+    monkeypatch.setattr(af_mod.shutil, 'which', lambda name: '/usr/bin/exiftool' if name == 'exiftool' else None)
+    canon_json = json.dumps([{
+        'Orientation': 1,
+        'AFImageWidth': 6000,
+        'AFImageHeight': 4000,
+        'AFPointsInFocus': [1],
+        'AFAreaXPositions': [-1000, 1500],
+        'AFAreaYPositions': [0, 500],
+        'AFAreaWidths': [300, 300],
+        'AFAreaHeights': [200, 200],
+    }])
+    monkeypatch.setattr(af_mod.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stdout=canon_json))
+    af_canon = extract_camera_af_point(dummy, tags={}, allow_exiftool=True)
+    assert af_canon is not None
+    assert af_canon['u'] == pytest.approx(0.75, abs=1e-4)
+    assert af_canon['v'] == pytest.approx(0.375, abs=1e-4)
+    assert 'Canon' in af_canon['source']
+
+
+def test_camera_af_point_drives_focus_evaluation_and_primary_subject(tmp_path):
+    from birdcull.birdid import BirdAnalysisEngine
+
+    # Create photo with sharp subject on the right (u=0.75, v=0.50) and blurry decoy on the left
+    img = Image.new('RGB', (800, 500), (35, 55, 40))
+    draw = ImageDraw.Draw(img)
+    for y in range(180, 320, 4):
+        draw.line([(540, y), (660, y)], fill=(235, 235, 235), width=2)
+    for x in range(540, 660, 6):
+        draw.line([(x, 180), (x, 320)], fill=(210, 160, 40), width=2)
+    p = tmp_path / 'camera_af_bird.jpg'
+    img.save(p, quality=95)
+
+    lib = Library(tmp_path / 'cache')
+    rec = lib.import_one(p)
+    rec.exif['af_point'] = {
+        'u': 0.75,
+        'v': 0.50,
+        'w': 0.12,
+        'h': 0.16,
+        'source': 'Sony 相机拍摄对焦点 (FocusLocation)',
+    }
+
+    # 1. Direct non-bird / quick focus uses the camera AF point directly
+    analyze_non_bird_focus(rec, use_camera_af=True)
+    assert len(rec.birds) == 1
+    assert rec.birds[0]['category'] == 'camera_af'
+    assert rec.birds[0]['is_camera_af_target'] is True
+    assert rec.birds[0]['used_camera_af'] is True
+    assert rec.score > 45.0
+    assert 'Sony' in rec.score_source
+
+    # 2. Multi-bird AI analysis prioritizes the bird matched by the camera AF point!
+    eng = object.__new__(BirdAnalysisEngine)
+    eng.device = 'cpu'
+    eng.api_provider = None
+    eng.detect_non_bird = True
+    eng.use_camera_af = True
+    eng.multi_bird_policy = 'primary'
+    eng.bird_classes = [14]
+    # Left decoy is LARGER than right bird, so without AF it would win primary — with AF right bird must win!
+    eng.predict_boxes = lambda image, classes=None, conf=0.35: [
+        {'box': [40.0, 60.0, 420.0, 440.0], 'confidence': 0.95, 'category': 'bird', 'category_label': '鸟类'},
+        {'box': [520.0, 170.0, 680.0, 330.0], 'confidence': 0.85, 'category': 'bird', 'category_label': '鸟类'},
+    ]
+    eng.classify = lambda crop, location=None: [
+        {**bilingual('Alcedo atthis'), 'confidence': 0.92, 'score_type': 'supervised'}
+    ]
+    rec2 = lib.import_one(p)
+    rec2.exif['af_point'] = rec.exif['af_point']
+    eng.analyze(rec2)
+    assert rec2.birds[0]['is_camera_af_target'] is False
+    assert rec2.birds[1]['is_camera_af_target'] is True
+    assert rec2.score == pytest.approx(rec2.birds[1]['score'])
+    assert '相机拍摄对焦点' in rec2.score_source
+
+
+def test_filmstrip_wheel_scrolls_horizontally_without_vertical_scroll(tmp_path):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+    from birdcull.app import Window
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    photos = []
+    for i in range(18):
+        p = tmp_path / f'frame_{i:02d}.jpg'
+        Image.new('RGB', (200, 140), (20 + i * 10, 80, 120)).save(p)
+        photos.append(p)
+
+    win = Window(tmp_path / 'cache')
+    win.resize(1100, 760)
+    win.show()
+    win.import_paths(photos)
+    wait(app, win)
+    app.processEvents()
+
+    film = win.film
+    assert film.horizontalScrollBar().maximum() > 0
+    assert film.verticalScrollBar().value() == 0
+    start_x = film.horizontalScrollBar().value()
+
+    # Standard mouse wheel DOWN (angleDelta.y = -120) must scroll RIGHT horizontally, keeping vertical at 0!
+    center = QPoint(film.viewport().width() // 2, film.viewport().height() // 2)
+    for _ in range(3):
+        ev_down = QWheelEvent(
+            QPointF(center), QPointF(film.viewport().mapToGlobal(center)),
+            QPoint(), QPoint(0, -120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        film.wheelEvent(ev_down)
+        app.processEvents()
+    after_down = film.horizontalScrollBar().value()
+    assert after_down > start_x
+    assert film.verticalScrollBar().value() == 0
+
+    # Mouse wheel UP (angleDelta.y = +120) scrolls LEFT back toward start
+    ev_up = QWheelEvent(
+        QPointF(center), QPointF(film.viewport().mapToGlobal(center)),
+        QPoint(), QPoint(0, 120),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    film.wheelEvent(ev_up)
+    app.processEvents()
+    assert film.horizontalScrollBar().value() < after_down
+    assert film.verticalScrollBar().value() == 0
+    win.close()
+
+
+def test_progress_bar_tenth_percent_and_streaming_live_results_while_browsing(tmp_path, monkeypatch):
+    import re
+    import threading
+    import time
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from birdcull.app import Window
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    p1 = tmp_path / 'bird_01.jpg'
+    p2 = tmp_path / 'bird_02.jpg'
+    Image.new('RGB', (400, 300), (40, 100, 60)).save(p1)
+    Image.new('RGB', (400, 300), (60, 80, 120)).save(p2)
+
+    win = Window(tmp_path / 'cache')
+    win.show()
+    win.import_paths([p1, p2])
+    wait(app, win)
+    win.film.setCurrentRow(0)
+    app.processEvents()
+
+    first_done = threading.Event()
+    allow_second = threading.Event()
+    seen_pcts: list[str] = []
+
+    orig_report = win.report
+    def spy_report(n, total, message):
+        orig_report(n, total, message)
+        seen_pcts.append(win.progress_pct.text())
+    monkeypatch.setattr(win, 'report', spy_report)
+
+    class StreamingFakeEngine:
+        device = 'cpu'
+        def analyze(self, photo, sub_progress=None):
+            if sub_progress:
+                sub_progress(0.25, '检测主体…')
+            if Path(photo.path).name == 'bird_01.jpg':
+                photo.birds = [{
+                    'box': [40, 40, 200, 200],
+                    'confidence': 0.95,
+                    'category': 'bird',
+                    'species': '普通翠鸟 / Common Kingfisher',
+                    'score': 86.5,
+                    'sharpness': 520.0,
+                    'exposure': 98.0,
+                    'focus_status': '合焦清晰',
+                    'candidates': [{**bilingual('Alcedo atthis'), 'confidence': 0.94}],
+                }]
+                photo.score = 86.5
+                photo.sharpness = 520.0
+                photo.exposure = 98.0
+                photo.focus_status = '合焦清晰'
+                photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+                if sub_progress:
+                    sub_progress(1.0, '完成')
+                first_done.set()
+            else:
+                # Hold photo 2 until we assert photo 1 is ALREADY live in UI and interactive!
+                allow_second.wait(timeout=10.0)
+                photo.birds = [{
+                    'box': [50, 50, 220, 220],
+                    'confidence': 0.91,
+                    'category': 'bird',
+                    'species': '麻雀 / Eurasian Tree Sparrow',
+                    'score': 74.0,
+                    'sharpness': 380.0,
+                    'exposure': 97.0,
+                    'focus_status': '合焦清晰',
+                    'candidates': [{**bilingual('Passer montanus'), 'confidence': 0.91}],
+                }]
+                photo.score = 74.0
+                photo.sharpness = 380.0
+                photo.exposure = 97.0
+                photo.focus_status = '合焦清晰'
+                photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+
+    win.engine = StreamingFakeEngine()
+    monkeypatch.setattr(QMessageBox, 'question', lambda *a: QMessageBox.StandardButton.Yes)
+    win.analyze('visible')
+
+    # Wait until photo 1 finishes while photo 2 is STILL blocked
+    assert first_done.wait(timeout=10.0)
+    deadline = time.time() + 5.0
+    while time.time() < deadline and win.photos[0].score < 80.0:
+        app.processEvents()
+        time.sleep(0.02)
+
+    try:
+        # Photo 1 result MUST already be live while photo 2 is still running!
+        assert win.analyzing is True
+        assert win.progress_wrap.isVisible()
+        assert re.match(r'^\d+\.\d%$', win.progress_pct.text())
+        assert win.photos[0].score == pytest.approx(86.5)
+        assert '普通翠鸟' in win.bird_list.item(0).text()
+        assert '86.5分' in win.film.item(0).text()
+        # Persisted to SQLite already!
+        reloaded = Library(tmp_path / 'cache').records[win.photos[0].signature]
+        assert reloaded['score'] == pytest.approx(86.5)
+        # User can mark Photo 1 IMMEDIATELY mid-batch without waiting!
+        win.auto_advance.setChecked(False)
+        win.mark('pick')
+        assert win.photos[0].mark == 'pick'
+    finally:
+        allow_second.set()
+
+    wait(app, win)
+    assert win.analyzing is False
+    assert any(p == '100.0%' for p in seen_pcts)
+    # Fractional tenths-of-percent progress (e.g. 12.5% or 62.5%) was emitted!
+    assert any(re.match(r'^\d+\.\d%$', p) and not p.endswith('.0%') for p in seen_pcts)
+    # Both photos done AND user's mid-batch 'pick' mark on photo 1 was preserved!
+    by_name = {Path(p.path).name: p for p in win.photos}
+    assert by_name['bird_01.jpg'].mark == 'pick'
+    assert by_name['bird_01.jpg'].score == pytest.approx(86.5)
+    assert by_name['bird_02.jpg'].score == pytest.approx(74.0)
+    win.close()
+
+
+def test_fullscreen_mode_toggles_panels_and_exits_on_escape(tmp_path):
+    from PySide6.QtWidgets import QApplication
+    from birdcull.app import Window
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    p = tmp_path / 'fs_bird.jpg'
+    Image.new('RGB', (800, 500), (30, 90, 50)).save(p)
+
+    win = Window(tmp_path / 'cache')
+    win.show()
+    win.import_paths([p])
+    wait(app, win)
+    app.processEvents()
+
+    assert not win.is_fullscreen
+    assert win.header_widget.isVisible()
+    assert win.left_pane.isVisible()
+    assert win.right_pane.isVisible()
+    assert win.film.isVisible()
+    assert not win.fullscreen_hud.isVisible()
+
+    # Enter fullscreen
+    win.toggle_fullscreen(True)
+    app.processEvents()
+    assert win.is_fullscreen is True
+    assert not win.header_widget.isVisible()
+    assert not win.left_pane.isVisible()
+    assert not win.right_pane.isVisible()
+    assert not win.film.isVisible()
+    assert win.fullscreen_hud.isVisible()
+    assert 'fs_bird.jpg' in win.fs_title.text()
+
+    # Exit via Escape handler
+    win._on_escape()
+    app.processEvents()
+    assert win.is_fullscreen is False
+    assert win.header_widget.isVisible()
+    assert win.left_pane.isVisible()
+    assert win.right_pane.isVisible()
+    assert win.film.isVisible()
+    assert not win.fullscreen_hud.isVisible()
+    win.close()
+
+
+def test_preview_exposure_single_and_group_never_modifies_originals(tmp_path):
+    from PySide6.QtWidgets import QApplication
+    from birdcull.app import Window
+    from birdcull.exposure import apply_exposure_ev
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    # Mid-gray test photos so +EV brightens and -EV darkens cleanly
+    p1 = tmp_path / 'g1_a.jpg'
+    p2 = tmp_path / 'g1_b.jpg'
+    p3 = tmp_path / 'g2_c.jpg'
+    Image.new('RGB', (600, 400), (90, 90, 90)).save(p1, quality=95)
+    Image.new('RGB', (600, 400), (90, 90, 90)).save(p2, quality=95)
+    Image.new('RGB', (600, 400), (90, 90, 90)).save(p3, quality=95)
+    hashes_before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (p1, p2, p3)}
+
+    # Unit check on exposure curve itself
+    base_im = Image.new('RGB', (32, 32), (90, 90, 90))
+    bright = apply_exposure_ev(base_im, 1.5)
+    dark = apply_exposure_ev(base_im, -1.5)
+    assert bright.getpixel((16, 16))[0] > 140
+    assert dark.getpixel((16, 16))[0] < 60
+
+    cache = tmp_path / 'cache'
+    win = Window(cache)
+    win.show()
+    win.import_paths([p1, p2, p3])
+    wait(app, win)
+    # Assign explicit groups: p1 & p2 share group 'burst-A', p3 is in 'burst-B'
+    by_name = {Path(p.path).name: p for p in win.photos}
+    by_name['g1_a.jpg'].group = 'burst-A'
+    by_name['g1_b.jpg'].group = 'burst-A'
+    by_name['g2_c.jpg'].group = 'burst-B'
+    win.persist()
+    win.refresh_groups()
+    win.film.setCurrentRow(0)
+    app.processEvents()
+
+    # Zoom to 100% first, then adjust exposure -> brightness changes while zoom stays exact!
+    win.viewer.zoom(1.0)
+    wait(app, win)
+    zoom_before = win.viewer.current_true_zoom()
+    px_before = win.viewer.pixmap.pixmap().toImage().pixelColor(100, 100).red()
+
+    win.set_exposure_ev(1.5)
+    app.processEvents()
+    px_after = win.viewer.pixmap.pixmap().toImage().pixelColor(100, 100).red()
+    assert px_after > px_before + 30
+    assert abs(win.viewer.current_true_zoom() - zoom_before) < 0.02
+    assert win.ev_label.text() == '+1.50 EV'
+
+    # Apply to same group -> both burst-A photos get +1.50 EV, burst-B stays 0.0
+    win.apply_exposure_to_group()
+    assert by_name['g1_a.jpg'].exposure_ev == pytest.approx(1.5)
+    assert by_name['g1_b.jpg'].exposure_ev == pytest.approx(1.5)
+    assert by_name['g2_c.jpg'].exposure_ev == pytest.approx(0.0)
+    win.close()
+
+    # Restart window -> persisted exposure_ev survives cleanly!
+    win2 = Window(cache)
+    by_name2 = {Path(p.path).name: p for p in win2.photos}
+    assert by_name2['g1_a.jpg'].exposure_ev == pytest.approx(1.5)
+    assert by_name2['g1_b.jpg'].exposure_ev == pytest.approx(1.5)
+    assert by_name2['g2_c.jpg'].exposure_ev == pytest.approx(0.0)
+    win2.close()
+
+    # Original files MUST remain 100% untouched byte-for-byte!
+    for p, digest in hashes_before.items():
+        assert hashlib.sha256(p.read_bytes()).hexdigest() == digest
+

@@ -288,16 +288,21 @@ def _parse_gps_coord(coord_tag: Any, ref_tag: Any) -> float | None:
 
 
 def read_metadata(path: Path) -> tuple[float, str, str, dict[str, Any]]:
-    """Read EXIF capture timestamp, camera signature, exposure specs, and GPS coordinates."""
+    """Read EXIF capture timestamp, camera signature, exposure specs, GPS, and camera AF point."""
     import exifread
+    from .af_point import extract_camera_af_point
 
     path = Path(path)
     tags: dict[str, Any] = {}
     try:
         with path.open('rb') as fh:
-            tags = exifread.process_file(fh, details=False)
+            tags = exifread.process_file(fh, details=True)
     except Exception:
-        tags = {}
+        try:
+            with path.open('rb') as fh:
+                tags = exifread.process_file(fh, details=False)
+        except Exception:
+            tags = {}
 
     # Timestamp with NUL-safe subsecond handling
     try:
@@ -332,6 +337,9 @@ def read_metadata(path: Path) -> tuple[float, str, str, dict[str, Any]]:
     gps_lat = _parse_gps_coord(tags.get('GPS GPSLatitude'), tags.get('GPS GPSLatitudeRef'))
     gps_lon = _parse_gps_coord(tags.get('GPS GPSLongitude'), tags.get('GPS GPSLongitudeRef'))
 
+    orientation = _read_outer_orientation(tags)
+    af_point = extract_camera_af_point(path, tags=tags, orientation=orientation)
+
     camera = '|'.join((model, serial, lens, f'{focal_mm:.0f}mm' if focal_mm else str(focal_tag or '')))
 
     exif_summary: dict[str, Any] = {
@@ -344,6 +352,7 @@ def read_metadata(path: Path) -> tuple[float, str, str, dict[str, Any]]:
         'aperture': f'f/{fnum:.1f}' if fnum is not None else '',
         'gps_lat': gps_lat,
         'gps_lon': gps_lon,
+        'af_point': af_point,
     }
     if gps_lat is not None and gps_lon is not None:
         exif_summary['gps_region'] = infer_region_from_coords(gps_lat, gps_lon)

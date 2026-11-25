@@ -137,6 +137,9 @@ class Settings(QDialog):
         self.detect_non_bird = QCheckBox('支持非鸟类普通照片焦点识别（无鸟时自动检测人物/动物/物体/前景焦点区）')
         self.detect_non_bird.setChecked(bool(getattr(parent, 'detect_non_bird', True)))
 
+        self.use_camera_af = QCheckBox('优先使用照片拍摄时的相机对焦点（支持 Sony / 富士 / EXIF 及系统 ExifTool）')
+        self.use_camera_af.setChecked(bool(getattr(parent, 'use_camera_af', True)))
+
         ai_form.addRow('鸟种识别模型 / 接口', self.model_selector)
         ai_form.addRow('模型目录 / ID / 接口', classifier_row)
         ai_form.addRow('目标检测分割模型', detector_row)
@@ -146,6 +149,7 @@ class Settings(QDialog):
         ai_form.addRow('最小鸟框占画面比例', self.min_area)
         ai_form.addRow('多鸟评分汇总策略', self.multi_bird_policy)
         ai_form.addRow(self.detect_non_bird)
+        ai_form.addRow(self.use_camera_af)
         ai_note = QLabel(
             '本地模型（BioCLIP 2.5 / BioCLIP 2 / EVA-02 iNat21 / 526 类）全程离线运行，照片不上传；\n'
             'GPU 自动优先 CUDA (RTX) → MPS (Apple Silicon) → CPU。\n'
@@ -236,9 +240,26 @@ class Settings(QDialog):
         grp_form.addRow(grp_note)
         tabs.addTab(grp_tab, '连拍分组')
 
-        # ---- Tab 4: Cache Location & Migration ----
+        # ---- Tab 4: Dependency Runtime & Software Cache Location ----
         cache_tab = QWidget()
         cache_form = QFormLayout(cache_tab)
+
+        current_runtime = str(getattr(parent, 'runtime_dir', ''))
+        self.runtime_path = QLineEdit(current_runtime)
+        runtime_row = QHBoxLayout()
+        runtime_row.addWidget(self.runtime_path, 1)
+        browse_runtime = QPushButton('选择目录…')
+
+        def choose_runtime():
+            folder = QFileDialog.getExistingDirectory(self, '选择空的依赖安装目录', self.runtime_path.text())
+            if folder:
+                self.runtime_path.setText(folder)
+
+        browse_runtime.clicked.connect(choose_runtime)
+        runtime_row.addWidget(browse_runtime)
+
+        self.migrate_runtime = QCheckBox('迁移现有 Python 依赖环境到新位置（保留旧环境备份，下次启动生效）')
+        self.migrate_runtime.setChecked(True)
 
         self.cache_path = QLineEdit(str(parent.library.cache))
         cache_row = QHBoxLayout()
@@ -256,16 +277,19 @@ class Settings(QDialog):
         self.migrate_cache = QCheckBox('迁移旧缓存（含预览、缩略图、目录库、标记及模型缓存）；保留旧目录备份')
         self.migrate_cache.setChecked(True)
 
-        cache_form.addRow('缓存目录', cache_row)
+        cache_form.addRow('依赖安装位置', runtime_row)
+        cache_form.addRow(self.migrate_runtime)
+        cache_form.addRow('软件缓存目录', cache_row)
         cache_form.addRow(self.migrate_cache)
         cache_note = QLabel(
-            '目标目录必须为空或尚不存在，且不能与旧缓存目录互相包含。\n'
-            '迁移过程逐文件 SHA-256 校验与 SQLite 完整性校验；原始 RAW 照片和 Python 环境不会移动。'
+            '• 安装前即可通过命令行参数 --env-dir / --cache-dir（或环境变量 BIRDCULL_ENV_DIR / BIRDCULL_CACHE_DIR）指定任意磁盘位置。\n'
+            '• 若系统或 Conda 环境已安装 PyTorch / PySide6 / rawpy 等组件，启动器会自动直接复用，避免重复下载。\n'
+            '• 安装后可在此安全迁移依赖目录或缓存目录：目标须为空或尚不存在，旧目录保留为备份，原始 RAW 照片绝不移动。'
         )
         cache_note.setWordWrap(True)
         cache_note.setObjectName('muted')
         cache_form.addRow(cache_note)
-        tabs.addTab(cache_tab, '缓存目录')
+        tabs.addTab(cache_tab, '依赖与缓存路径')
 
         update_selector()
 

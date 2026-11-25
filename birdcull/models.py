@@ -55,6 +55,7 @@ class Photo:
     preview_height: int = 0
     focus_status: str = '待评估'
     exif: dict[str, Any] = field(default_factory=dict)
+    exposure_ev: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -1,11 +1,16 @@
 """Cross-platform automatic dependency bootstrap for BirdCull (Windows RTX / Apple Silicon / CPU).
 
-Key improvements in v2:
-1. Splits dependency fingerprint from BirdCull code fingerprint so editing Python
-   code updates the package in ~1s without re-downloading 2.5GB of PyTorch CUDA.
-2. Searches Windows System32/NVSMI paths for nvidia-smi and ignores blank lines.
-3. Multi-tier CUDA wheel selection (cu128 / cu126 / cu121) so RTX users with
-   drivers 525-569 still get GPU acceleration instead of falling back to CPU.
+Key capabilities in v2.1:
+1. Automatically detects and reuses system/conda/host-installed Python components
+   (PySide6, PyTorch/CUDA/MPS, rawpy, ultralytics, transformers, open_clip, timm, etc.)
+   via --system-site-packages and per-component probes — avoiding redundant downloads.
+2. Supports specifying & safely relocating BOTH the dependency installation directory
+   (--env-dir / --move-env / BIRDCULL_ENV_DIR / runtime-location.json) AND the software
+   cache directory (--cache-dir / --move-cache / BIRDCULL_CACHE_DIR / cache-location.json)
+   both BEFORE and AFTER installation.
+3. Splits dependency fingerprint from BirdCull code fingerprint so code updates take ~1s.
+4. Multi-tier NVIDIA CUDA wheel selection (cu128 / cu126 / cu121) for Windows RTX GPUs
+   and native arm64 MPS support for Apple Silicon Macs.
 """
 from __future__ import annotations
 
@@ -20,11 +25,69 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
 MIN_VERSION = (3, 10)
 MAX_VERSION_EXCL = (3, 14)
+
+
+def _app_data_root() -> Path:
+    if sys.platform == 'win32':
+        base = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local')
+        return Path(base) / 'BirdCull'
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library' / 'Application Support' / 'BirdCull'
+    xdg = os.environ.get('XDG_DATA_HOME')
+    if xdg:
+        return Path(xdg) / 'BirdCull'
+    return Path.home() / '.local' / 'share' / 'BirdCull'
+
+
+def runtime_config_file() -> Path:
+    return _app_data_root() / 'runtime-location.json'
+
+
+def cache_config_file() -> Path:
+    return _app_data_root() / 'cache-location.json'
+
+
+def _read_location_json(config_file: Path, key: str, default: Path) -> Path:
+    try:
+        value = json.loads(config_file.read_text('utf-8'))[key]
+        if isinstance(value, str) and Path(value).is_absolute():
+            return Path(value).resolve()
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return default.resolve()
+
+
+def _write_location_json(config_file: Path, key: str, directory: str | Path) -> Path:
+    target = Path(directory).expanduser().resolve()
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f'.{config_file.stem}-', dir=config_file.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump({key: str(target)}, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, config_file)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return target
+
+
+def resolve_env_dir(cli_env_dir: str | Path | None = None) -> Path:
+    """Resolve dependency installation directory with precedence: CLI > env var > config > default."""
+    if cli_env_dir:
+        return Path(cli_env_dir).expanduser().resolve()
+    env_var = os.environ.get('BIRDCULL_ENV_DIR')
+    if env_var:
+        return Path(env_var).expanduser().resolve()
+    # Qt on macOS can classify plugins beneath a dot-directory as hidden.
+    default_env = ROOT / ('venv-macos' if sys.platform == 'darwin' else '.venv')
+    return _read_location_json(runtime_config_file(), 'runtime_directory', default_env)
 
 
 def requires_arm64() -> bool:
@@ -67,6 +130,46 @@ def supported(executable) -> bool:
         return False
 
 
+def _score_python_reuse(executable: str) -> int:
+    """Fast find_spec probe counting how many BirdCull components are already installed."""
+    code = (
+        'import importlib.util as u; '
+        'w={"torch":4,"PySide6":3,"rawpy":2,"ultralytics":2,"transformers":2,"open_clip":2,"timm":2,'
+        '"torchvision":1,"PIL":1,"numpy":1,"exifread":1,"send2trash":1}; '
+        'print(sum(v for k,v in w.items() if u.find_spec(k) is not None))'
+    )
+    try:
+        proc = subprocess.run([str(executable), '-c', code], capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0 and proc.stdout.strip().isdigit():
+            return int(proc.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    return 0
+
+
+def _conda_and_env_candidates() -> list[str]:
+    out: list[str] = []
+    py_rel = ('python.exe', 'Scripts/python.exe') if sys.platform == 'win32' else ('bin/python3', 'bin/python')
+    for var in ('CONDA_PREFIX', 'VIRTUAL_ENV'):
+        val = os.environ.get(var)
+        if val:
+            for rel in py_rel:
+                p = Path(val) / rel
+                if p.is_file():
+                    out.append(str(p))
+    home = Path.home()
+    roots = [home / name for name in ('miniconda3', 'anaconda3', 'miniforge3', 'mambaforge')]
+    if sys.platform == 'win32' and os.name == 'nt':
+        prog = os.environ.get('ProgramData', r'C:\ProgramData')
+        roots += [Path(prog) / name for name in ('miniconda3', 'anaconda3', 'miniforge3')]
+    for r in roots:
+        for rel in py_rel:
+            p = r / rel
+            if p.is_file():
+                out.append(str(p))
+    return out
+
+
 def find_python() -> str:
     override = os.environ.get('BIRDCULL_PYTHON')
     if override:
@@ -76,8 +179,12 @@ def find_python() -> str:
             'BIRDCULL_PYTHON must point to Python 3.10 or newer (64-bit, 3.10-3.13; native arm64 on Apple Silicon).'
         )
     candidates = [sys.executable]
+    candidates += _conda_and_env_candidates()
     for name in ('python3.12', 'python3.11', 'python3.13', 'python3.10', 'python3', 'python'):
-        executable = shutil.which(name)
+        try:
+            executable = shutil.which(name)
+        except AttributeError:
+            executable = None
         if executable:
             candidates.append(executable)
     if sys.platform == 'darwin':
@@ -99,14 +206,23 @@ def find_python() -> str:
                     candidates.append(result.stdout.strip())
             except (OSError, subprocess.TimeoutExpired):
                 pass
-    for executable in dict.fromkeys(candidates):
-        if supported(executable):
-            return executable
-    raise RuntimeError(
-        'Python 3.10+ is required. Please install Python 3.12 (64-bit) from '
-        'https://www.python.org/downloads/ and run this launcher again. '
-        'Apple Silicon requires native arm64 Python; macOS system Python 3.9 is not supported.'
-    )
+
+    valid = [exe for exe in dict.fromkeys(candidates) if supported(exe)]
+    if not valid:
+        raise RuntimeError(
+            'Python 3.10+ is required. Please install Python 3.12 (64-bit) from '
+            'https://www.python.org/downloads/ and run this launcher again. '
+            'Apple Silicon requires native arm64 Python; macOS system Python 3.9 is not supported.'
+        )
+
+    # Prefer a compatible Python that already has BirdCull components (PyTorch / PySide6 / rawpy) installed
+    if len(valid) > 1:
+        scored = [(_score_python_reuse(exe), idx, exe) for idx, exe in enumerate(valid)]
+        best_score, _, best_exe = max(scored, key=lambda item: (item[0], -item[1]))
+        if best_score > 0:
+            print(f'Selected system Python with pre-installed components (score={best_score}): {best_exe}', flush=True)
+            return best_exe
+    return valid[0]
 
 
 @contextmanager
@@ -243,6 +359,62 @@ def _compute_fingerprints(selected: str) -> tuple[str, str]:
     return deps_hash, code_digest.hexdigest()
 
 
+def probe_environment_components(python, base_only: bool, selected: str) -> dict | None:
+    """Inspect which BirdCull components are already importable (including system site-packages)."""
+    modules = ['PySide6', 'PIL', 'numpy', 'rawpy', 'exifread', 'send2trash']
+    if not base_only:
+        modules += ['torch', 'torchvision', 'ultralytics', 'transformers', 'open_clip', 'timm']
+    probe_code = (
+        'import importlib, json; '
+        f'mods={modules!r}; sel={selected!r}; base_only={base_only!r}; '
+        'present=[]; missing=[]; '
+        'for m in mods:\n'
+        '    try:\n'
+        '        importlib.import_module(m); present.append(m)\n'
+        '    except Exception:\n'
+        '        missing.append(m)\n'
+        'qt_ok=False\n'
+        'if "PySide6" in present:\n'
+        '    try:\n'
+        '        from PySide6.QtWidgets import QApplication\n'
+        '        _q = QApplication(["BirdCull-probe", "-platform", "offscreen"])\n'
+        '        qt_ok = True\n'
+        '    except Exception:\n'
+        '        qt_ok = False\n'
+        'torch_ok = bool(base_only)\n'
+        'device = "not installed"\n'
+        'if not base_only and "torch" in present and "torchvision" in present:\n'
+        '    import torch\n'
+        '    device = "cuda" if torch.cuda.is_available() else ("mps" if hasattr(torch.backends, "mps") and torch.backends.mps.is_available() else "cpu")\n'
+        '    if sel.startswith("cuda"):\n'
+        '        torch_ok = (torch.version.cuda is not None and device == "cuda")\n'
+        '    elif sel == "cpu":\n'
+        '        torch_ok = (torch.version.cuda is None)\n'
+        '    else:\n'
+        '        torch_ok = True\n'
+        'print(json.dumps({"present": present, "missing": missing, "qt_ok": qt_ok, "torch_ok": torch_ok, "device": device}))'
+    )
+    try:
+        proc = subprocess.run([str(python), '-c', probe_code], capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            return None
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if not lines:
+            return None
+        data = json.loads(lines[-1])
+        if isinstance(data, dict) and 'missing' in data and 'torch_ok' in data and 'qt_ok' in data:
+            return data
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+        pass
+    return None
+
+
+def _write_install_stamp(stamp: Path, record: dict) -> None:
+    temporary = stamp.with_suffix('.tmp')
+    temporary.write_text(json.dumps(record, indent=2), 'utf-8')
+    os.replace(temporary, stamp)
+
+
 def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -> None:
     selected = 'base' if base_only else select_accelerator(accelerator)
     deps_fp, code_fp = _compute_fingerprints(selected)
@@ -282,10 +454,44 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
             check=True,
         )
         current['code_fingerprint'] = code_fp
-        temporary = stamp.with_suffix('.tmp')
-        temporary.write_text(json.dumps(current, indent=2), 'utf-8')
-        os.replace(temporary, stamp)
+        _write_install_stamp(stamp, current)
         print('BirdCull package updated (' + selected + ').', flush=True)
+        return
+
+    # Check whether system/host Python (via --system-site-packages) or this env already provides components!
+    comp = probe_environment_components(python, base_only, selected)
+    if comp is not None and comp['present']:
+        print('Detected pre-installed components (reusing directly): ' + ', '.join(comp['present']), flush=True)
+
+    # Full reuse fast-path: ALL required components are already installed in system/host environment!
+    if comp is not None and not comp['missing'] and comp['qt_ok'] and (base_only or comp['torch_ok']):
+        print('All required components already installed; installing BirdCull package only (no re-download).', flush=True)
+        pip_ok = subprocess.run([str(python), '-m', 'pip', '--version'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        if pip_ok:
+            subprocess.run(
+                [str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', str(ROOT)],
+                check=True,
+            )
+        else:
+            # Offline fallback when pip itself isn't present: register ROOT via a .pth file
+            sp_probe = subprocess.run(
+                [str(python), '-c', 'import site; print(site.getsitepackages()[0])'],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            sp_dir = Path(sp_probe.stdout.strip())
+            (sp_dir / 'birdcull-local.pth').write_text(str(ROOT) + '\n', encoding='utf-8')
+        record = {
+            'deps_fingerprint': deps_fp,
+            'code_fingerprint': code_fp,
+            'fingerprint': deps_fp,
+            'profile': selected,
+            'device': comp['device'],
+            'reused_components': comp['present'],
+        }
+        _write_install_stamp(stamp, record)
+        print('Dependencies ready via system reuse. Inference device: ' + comp['device'], flush=True)
         return
 
     pip = [str(python), '-m', 'pip']
@@ -295,7 +501,13 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
     subprocess.run(pip + ['install', '--upgrade', 'pip', 'setuptools', 'wheel'], check=True)
 
     channel = cuda_channel_for_accelerator(selected)
-    if channel is not None:
+    reuse_torch = bool(
+        comp is not None
+        and comp['torch_ok']
+        and 'torch' in comp['present']
+        and 'torchvision' in comp['present']
+    )
+    if channel is not None and not reuse_torch:
         print('Installing PyTorch from official ' + channel + ' wheel index...', flush=True)
         subprocess.run(
             pip
@@ -310,7 +522,10 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
             ],
             check=True,
         )
+    elif reuse_torch:
+        print(f'Reusing existing PyTorch/torchvision matching {selected} ({comp["device"]}); skipping download.', flush=True)
 
+    # With --system-site-packages, pip automatically skips any already-satisfied system components.
     target = str(ROOT) if base_only else str(ROOT) + '[ai]'
     subprocess.run(pip + ['install', target], check=True)
     subprocess.run(pip + ['check'], check=True)
@@ -342,18 +557,23 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
         'fingerprint': deps_fp,  # backward-compatible key
         'profile': selected,
         'device': device,
+        'reused_components': comp['present'] if comp is not None else [],
     }
-    temporary = stamp.with_suffix('.tmp')
-    temporary.write_text(json.dumps(record, indent=2), 'utf-8')
-    os.replace(temporary, stamp)
+    _write_install_stamp(stamp, record)
     print('Dependencies installed. Inference device: ' + device, flush=True)
 
 
-def prepare_environment(base_only: bool = False, accelerator: str = 'auto') -> Path:
-    # Qt on macOS can classify plugins beneath a dot-directory as hidden.
-    default_env = ROOT / ('venv-macos' if sys.platform == 'darwin' else '.venv')
-    env = Path(os.environ.get('BIRDCULL_ENV_DIR', default_env))
+def prepare_environment(
+    base_only: bool = False,
+    accelerator: str = 'auto',
+    env_dir: str | Path | None = None,
+    isolate: bool = False,
+) -> Path:
+    env = resolve_env_dir(env_dir)
+    if env_dir is not None:
+        _write_location_json(runtime_config_file(), 'runtime_directory', env)
     python = env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+    use_system_sp = not (isolate or os.environ.get('BIRDCULL_ISOLATED') == '1')
     with installation_lock(env):
         if not supported(python):
             base_python = find_python()
@@ -361,25 +581,81 @@ def prepare_environment(base_only: bool = False, accelerator: str = 'auto') -> P
                 backup = env.with_name(env.name + '.backup-' + str(time.time_ns()))
                 env.rename(backup)
                 print('Preserved previous environment:', backup, flush=True)
-            subprocess.run([base_python, '-m', 'venv', str(env)], check=True)
+            venv_cmd = [base_python, '-m', 'venv']
+            if use_system_sp:
+                venv_cmd.append('--system-site-packages')
+            venv_cmd.append(str(env))
+            subprocess.run(venv_cmd, check=True)
         install_dependencies(python, env, base_only, accelerator)
     return python
+
+
+def _cli_move_env(destination: str) -> None:
+    sys.path.insert(0, str(ROOT))
+    from birdcull.runtime import relocate_runtime
+
+    current = resolve_env_dir()
+    target = Path(destination).expanduser().resolve()
+    print(f'Relocating BirdCull dependency environment:\n  From: {current}\n  To:   {target}', flush=True)
+    moved = relocate_runtime(current, target, migrate=current.is_dir(), progress=lambda n, t, m: print(f'  [{n}/{t}] {m}', flush=True))
+    _write_location_json(runtime_config_file(), 'runtime_directory', moved)
+    print(f'Dependency environment relocated to {moved} (old directory kept as backup).', flush=True)
+
+
+def _cli_move_cache(destination: str) -> None:
+    sys.path.insert(0, str(ROOT))
+    from birdcull.cache import relocate_cache
+
+    default_cache = _app_data_root() / 'cache'
+    current = _read_location_json(cache_config_file(), 'cache_directory', default_cache)
+    target = Path(destination).expanduser().resolve()
+    print(f'Relocating BirdCull cache directory:\n  From: {current}\n  To:   {target}', flush=True)
+    moved = relocate_cache(current, target, migrate=current.is_dir(), progress=lambda n, t, m: print(f'  [{n}/{t}] {m}', flush=True))
+    _write_location_json(cache_config_file(), 'cache_directory', moved)
+    print(f'Cache directory relocated to {moved} (old directory kept as backup).', flush=True)
 
 
 def main() -> int:
     os.chdir(ROOT)
     try:
-        parser = argparse.ArgumentParser(description='Install BirdCull dependencies and launch.')
+        parser = argparse.ArgumentParser(description='Install BirdCull dependencies (reusing system components) and launch.')
         parser.add_argument('--base-only', action='store_true', help='Skip AI dependencies')
         parser.add_argument('--install-only', action='store_true', help='Install/check without opening a window')
         parser.add_argument('--accelerator', choices=['auto', 'cpu', 'cuda'], default='auto')
+        parser.add_argument('--env-dir', default=None, help='Custom dependency installation directory (pre/post-install)')
+        parser.add_argument('--cache-dir', default=None, help='Custom software cache directory (pre/post-install)')
+        parser.add_argument('--move-env', default=None, help='Safely relocate installed dependency environment to a new directory')
+        parser.add_argument('--move-cache', default=None, help='Safely relocate software cache directory to a new directory')
+        parser.add_argument('--isolated', action='store_true', help='Do not inherit system site-packages')
         parser.add_argument('photos', nargs='*')
         args = parser.parse_args()
-        python = prepare_environment(args.base_only, args.accelerator)
+
+        if args.move_env:
+            _cli_move_env(args.move_env)
+        if args.move_cache:
+            _cli_move_cache(args.move_cache)
+        if (args.move_env or args.move_cache) and args.install_only and not args.env_dir:
+            return 0
+
+        if args.cache_dir:
+            saved_cache = _write_location_json(cache_config_file(), 'cache_directory', args.cache_dir)
+            os.environ['BIRDCULL_CACHE_DIR'] = str(saved_cache)
+
+        python = prepare_environment(
+            args.base_only,
+            args.accelerator,
+            env_dir=args.env_dir,
+            isolate=args.isolated,
+        )
         if args.install_only:
             return 0
-        return subprocess.call([str(python), '-m', 'birdcull', *args.photos])
-    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+
+        cmd = [str(python), '-m', 'birdcull']
+        if args.cache_dir:
+            cmd += ['--cache-dir', str(Path(args.cache_dir).expanduser().resolve())]
+        cmd += args.photos
+        return subprocess.call(cmd)
+    except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         print('\nBirdCull startup failed: ' + str(exc), file=sys.stderr)
         return 1
 
