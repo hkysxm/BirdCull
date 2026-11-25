@@ -1,8 +1,10 @@
 name: Windows installation check
 on:
   push:
-    branches: [main]
+    branches: [main, 'v2/**']
     paths: ['bootstrap.py', 'windows-bootstrap.ps1', 'birdcull/**', 'tests/**', 'scripts/**', 'pyproject.toml', '.github/workflows/windows-check.yml']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read

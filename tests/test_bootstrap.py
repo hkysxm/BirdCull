@@ -28,7 +28,18 @@ def test_explicit_unsupported_python_reports_clear_error(monkeypatch):
         bootstrap.find_python()
 
 
-@pytest.mark.parametrize('driver, expected', [('570.65', 'cuda'), ('580.88', 'cuda'), ('566.36', 'cpu'), ('', 'cpu')])
+@pytest.mark.parametrize(
+    'driver, expected',
+    [
+        ('570.65', 'cuda'),
+        ('580.88', 'cuda'),
+        ('572.16\n\n', 'cuda'),
+        ('566.36', 'cuda-cu126'),
+        ('535.98', 'cuda-cu121'),
+        ('510.00', 'cpu'),
+        ('', 'cpu'),
+    ],
+)
 def test_windows_driver_selection(monkeypatch, driver, expected):
     from types import SimpleNamespace
     monkeypatch.setattr(bootstrap.sys, 'platform', 'win32')
@@ -56,23 +67,34 @@ def test_external_environment_backup_stays_beside_environment(tmp_path, monkeypa
     assert next(env.parent.glob('venv.backup-*')).joinpath('keep').read_text() == 'old'
 
 
-def test_install_cache_repairs_missing_imports(tmp_path, monkeypatch):
+def test_install_cache_repairs_missing_imports_and_skips_torch_on_code_edit(tmp_path, monkeypatch):
     from types import SimpleNamespace
     (tmp_path / 'pyproject.toml').write_text('requirements')
     (tmp_path / 'bootstrap.py').write_text('bootstrap')
+    pkg = tmp_path / 'birdcull'
+    pkg.mkdir()
+    (pkg / '__init__.py').write_text('__version__ = "2.0.0"')
     env = tmp_path / 'env'; env.mkdir()
     monkeypatch.setattr(bootstrap, 'ROOT', tmp_path)
     calls = []
     broken = False
     def run(args, **kwargs):
         calls.append(args)
-        return SimpleNamespace(returncode=int(broken and '-c' in args), stdout='')
+        return SimpleNamespace(returncode=int(broken and '-c' in args), stdout='cpu')
     monkeypatch.setattr(bootstrap.subprocess, 'run', run)
-    bootstrap.install_dependencies('python', env, True, 'auto')
-    assert any('install' in c for c in calls)
+    bootstrap.install_dependencies('python', env, False, 'cpu')
+    assert any('--force-reinstall' in c for c in calls)
+    # Second run unchanged: probe only!
     calls.clear()
-    bootstrap.install_dependencies('python', env, True, 'auto')
+    bootstrap.install_dependencies('python', env, False, 'cpu')
     assert len(calls) == 1
+    # Code edit only: fast --no-deps reinstall, NEVER re-downloads torch!
+    (pkg / '__init__.py').write_text('__version__ = "2.0.1"')
+    calls.clear()
+    bootstrap.install_dependencies('python', env, False, 'cpu')
+    assert any('--no-deps' in c for c in calls)
+    assert not any('--force-reinstall' in c for c in calls)
+    # Broken import triggers full repair
     broken = True
     calls.clear()
     bootstrap.install_dependencies('python', env, True, 'auto')

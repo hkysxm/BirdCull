@@ -1,0 +1,496 @@
+"""High-precision photography viewer with pointer-anchored zoom (up to 200%), clamped pan, and focus overlays."""
+from __future__ import annotations
+
+from PIL import Image
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (
+    QGraphicsRectItem,
+    QGraphicsScene,
+    QGraphicsSimpleTextItem,
+    QGraphicsView,
+)
+
+MAX_ZOOM = 2.0  # Strict 200% original-pixel zoom ceiling per photographer culling spec
+
+
+def pil_to_pixmap(image: Image.Image) -> QPixmap:
+    """Convert a PIL RGB image to QPixmap safely without ImageQt memory/stride quirks."""
+    rgb = image.convert('RGB') if image.mode != 'RGB' else image
+    w, h = rgb.size
+    raw = rgb.tobytes('raw', 'RGB')
+    qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+    return QPixmap.fromImage(qimg)
+
+
+class Viewer(QGraphicsView):
+    zoom_changed = Signal(str)
+    needs_full = Signal(float)
+    roi_selected = Signal(float, float, float, float)  # x1, y1, x2, y2 in preview coordinates
+
+    def __init__(self):
+        super().__init__()
+        self.setScene(QGraphicsScene(self))
+        self.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+            | QPainter.RenderHint.TextAntialiasing
+        )
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+
+        self.pixmap = None
+        self.photo = None
+        self.full = False
+        self.fitted = True
+        self.show_overlays = True
+        self.highlighted_subject = -1
+        self.zoom_anchor = None
+
+        # True original image dimensions (known even while displaying preview)
+        self._orig_w = 1
+        self._orig_h = 1
+        self._true_zoom = 0.0
+        self._full_requested = False
+
+        # Interactive custom focus ROI drawing state
+        self._roi_mode = False
+        self._roi_origin: QPointF | None = None
+        self._roi_item: QGraphicsRectItem | None = None
+
+    def set_roi_mode(self, enabled: bool) -> None:
+        self._roi_mode = bool(enabled)
+        self._roi_origin = None
+        if self._roi_item is not None:
+            self.scene().removeItem(self._roi_item)
+            self._roi_item = None
+        if self._roi_mode:
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+            self.viewport().unsetCursor()
+
+    def set_overlays_visible(self, visible: bool) -> None:
+        self.show_overlays = bool(visible)
+        self.redraw_overlays()
+
+    def _preview_dims(self) -> tuple[float, float]:
+        if self.photo and self.photo.preview_width and self.photo.preview_height:
+            return float(self.photo.preview_width), float(self.photo.preview_height)
+        if self.pixmap and not self.full:
+            sz = self.pixmap.pixmap().size()
+            if sz.width() > 0 and sz.height() > 0:
+                return float(sz.width()), float(sz.height())
+        if self.photo and self.photo.preview:
+            try:
+                with Image.open(self.photo.preview) as im:
+                    self.photo.preview_width, self.photo.preview_height = im.size
+                    return float(im.width), float(im.height)
+            except OSError:
+                pass
+        return float(self._orig_w), float(self._orig_h)
+
+    def _pixmap_to_orig_ratio(self) -> float:
+        """Ratio ``orig_width / current_pixmap_width`` (>= 1.0 on preview, 1.0 on full)."""
+        if not self.pixmap:
+            return 1.0
+        pw = self.pixmap.pixmap().width()
+        if self.full or pw <= 0 or self._orig_w <= 0:
+            return 1.0
+        return max(1.0, float(self._orig_w) / float(pw))
+
+    def current_true_zoom(self) -> float:
+        """Return magnification relative to ORIGINAL full-resolution image pixels."""
+        if not self.pixmap:
+            return 0.0
+        scene_scale = self.transform().m11() * self.devicePixelRatioF()
+        return scene_scale / self._pixmap_to_orig_ratio()
+
+    def current_normalized_center(self) -> tuple[float, float]:
+        if not self.pixmap:
+            return (0.5, 0.5)
+        pt = self.mapToScene(self.viewport().rect().center())
+        sz = self.pixmap.pixmap().size()
+        return (
+            min(1.0, max(0.0, pt.x() / max(1, sz.width()))),
+            min(1.0, max(0.0, pt.y() / max(1, sz.height()))),
+        )
+
+    def _fit_true_zoom(self) -> float:
+        if not self.pixmap or self._orig_w <= 0 or self._orig_h <= 0:
+            return 0.1
+        vw = max(1, self.viewport().width())
+        vh = max(1, self.viewport().height())
+        dpr = self.devicePixelRatioF()
+        return min((vw * dpr) / self._orig_w, (vh * dpr) / self._orig_h)
+
+    def show_image(self, image: Image.Image, photo, full: bool = False) -> None:
+        self.scene().clear()
+        self._roi_item = None
+        self.pixmap = self.scene().addPixmap(pil_to_pixmap(image))
+        self.pixmap.setZValue(0)
+        self.photo = photo
+        self.full = full
+        if full:
+            self._orig_w, self._orig_h = image.width, image.height
+            self._full_requested = False
+        else:
+            self._orig_w = max(image.width, int(getattr(photo, 'width', 0) or image.width))
+            self._orig_h = max(image.height, int(getattr(photo, 'height', 0) or image.height))
+            self._full_requested = False
+        self.highlighted_subject = -1
+        self.scene().setSceneRect(self.pixmap.boundingRect())
+        self.draw_boxes()
+        self.fit()
+
+    def swap_full_image(self, image: Image.Image, photo) -> None:
+        """Seamlessly swap preview pixmap for full-res image preserving live zoom & pan."""
+        was_fitted = self.fitted
+        live_zoom = self.current_true_zoom()
+        u, v = self.current_normalized_center()
+        pending_anchor = self.zoom_anchor
+        self.zoom_anchor = None
+
+        self.scene().clear()
+        self._roi_item = None
+        self.pixmap = self.scene().addPixmap(pil_to_pixmap(image))
+        self.pixmap.setZValue(0)
+        self.photo = photo
+        self.full = True
+        self._orig_w, self._orig_h = image.width, image.height
+        self._full_requested = False
+        self.scene().setSceneRect(self.pixmap.boundingRect())
+        self.draw_boxes()
+
+        if was_fitted:
+            self.fit()
+            return
+
+        if pending_anchor is not None:
+            au, av, px, py, target_zoom = pending_anchor
+            self.apply_zoom(
+                target_zoom,
+                QPoint(int(px), int(py)),
+                QPointF(au * image.width, av * image.height),
+            )
+        else:
+            self.apply_zoom(
+                live_zoom,
+                self.viewport().rect().center(),
+                QPointF(u * image.width, v * image.height),
+            )
+
+    def redraw_overlays(self) -> None:
+        if not self.pixmap:
+            return
+        for item in list(self.scene().items()):
+            if item is not self.pixmap and item is not self._roi_item:
+                self.scene().removeItem(item)
+        self.draw_boxes()
+
+    def draw_boxes(self) -> None:
+        if not self.pixmap or not self.photo or not self.show_overlays:
+            return
+        pw, ph = self._preview_dims()
+        if pw <= 0 or ph <= 0:
+            return
+        sx = self.pixmap.pixmap().width() / pw
+        sy = self.pixmap.pixmap().height() / ph
+
+        label_font = QFont()
+        label_font.setPointSize(9)
+        label_font.setBold(True)
+
+        for n, subj in enumerate(self.photo.birds):
+            a, b, c, d = subj['box']
+            score = float(subj.get('score', 0.0))
+            cat = subj.get('category', 'bird')
+            selected = n == self.highlighted_subject
+
+            if cat in ('salient', 'manual', 'person', 'object'):
+                color = QColor('#64d2ff')
+            elif '跑焦' in subj.get('focus_status', '') or score < 35.0:
+                color = QColor('#ff7b72')
+            elif score < 65.0:
+                color = QColor('#f4b95a')
+            else:
+                color = QColor('#7ee787')
+
+            pen = QPen(color, 2.6 if selected else 1.6)
+            pen.setCosmetic(True)
+
+            # Draw optional segmentation contour lightly
+            poly = subj.get('polygon')
+            if poly and len(poly) >= 3:
+                qpoly = QPolygonF([QPointF(px * sx, py * sy) for px, py in poly])
+                poly_pen = QPen(QColor(color.red(), color.green(), color.blue(), 170), 1.1)
+                poly_pen.setCosmetic(True)
+                poly_item = self.scene().addPolygon(
+                    qpoly,
+                    poly_pen,
+                    QBrush(QColor(color.red(), color.green(), color.blue(), 26 if selected else 12)),
+                )
+                poly_item.setZValue(1)
+
+            rect_item = self.scene().addRect(a * sx, b * sy, (c - a) * sx, (d - b) * sy, pen)
+            rect_item.setZValue(2)
+
+            # Draw peak-focus hotspot crosshair (bird eye/head sharpest plane)
+            fp = subj.get('focus_point')
+            if fp and len(fp) == 2:
+                fx, fy = float(fp[0]) * sx, float(fp[1]) * sy
+                arm = max(6.0, min(18.0, (c - a) * sx * 0.06))
+                cross_pen = QPen(QColor('#ffffff'), 1.5)
+                cross_pen.setCosmetic(True)
+                l1 = self.scene().addLine(fx - arm, fy, fx + arm, fy, cross_pen)
+                l2 = self.scene().addLine(fx, fy - arm, fx, fy + arm, cross_pen)
+                l1.setZValue(3)
+                l2.setZValue(3)
+
+            # Compact high-contrast non-scaling pill badge at top-left of box
+            species_short = str(subj.get('species', '')).split(' / ')[0]
+            if len(species_short) > 16:
+                species_short = species_short[:15] + '…'
+            tag_text = f'#{n + 1} {species_short} · {score:.0f}分' if species_short else f'#{n + 1} · {score:.0f}分'
+            text_item = QGraphicsSimpleTextItem(tag_text)
+            text_item.setFont(label_font)
+            text_item.setBrush(QBrush(QColor('#0d1210')))
+            tb = text_item.boundingRect()
+            pill = QGraphicsRectItem(0, 0, tb.width() + 10, tb.height() + 4)
+            pill.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 225)))
+            pill.setPen(QPen(Qt.PenStyle.NoPen))
+            pill.setFlag(pill.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            pill.setPos(a * sx, max(0.0, b * sy))
+            pill.setZValue(4)
+            text_item.setParentItem(pill)
+            text_item.setPos(5, 2)
+            self.scene().addItem(pill)
+
+    def fit(self) -> None:
+        self.fitted = True
+        self.zoom_anchor = None
+        if self.pixmap:
+            self.scene().setSceneRect(self.pixmap.boundingRect())
+            self.fitInView(self.pixmap.boundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            self._true_zoom = self.current_true_zoom()
+            pct = self._true_zoom * 100.0
+            self.zoom_changed.emit(f'适应窗口 ({pct:.0f}%)')
+
+    def _clamped_scene_center(self, cx: float, cy: float, scene_scale: float) -> tuple[float, float]:
+        """Keep the photo smoothly bounded so left-drag never loses the image into void."""
+        if not self.pixmap:
+            return cx, cy
+        rect = self.pixmap.boundingRect()
+        half_vw = (self.viewport().width() * 0.5) / max(1e-6, scene_scale)
+        half_vh = (self.viewport().height() * 0.5) / max(1e-6, scene_scale)
+
+        if rect.width() <= half_vw * 2.0:
+            clamped_x = rect.center().x()
+        else:
+            clamped_x = min(rect.right() - half_vw, max(rect.left() + half_vw, cx))
+
+        if rect.height() <= half_vh * 2.0:
+            clamped_y = rect.center().y()
+        else:
+            clamped_y = min(rect.bottom() - half_vh, max(rect.top() + half_vh, cy))
+        return clamped_x, clamped_y
+
+    def apply_zoom(
+        self,
+        true_factor: float,
+        pos: QPoint | None = None,
+        point: QPointF | None = None,
+    ) -> None:
+        """Apply true-original-pixel magnification anchored strictly at viewport ``pos``."""
+        if not self.pixmap:
+            return
+        fit_min = min(0.05, self._fit_true_zoom() * 0.5)
+        true_factor = min(MAX_ZOOM, max(fit_min, float(true_factor)))
+        pos = pos if pos is not None else self.viewport().rect().center()
+        point = point if point is not None else self.mapToScene(pos)
+
+        self.fitted = False
+        self._true_zoom = true_factor
+        ratio = self._pixmap_to_orig_ratio()
+        scene_scale = (true_factor * ratio) / self.devicePixelRatioF()
+
+        rect = self.pixmap.boundingRect()
+        # Provide enough margin so pointer-anchored zoom near viewport edges never
+        # gets clamped off-cursor by QGraphicsView scrollbar limits.
+        vw_scene = self.viewport().width() / max(1e-6, scene_scale)
+        vh_scene = self.viewport().height() / max(1e-6, scene_scale)
+        pad_x = max(rect.width() * 0.5, vw_scene)
+        pad_y = max(rect.height() * 0.5, vh_scene)
+        self.scene().setSceneRect(rect.adjusted(-pad_x, -pad_y, pad_x, pad_y))
+
+        self.resetTransform()
+        self.scale(scene_scale, scene_scale)
+        offset = self.viewport().rect().center() - pos
+        desired_x = point.x() + offset.x() / scene_scale
+        desired_y = point.y() + offset.y() / scene_scale
+        self.centerOn(desired_x, desired_y)
+
+        if not self.full:
+            source = '预览 · 解码原图中…' if self._full_requested else '预览'
+        elif self.photo and '内嵌' in self.photo.decode_source:
+            source = self.photo.decode_source
+        else:
+            source = '原图'
+        self.zoom_changed.emit(f'{true_factor * 100.0:.0f}% · {source}')
+
+    def _maybe_request_full(self, target_true_zoom: float, anchor_pos: QPoint, anchor_point: QPointF) -> None:
+        if self.full or not self.pixmap:
+            return
+        # Trigger async full-resolution decode as soon as user zooms IN past fit-to-window
+        # (never when zooming out), keeping pointer anchor exact across the swap.
+        if target_true_zoom > self._fit_true_zoom() * 1.02:
+            sz = self.pixmap.pixmap().size()
+            u = anchor_point.x() / max(1, sz.width())
+            v = anchor_point.y() / max(1, sz.height())
+            self.zoom_anchor = (u, v, anchor_pos.x(), anchor_pos.y(), min(MAX_ZOOM, target_true_zoom))
+            self._full_requested = True
+            self.needs_full.emit(min(MAX_ZOOM, target_true_zoom))
+
+    def zoom(self, factor: float, pos: QPoint | None = None) -> None:
+        """Zoom immediately to ``factor`` (capped at 200%) and request full-res RAW if needed."""
+        if not self.pixmap:
+            return
+        factor = min(MAX_ZOOM, max(0.05, float(factor)))
+        anchor_pos = pos if pos is not None else self.viewport().rect().center()
+        anchor_point = self.mapToScene(anchor_pos)
+        if not self.full:
+            self._maybe_request_full(factor, anchor_pos, anchor_point)
+        self.apply_zoom(factor, anchor_pos, anchor_point)
+
+    def focus_bird(self, bird: dict, index: int = -1) -> None:
+        """Center and zoom smoothly onto a detected bird/subject (or its peak focus point)."""
+        if not self.pixmap or not self.photo:
+            return
+        self.highlighted_subject = index
+        self.redraw_overlays()
+
+        pw, ph = self._preview_dims()
+        sx = self.pixmap.pixmap().width() / max(1.0, pw)
+        sy = self.pixmap.pixmap().height() / max(1.0, ph)
+        a, b, c, d = bird['box']
+        fp = bird.get('focus_point')
+        if fp and len(fp) == 2:
+            cx, cy = float(fp[0]) * sx, float(fp[1]) * sy
+        else:
+            cx, cy = (a + c) * sx * 0.5, (b + d) * sy * 0.5
+
+        # Choose a comfortable zoom so the bird fills ~45% of viewport (between 80% and 150%)
+        orig_box_w = max(1.0, (c - a) * (self._orig_w / max(1.0, pw)))
+        orig_box_h = max(1.0, (d - b) * (self._orig_h / max(1.0, ph)))
+        dpr = self.devicePixelRatioF()
+        ideal = min(
+            (self.viewport().width() * dpr * 0.45) / orig_box_w,
+            (self.viewport().height() * dpr * 0.45) / orig_box_h,
+        )
+        target_zoom = min(1.5, max(0.8, ideal))
+        if self.fitted or self.current_true_zoom() < 0.75:
+            center_pt = QPointF(cx, cy)
+            vp_center = self.viewport().rect().center()
+            if not self.full:
+                self._maybe_request_full(target_zoom, vp_center, center_pt)
+            self.apply_zoom(target_zoom, vp_center, center_pt)
+        else:
+            self.centerOn(cx, cy)
+
+    def wheelEvent(self, event) -> None:
+        if not self.pixmap:
+            return
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if not delta:
+            event.ignore()
+            return
+        pos = event.position().toPoint()
+        point = self.mapToScene(pos)
+        cur = self.current_true_zoom()
+        step = 1.22 if delta > 0 else (1.0 / 1.22)
+        fit_z = self._fit_true_zoom()
+        target = min(MAX_ZOOM, max(fit_z * 0.8, cur * step))
+
+        # Snap cleanly back to fit-to-window when scrolling out past fit scale
+        if delta < 0 and target <= fit_z * 1.03:
+            self.fit()
+            event.accept()
+            return
+
+        if delta > 0 and not self.full:
+            self._maybe_request_full(target, pos, point)
+        elif self._full_requested and not self.full:
+            # Keep pending anchor updated if user continues scrolling during full decode
+            sz = self.pixmap.pixmap().size()
+            self.zoom_anchor = (point.x() / max(1, sz.width()), point.y() / max(1, sz.height()), pos.x(), pos.y(), target)
+        self.apply_zoom(target, pos, point)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if not self.pixmap or self._roi_mode:
+            return
+        if self.fitted:
+            self.zoom(1.0, pos=event.position().toPoint())
+        else:
+            self.fit()
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:
+        if self._roi_mode and self.pixmap and event.button() == Qt.MouseButton.LeftButton:
+            self._roi_origin = self.mapToScene(event.position().toPoint())
+            if self._roi_item is not None:
+                self.scene().removeItem(self._roi_item)
+            pen = QPen(QColor('#64d2ff'), 2.0, Qt.PenStyle.DashLine)
+            pen.setCosmetic(True)
+            self._roi_item = self.scene().addRect(QRectF(self._roi_origin, self._roi_origin), pen)
+            self._roi_item.setZValue(10)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._roi_mode and self._roi_origin is not None and self._roi_item is not None:
+            cur = self.mapToScene(event.position().toPoint())
+            rect = QRectF(self._roi_origin, cur).normalized().intersected(self.pixmap.boundingRect())
+            self._roi_item.setRect(rect)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._roi_mode and self._roi_origin is not None and self._roi_item is not None:
+            rect = self._roi_item.rect().intersected(self.pixmap.boundingRect())
+            self.set_roi_mode(False)
+            if rect.width() >= 12 and rect.height() >= 12:
+                pw, ph = self._preview_dims()
+                inv_sx = pw / max(1.0, self.pixmap.pixmap().width())
+                inv_sy = ph / max(1.0, self.pixmap.pixmap().height())
+                self.roi_selected.emit(
+                    rect.left() * inv_sx,
+                    rect.top() * inv_sy,
+                    rect.right() * inv_sx,
+                    rect.bottom() * inv_sy,
+                )
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+        # Keep manual pan drag gently clamped so the photo can never be lost off-screen
+        if self.pixmap and not self.fitted:
+            scene_scale = self.transform().m11()
+            pt = self.mapToScene(self.viewport().rect().center())
+            cx, cy = self._clamped_scene_center(pt.x(), pt.y(), scene_scale)
+            if abs(cx - pt.x()) > 1.0 or abs(cy - pt.y()) > 1.0:
+                self.centerOn(cx, cy)
+        # If user dragged while full-res RAW is still decoding, drop stale pre-drag anchor
+        # so swap_full_image preserves the user's new dragged view position!
+        if self._full_requested and not self.full and not self.fitted:
+            self.zoom_anchor = None
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.fitted and self.pixmap:
+            self.fit()

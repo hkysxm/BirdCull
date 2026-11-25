@@ -21,20 +21,20 @@ try {
     function Test-Python([string]$exe) {
         if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { return $false }
         try {
-            & $exe -c "import sys,struct;sys.exit(0 if (3,10)<=sys.version_info[:2]<(3,13) and struct.calcsize('P')==8 else 1)" 2>$null | Out-Null
+            & $exe -c "import sys,struct;sys.exit(0 if (3,10)<=sys.version_info[:2]<(3,14) and struct.calcsize('P')==8 else 1)" 2>$null | Out-Null
             return $LASTEXITCODE -eq 0
         } catch { return $false }
     }
     $python = $null
     if ($env:BIRDCULL_PYTHON) {
-        if (-not (Test-Python $env:BIRDCULL_PYTHON)) { throw 'BIRDCULL_PYTHON must point to 64-bit Python 3.10-3.12.' }
+        if (-not (Test-Python $env:BIRDCULL_PYTHON)) { throw 'BIRDCULL_PYTHON must point to 64-bit Python 3.10-3.13.' }
         $python = $env:BIRDCULL_PYTHON
     }
     if (-not $python -and (Test-Python $managed)) { $python = $managed }
     if (-not $python -and -not $ForceManagedPython) {
         $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
         if ($launcher) {
-            foreach ($version in @('3.12','3.11','3.10')) {
+            foreach ($version in @('3.12','3.11','3.13','3.10')) {
                 try { $candidate = & $launcher.Source "-$version" -c 'import sys;print(sys.executable)' 2>$null } catch { continue }
                 if ($LASTEXITCODE -eq 0 -and (Test-Python "$candidate")) { $python = "$candidate"; break }
             }

@@ -1,2 +1,3 @@
-"""BirdCull: local bird-photo culling."""
-__version__ = "0.1.0"
+"""BirdCull: high-speed local RAW bird & general photography culling tool."""
+
+__version__ = "2.0.0"

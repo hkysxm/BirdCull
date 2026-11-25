@@ -1,0 +1,730 @@
+"""Multi-bird & general-subject detection, pluggable BirdID classifiers, and focus evaluation."""
+from __future__ import annotations
+
+import io
+import json
+import math
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image
+
+from .focus import aggregate_subject_scores, assess_subject_focus, detect_salient_subject_region
+from .location import location_to_dongniao_area, location_to_realm
+from .models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo, model_spec
+from .raw_io import read_image
+from .taxonomy import bilingual
+
+# Localized Chinese labels for common COCO non-bird subjects detected by YOLO11-seg
+COCO_ZH_LABELS: dict[str, str] = {
+    'person': '人物',
+    'cat': '猫',
+    'dog': '狗',
+    'horse': '马',
+    'sheep': '羊',
+    'cow': '牛',
+    'elephant': '大象',
+    'bear': '熊',
+    'zebra': '斑马',
+    'giraffe': '长颈鹿',
+    'bicycle': '自行车',
+    'car': '汽车',
+    'motorcycle': '摩托车',
+    'airplane': '飞机',
+    'bus': '公交车',
+    'train': '火车',
+    'truck': '卡车',
+    'boat': '船只',
+    'potted plant': '盆栽/植物',
+    'kite': '风筝',
+    'sports ball': '球类',
+    'teddy bear': '玩偶',
+    'vase': '花瓶',
+    'bottle': '瓶子',
+    'cup': '杯子',
+    'chair': '椅子',
+    'bench': '长椅',
+    'backpack': '背包',
+    'umbrella': '雨伞',
+    'handbag': '手提包',
+    'book': '书籍',
+    'clock': '时钟',
+}
+
+
+def choose_device(torch) -> str:
+    if torch.cuda.is_available():
+        return 'cuda:0'
+    if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+        return 'mps'
+    return 'cpu'
+
+
+def area(box) -> float:
+    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
+
+
+def intersection(a, b) -> float:
+    return (
+        max(0.0, min(float(a[2]), float(b[2])) - max(float(a[0]), float(b[0])))
+        * max(0.0, min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1])))
+    )
+
+
+def iou(a, b) -> float:
+    inter = intersection(a, b)
+    return inter / max(1.0, area(a) + area(b) - inter)
+
+
+def simplify_polygon(points: list[list[float]], max_points: int = 48) -> list[list[float]]:
+    """Keep polygon storage compact while preserving mask accuracy."""
+    if len(points) <= max_points:
+        return [[round(float(x), 1), round(float(y), 1)] for x, y in points]
+    step = len(points) / float(max_points)
+    return [
+        [round(float(points[int(i * step)][0]), 1), round(float(points[int(i * step)][1]), 1)]
+        for i in range(max_points)
+    ]
+
+
+def deduplicate(boxes: list[dict[str, Any]], threshold: float = 0.45) -> list[dict[str, Any]]:
+    """Remove contained tile fragments and apply class-aware NMS."""
+    # Remove contained tile fragments even if their confidence exceeds the parent.
+    filtered = [
+        box
+        for box in boxes
+        if not any(
+            box.get('category', 'bird') == other.get('category', 'bird')
+            and area(box['box']) < 0.5 * area(other['box'])
+            and intersection(box['box'], other['box']) / max(1.0, area(box['box'])) > 0.9
+            for other in boxes
+            if other is not box
+        )
+    ]
+    result: list[dict[str, Any]] = []
+    for box in sorted(filtered, key=lambda b: float(b['confidence']), reverse=True):
+        if all(
+            box.get('category', 'bird') != old.get('category', 'bird') or iou(box['box'], old['box']) < threshold
+            for old in result
+        ):
+            result.append(box)
+    return result
+
+
+def filter_boxes(
+    boxes: list[dict[str, Any]],
+    size: tuple[int, int],
+    min_area: float = 0.0003,
+) -> list[dict[str, Any]]:
+    w, h = size
+    valid: list[dict[str, Any]] = []
+    for item in boxes:
+        a, b, c, d = item['box']
+        if not all(math.isfinite(float(v)) for v in (a, b, c, d, item['confidence'])):
+            continue
+        clamped = [max(0.0, float(a)), max(0.0, float(b)), min(float(w), float(c)), min(float(h), float(d))]
+        ca, cb, cc, cd = clamped
+        if min(cc - ca, cd - cb) < 16.0 or area(clamped) < w * h * min_area:
+            continue
+        if max(cc - ca, cd - cb) / max(1.0, min(cc - ca, cd - cb)) > 12.0:
+            continue
+        valid.append({**item, 'box': clamped})
+    return deduplicate(valid)
+
+
+def _decide_species_label(candidates: list[dict[str, Any]]) -> str:
+    """Format clear species title for both calibrated supervised and zero-shot models.
+
+    Fixes v0.x's bug where BioCLIP's ``uncalibrated=True`` forced 100% of birds
+    to display ``'待确认 / Uncertain'`` even at >95% match confidence.
+    """
+    if not candidates:
+        return '待确认 / Uncertain'
+    top = candidates[0]
+    conf = float(top.get('confidence', 0.0))
+    second_conf = float(candidates[1].get('confidence', 0.0)) if len(candidates) > 1 else 0.0
+    margin = conf - second_conf
+    has_sci = bool(top.get('scientific'))
+
+    if top.get('score_type') == 'zeroshot' or top.get('uncalibrated'):
+        # Zero-shot BioCLIP over ~11,170 global bird species: a 40%+ softmax peak
+        # with clear margin over #2 is a strong visual match.
+        if conf >= 0.42 and margin >= 0.14 and has_sci:
+            return top['name']
+        if conf >= 0.18 and has_sci:
+            return f'疑似：{top["name"]}'
+        return '待确认 / Uncertain'
+
+    # Supervised / API providers with calibrated probabilities
+    if conf >= 0.60 and margin >= 0.15 and (has_sci or top.get('name_zh')):
+        return top['name']
+    if conf >= 0.30 and (has_sci or top.get('name_zh')):
+        return f'疑似：{top["name"]}'
+    return '待确认 / Uncertain'
+
+
+def _encode_multipart(fields: dict[str, str], files: dict[str, tuple[str, bytes, str]]) -> tuple[bytes, str]:
+    boundary = f'----BirdCullBoundary{int(time.time() * 1000)}'
+    chunks: list[bytes] = []
+    for k, v in fields.items():
+        chunks.append(f'--{boundary}\r\n'.encode('utf-8'))
+        chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode('utf-8'))
+    for k, (fname, data, mime) in files.items():
+        chunks.append(f'--{boundary}\r\n'.encode('utf-8'))
+        chunks.append(
+            f'Content-Disposition: form-data; name="{k}"; filename="{fname}"\r\n'
+            f'Content-Type: {mime}\r\n\r\n'.encode('utf-8')
+        )
+        chunks.append(data)
+        chunks.append(b'\r\n')
+    chunks.append(f'--{boundary}--\r\n'.encode('utf-8'))
+    return b''.join(chunks), f'multipart/form-data; boundary={boundary}'
+
+
+def _image_to_jpeg_bytes(image: Image.Image, max_bytes: int = 1_800_000, max_edge: int = 1600) -> bytes:
+    work = image.convert('RGB')
+    if max(work.size) > max_edge:
+        work = work.copy()
+        work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    for quality in (90, 82, 72, 60):
+        buf = io.BytesIO()
+        work.save(buf, format='JPEG', quality=quality)
+        data = buf.getvalue()
+        if len(data) <= max_bytes:
+            return data
+    return data
+
+
+class DongniaoAPIProvider:
+    """Client for HHOLOVE 懂鸟 BirdID API v2 (https://ai.open.hhodata.com/api/v2/dongniao)."""
+
+    BASE_URL = 'https://ai.open.hhodata.com/api/v2/dongniao'
+
+    def __init__(self, api_key: str, endpoint: str = '', timeout: float = 15.0):
+        self.api_key = api_key.strip()
+        if not self.api_key:
+            raise ValueError('使用懂鸟 BirdID API 请先在设置中填写有效的 api_key。')
+        self.endpoint = endpoint.strip() or self.BASE_URL
+        self.timeout = timeout
+
+    def _post(self, body: bytes, content_type: str) -> Any:
+        req = urllib.request.Request(
+            self.endpoint,
+            data=body,
+            headers={
+                'api_key': self.api_key,
+                'Content-Type': content_type,
+                'User-Agent': 'BirdCull/2.0',
+            },
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode('utf-8'))
+
+    def classify(self, crop: Image.Image, location: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        jpeg = _image_to_jpeg_bytes(crop, max_bytes=1_850_000, max_edge=1600)
+        area_code = location_to_dongniao_area(location)
+        fields = {'upload': '1', 'class': 'B'}
+        if area_code and area_code != 'WORLD':
+            fields['area'] = area_code
+        body, ctype = _encode_multipart(fields, {'image': ('bird.jpg', jpeg, 'image/jpeg')})
+        submit = self._post(body, ctype)
+        if not isinstance(submit, list) or len(submit) < 2 or submit[0] != 1000:
+            raise RuntimeError(f'懂鸟 API 提交失败：{submit}')
+        result_id = str(submit[1])
+
+        # Poll up to 8 times for asynchronous result
+        for _ in range(8):
+            time.sleep(0.8)
+            poll_body, poll_ctype = _encode_multipart({'resultid': result_id}, {})
+            res = self._post(poll_body, poll_ctype)
+            if not isinstance(res, list) or len(res) < 2:
+                raise RuntimeError(f'懂鸟 API 返回格式异常：{res}')
+            code, payload = res[0], res[1]
+            if code == 1001:
+                continue
+            if code in (1008, 1010, 1011):
+                return []
+            if code != 1000:
+                raise RuntimeError(f'懂鸟 API 错误 ({code})：{payload}')
+            candidates: list[dict[str, Any]] = []
+            if isinstance(payload, list):
+                for entry in payload:
+                    for row in entry.get('list', [])[:3]:
+                        if isinstance(row, list) and len(row) >= 2:
+                            conf = float(row[0])
+                            if conf > 1.0:
+                                conf = conf / 100.0
+                            info = bilingual(str(row[1]))
+                            candidates.append({**info, 'confidence': min(1.0, max(0.0, conf)), 'score_type': 'api'})
+                    if candidates:
+                        break
+            return candidates[:3]
+        raise RuntimeError('懂鸟 API 轮询超时，请稍后重试。')
+
+
+class CustomBirdIDAPIProvider:
+    """Extensible HTTP BirdID provider for custom / self-hosted bird classification endpoints.
+
+    Sends ``POST`` multipart/form-data with ``image`` (JPEG) and optional ``region``,
+    ``lat``, ``lon`` fields, plus ``Authorization: Bearer <api_key>`` if configured.
+    Accepts JSON responses containing ``candidates`` (or top-level list) of objects with
+    ``scientific`` / ``name_en`` / ``name_zh`` / ``label`` and ``confidence`` / ``score``.
+    """
+
+    def __init__(self, endpoint: str, api_key: str = '', timeout: float = 15.0):
+        self.endpoint = endpoint.strip()
+        if not self.endpoint or not self.endpoint.startswith(('http://', 'https://')):
+            raise ValueError('请在设置中填写有效的自定义 BirdID HTTP 接口地址（http:// 或 https://）。')
+        self.api_key = api_key.strip()
+        self.timeout = timeout
+
+    def classify(self, crop: Image.Image, location: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        jpeg = _image_to_jpeg_bytes(crop)
+        fields: dict[str, str] = {}
+        if isinstance(location, dict):
+            if location.get('region'):
+                fields['region'] = str(location['region'])
+            if location.get('lat') is not None:
+                fields['lat'] = str(location['lat'])
+            if location.get('lon') is not None:
+                fields['lon'] = str(location['lon'])
+        body, ctype = _encode_multipart(fields, {'image': ('bird.jpg', jpeg, 'image/jpeg')})
+        headers = {'Content-Type': ctype, 'User-Agent': 'BirdCull/2.0'}
+        if self.api_key:
+            headers['Authorization'] = f'Bearer {self.api_key}'
+            headers['X-API-Key'] = self.api_key
+        req = urllib.request.Request(self.endpoint, data=body, headers=headers, method='POST')
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            payload = json.loads(resp.read().decode('utf-8'))
+
+        raw_list = payload.get('candidates', payload.get('results', [])) if isinstance(payload, dict) else payload
+        out: list[dict[str, Any]] = []
+        if isinstance(raw_list, list):
+            for item in raw_list[:3]:
+                if not isinstance(item, dict):
+                    continue
+                conf = float(item.get('confidence', item.get('score', 0.0)))
+                if conf > 1.0:
+                    conf /= 100.0
+                label = item.get('scientific') or item.get('name_en') or item.get('label') or item.get('name') or ''
+                info = bilingual(str(label))
+                if item.get('name_zh'):
+                    info['name_zh'] = str(item['name_zh'])
+                    info['name'] = f'{info["name_zh"]} / {info["name_en"]}'
+                out.append({**info, 'confidence': min(1.0, max(0.0, conf)), 'score_type': 'api'})
+        return out
+
+
+class TimmClassifier:
+    """High-accuracy timm supervised classifier (e.g. EVA-02 Large iNat21)."""
+
+    def __init__(self, device: str, reference: str):
+        import timm
+        import torch
+
+        self.torch = torch
+        self.device = device
+        model_name = reference if reference.startswith('hf-hub:') else f'hf-hub:timm/{reference}'
+        self.model = timm.create_model(model_name, pretrained=True).to(device).eval()
+        data_cfg = timm.data.resolve_model_data_config(self.model)
+        self.transform = timm.data.create_transform(**data_cfg, is_training=False)
+        cfg = getattr(self.model, 'pretrained_cfg', {}) or {}
+        self.label_names = cfg.get('label_names') or cfg.get('label_descriptions') or []
+        if isinstance(self.label_names, dict):
+            self.label_names = [self.label_names.get(str(i), self.label_names.get(i, str(i))) for i in range(len(self.label_names))]
+
+    def classify(self, crop: Image.Image, top_k: int = 3) -> list[dict[str, Any]]:
+        tensor = self.transform(crop).unsqueeze(0).to(self.device)
+        with self.torch.inference_mode():
+            probs = self.model(tensor).softmax(dim=-1)[0]
+            values, indices = probs.topk(min(top_k, probs.shape[0]))
+        results: list[dict[str, Any]] = []
+        for v, idx in zip(values.cpu().tolist(), indices.cpu().tolist()):
+            raw_label = self.label_names[int(idx)] if int(idx) < len(self.label_names) else f'class_{idx}'
+            # iNat21 labels are often "00123_Animalia_Chordata_Aves_..._Genus_species"
+            parts = str(raw_label).split('_')
+            if len(parts) >= 2 and parts[-2][0:1].isupper():
+                clean_label = f'{parts[-2]} {parts[-1]}'
+            else:
+                clean_label = str(raw_label)
+            info = bilingual(clean_label)
+            results.append({**info, 'confidence': float(v), 'score_type': 'supervised'})
+        return results
+
+
+def analyze_non_bird_focus(photo: Photo, full_image: Image.Image | None = None) -> None:
+    """Evaluate focus on a normal (non-bird) photo without requiring AI models.
+
+    Uses class-agnostic salient focus-region detection so blurry bokeh backgrounds
+    are excluded and the actual sharp foreground subject is scored at 1:1 resolution.
+    """
+    with Image.open(photo.preview) as prev_im:
+        preview = prev_im.convert('RGB')
+    try:
+        region = detect_salient_subject_region(preview)
+        if region is None:
+            photo.birds = []
+            photo.sharpness = photo.exposure = photo.score = 0.0
+            photo.focus_status = '无法评估'
+            photo.score_source = '画面尺寸过小，无法评估焦点'
+            photo.ai_status = '通用测焦 · 画面过小'
+            return
+
+        owns_full = full_image is None
+        full = read_image(Path(photo.path), full=True) if owns_full else full_image
+        try:
+            sx = full.width / float(preview.width)
+            sy = full.height / float(preview.height)
+            photo.decode_source = full.info.get('decode_source', photo.decode_source)
+            a, b, c, d = region['box']
+            bounds = (
+                max(0, int(a * sx)),
+                max(0, int(b * sy)),
+                min(full.width, math.ceil(c * sx)),
+                min(full.height, math.ceil(d * sy)),
+            )
+            crop = full.crop(bounds)
+            try:
+                metrics = assess_subject_focus(crop, polygon=None, context_image=full, context_box=bounds)
+            finally:
+                crop.close()
+        finally:
+            if owns_full:
+                full.close()
+
+        fp = metrics.get('focus_point')
+        preview_fp = (
+            [round((bounds[0] + fp[0]) / sx, 1), round((bounds[1] + fp[1]) / sy, 1)]
+            if fp
+            else None
+        )
+        subject = {
+            'box': region['box'],
+            'confidence': region['confidence'],
+            'category': 'salient',
+            'category_label': region['category_label'],
+            'species': region['category_label'],
+            'candidates': [],
+            **metrics,
+            'focus_point': preview_fp,
+            'focus_method': '通用前景焦点区（非鸟类普通照片）',
+        }
+        photo.birds = [subject]
+        photo.sharpness = metrics['sharpness']
+        photo.exposure = metrics['exposure']
+        photo.score = metrics['score']
+        photo.focus_status = metrics['focus_status']
+        src_prefix = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
+        photo.score_source = f'{src_prefix} · 通用前景主体焦点评估（非鸟类）'
+        photo.ai_status = f'通用主体测焦 · {metrics["focus_status"]}'
+    finally:
+        preview.close()
+
+
+class BirdAnalysisEngine:
+    """Local GPU / BirdID API multi-bird & general-subject analysis pipeline."""
+
+    def __init__(
+        self,
+        detector: str = DEFAULT_DETECTOR,
+        classifier: str = DEFAULT_CLASSIFIER,
+        min_area: float = 0.0003,
+        cache: str | Path | None = None,
+        detect_non_bird: bool = True,
+        use_regional_prior: bool = True,
+        multi_bird_policy: str = 'primary',
+        api_config: dict[str, Any] | None = None,
+        progress: Callable[[int, int, str], None] | None = None,
+    ):
+        import torch
+        from ultralytics import YOLO
+
+        self.torch = torch
+        self.device = choose_device(torch)
+        self.min_area = min_area
+        self.detect_non_bird = detect_non_bird
+        self.use_regional_prior = use_regional_prior
+        self.multi_bird_policy = multi_bird_policy
+        self.api_config = api_config or {}
+        self.detector = YOLO(detector)
+        self.bioclip = None
+        self.timm_model = None
+        self.api_provider = None
+        self.processor = None
+        self.classifier_model = None
+
+        kind, reference = model_spec(classifier)
+        self.classifier_kind = kind
+        cache_dir = Path(cache) if cache else (Path.home() / '.cache' / 'birdcull' / 'bioclip')
+
+        if kind == 'openclip':
+            from .bioclip import BioCLIPClassifier
+
+            self.bioclip = BioCLIPClassifier(
+                self.device, cache_dir, model_id=classifier, progress=progress
+            )
+        elif kind == 'timm':
+            self.timm_model = TimmClassifier(self.device, reference)
+        elif kind == 'api':
+            if reference == 'dongniao':
+                self.api_provider = DongniaoAPIProvider(
+                    api_key=str(self.api_config.get('dongniao_api_key', '')),
+                    endpoint=str(self.api_config.get('dongniao_endpoint', '')),
+                )
+            else:
+                self.api_provider = CustomBirdIDAPIProvider(
+                    endpoint=str(self.api_config.get('custom_endpoint', '')),
+                    api_key=str(self.api_config.get('custom_api_key', '')),
+                )
+        else:
+            from transformers import AutoImageProcessor, AutoModelForImageClassification
+
+            model_cache = str(cache_dir.parent / 'huggingface' / 'hub')
+            local_only = Path(reference).is_dir()
+            self.processor = AutoImageProcessor.from_pretrained(
+                reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=local_only
+            )
+            self.classifier_model = (
+                AutoModelForImageClassification.from_pretrained(
+                    reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=local_only
+                )
+                .to(self.device)
+                .eval()
+            )
+
+        self.class_names = {int(k): str(v) for k, v in self.detector.names.items()}
+        self.bird_classes = [k for k, v in self.class_names.items() if v.lower() == 'bird']
+        if not self.bird_classes:
+            raise ValueError('检测模型需要包含名为 bird 的类别')
+
+    def _tile_regions(self, w: int, h: int) -> list[tuple[int, int, int, int]]:
+        regions = [(0, 0, w, h)]
+        if max(w, h) > 1400:
+            # 50% overlap (step = 640 on 1280 tile) prevents dropping medium birds on seams!
+            tile = 1280
+            step = 640
+            xs = sorted(set(list(range(0, max(1, w - tile), step)) + [max(0, w - tile)]))
+            ys = sorted(set(list(range(0, max(1, h - tile), step)) + [max(0, h - tile)]))
+            regions += [(x, y, min(w, x + tile), min(h, y + tile)) for y in ys for x in xs]
+        return regions
+
+    def predict_boxes(
+        self,
+        image: Image.Image,
+        classes: list[int] | None = None,
+        conf: float = 0.35,
+    ) -> list[dict[str, Any]]:
+        w, h = image.size
+        regions = self._tile_regions(w, h)
+        crops = [image if r == (0, 0, w, h) else image.crop(r) for r in regions]
+        try:
+            # Single batched GPU call across all tiles!
+            use_half = self.device.startswith('cuda')
+            results = self.detector.predict(
+                crops,
+                classes=classes,
+                conf=conf,
+                imgsz=960,
+                device=self.device,
+                half=use_half,
+                verbose=False,
+            )
+        finally:
+            for idx, c_im in enumerate(crops):
+                if idx > 0:
+                    c_im.close()
+
+        boxes: list[dict[str, Any]] = []
+        for (x, y, right, bottom), result in zip(regions, results):
+            if result.boxes is None or len(result.boxes) == 0:
+                continue
+            polygons = result.masks.xy if result.masks is not None else None
+            xyxy_list = result.boxes.xyxy.cpu().tolist()
+            conf_list = result.boxes.conf.cpu().tolist()
+            cls_list = result.boxes.cls.cpu().tolist()
+            is_tile = (x, y, right, bottom) != (0, 0, w, h)
+
+            for i, (box, score_c, cls_id) in enumerate(zip(xyxy_list, conf_list, cls_list)):
+                a, b, c, d = box
+                # Skip fragments truncated at internal tile edges
+                if is_tile and (
+                    (x > 0 and a < 3)
+                    or (y > 0 and b < 3)
+                    or (right < w and c > right - x - 3)
+                    or (bottom < h and d > bottom - y - 3)
+                ):
+                    continue
+                cls_int = int(cls_id)
+                cls_name = self.class_names.get(cls_int, f'obj_{cls_int}').lower()
+                is_bird = cls_int in self.bird_classes
+                category = 'bird' if is_bird else ('person' if cls_name == 'person' else 'object')
+                cat_label = '鸟类' if is_bird else COCO_ZH_LABELS.get(cls_name, cls_name.title())
+                entry: dict[str, Any] = {
+                    'box': [a + x, b + y, c + x, d + y],
+                    'confidence': float(score_c),
+                    'category': category,
+                    'category_label': cat_label,
+                }
+                if polygons is not None and i < len(polygons) and len(polygons[i]) >= 3:
+                    entry['polygon'] = simplify_polygon(
+                        [[float(px + x), float(py + y)] for px, py in polygons[i]]
+                    )
+                boxes.append(entry)
+
+        return filter_boxes(boxes, image.size, self.min_area)
+
+    def classify(self, crop: Image.Image, location: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        if self.bioclip is not None:
+            realm = location_to_realm(location)
+            return self.bioclip.classify(
+                crop, realm=realm, use_regional_prior=self.use_regional_prior
+            )
+        if self.timm_model is not None:
+            return self.timm_model.classify(crop)
+        if self.api_provider is not None:
+            return self.api_provider.classify(crop, location=location)
+
+        assert self.processor is not None and self.classifier_model is not None
+        inputs = self.processor(images=crop, return_tensors='pt').to(self.device)
+        with self.torch.inference_mode():
+            probs = self.classifier_model(**inputs).logits.softmax(dim=-1)[0]
+        values, indices = probs.topk(min(3, probs.shape[0]))
+        return [
+            {
+                **bilingual(self.classifier_model.config.id2label[int(i)]),
+                'confidence': float(v),
+                'score_type': 'supervised',
+            }
+            for v, i in zip(values.cpu().tolist(), indices.cpu().tolist())
+        ]
+
+    def analyze(self, photo: Photo) -> None:
+        with Image.open(photo.preview) as preview_file:
+            image = preview_file.convert('RGB')
+        try:
+            # 1. Bird detection first
+            bird_classes = getattr(self, 'bird_classes', None)
+            if bird_classes is not None:
+                boxes = self.predict_boxes(image, classes=bird_classes, conf=0.35)
+            else:
+                boxes = self.predict_boxes(image)
+            mode_label = '鸟类'
+
+            # 2. If no bird found & non-bird mode enabled, detect general foreground subjects!
+            if not boxes and getattr(self, 'detect_non_bird', False):
+                if bird_classes is not None:
+                    general = self.predict_boxes(image, classes=None, conf=0.35)
+                else:
+                    general = []
+                if general:
+                    # Keep top 3 largest/highest-confidence foreground subjects
+                    general.sort(key=lambda s: area(s['box']) * (0.4 + s['confidence']), reverse=True)
+                    boxes = general[:3]
+                    mode_label = '非鸟主体'
+                else:
+                    # Pure CV class-agnostic foreground focus region (flowers, macro, landscape)
+                    analyze_non_bird_focus(photo)
+                    return
+
+            if not boxes:
+                photo.birds = []
+                photo.sharpness = photo.exposure = photo.score = 0.0
+                photo.focus_status = '未检出主体'
+                photo.score_source = '未检测到鸟主体（不使用整图评分；可开启非鸟类主体测焦）'
+                photo.ai_status = f'{self.device} · 未检测到鸟 · 待人工复核'
+                return
+
+            full = read_image(Path(photo.path), full=True)
+            try:
+                sx = full.width / float(image.width)
+                sy = full.height / float(image.height)
+                photo.decode_source = full.info.get('decode_source', photo.decode_source)
+                photo.width, photo.height = full.width, full.height
+
+                for subj in boxes:
+                    a, b, c, d = subj['box']
+                    bounds = (
+                        max(0, int(a * sx)),
+                        max(0, int(b * sy)),
+                        min(full.width, math.ceil(c * sx)),
+                        min(full.height, math.ceil(d * sy)),
+                    )
+                    # Focus assessment strictly on original box & mask + surrounding bokeh ring
+                    focus_crop = full.crop(bounds)
+                    try:
+                        polygon = (
+                            [[x * sx - bounds[0], y * sy - bounds[1]] for x, y in subj.get('polygon', [])]
+                            or None
+                        )
+                        metrics = assess_subject_focus(
+                            focus_crop, polygon=polygon, context_image=full, context_box=bounds
+                        )
+                    finally:
+                        focus_crop.close()
+
+                    fp = metrics.get('focus_point')
+                    preview_fp = (
+                        [round((bounds[0] + fp[0]) / sx, 1), round((bounds[1] + fp[1]) / sy, 1)]
+                        if fp
+                        else None
+                    )
+                    subj.update(metrics)
+                    subj['focus_point'] = preview_fp
+                    subj['focus_method'] = (
+                        '原图分割掩膜·局部峰值锐度' if polygon else '原图主体区域·局部峰值锐度'
+                    )
+
+                    # Species classification only for bird subjects, with +12% context padding
+                    if subj.get('category', 'bird') == 'bird':
+                        bw = bounds[2] - bounds[0]
+                        bh = bounds[3] - bounds[1]
+                        pad_x, pad_y = int(bw * 0.12), int(bh * 0.12)
+                        cls_bounds = (
+                            max(0, bounds[0] - pad_x),
+                            max(0, bounds[1] - pad_y),
+                            min(full.width, bounds[2] + pad_x),
+                            min(full.height, bounds[3] + pad_y),
+                        )
+                        cls_crop = full.crop(cls_bounds)
+                        try:
+                            candidates = self.classify(cls_crop, location=photo.location)
+                        finally:
+                            cls_crop.close()
+                        subj['candidates'] = candidates
+                        subj['species'] = _decide_species_label(candidates)
+                    else:
+                        subj['candidates'] = []
+                        subj['species'] = f'非鸟主体：{subj.get("category_label", "前景主体")}'
+            finally:
+                full.close()
+
+            photo.birds = boxes
+            agg = aggregate_subject_scores(boxes, policy=self.multi_bird_policy)
+            photo.sharpness = agg['sharpness']
+            photo.exposure = agg['exposure']
+            photo.score = agg['score']
+            photo.focus_status = agg['focus_status']
+
+            device_tag = 'BirdID API' if self.api_provider else self.device
+            if mode_label == '鸟类':
+                photo.ai_status = f'{device_tag} · 检出 {len(boxes)} 只鸟 · {agg["focus_status"]}'
+                policy_hint = {'primary': '主鸟优先', 'min': '多鸟取最低', 'max': '多鸟取最高'}.get(
+                    self.multi_bird_policy, '主鸟优先'
+                )
+                src = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
+                photo.score_source = f'{src} 鸟主体局部峰值锐度（{policy_hint}）'
+            else:
+                photo.ai_status = f'{device_tag} · 检出 {len(boxes)} 个非鸟主体 · {agg["focus_status"]}'
+                src = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
+                photo.score_source = f'{src} 非鸟主体焦点评估'
+        finally:
+            image.close()
+
+
+# Legacy alias
+LocalBirdID = BirdAnalysisEngine
