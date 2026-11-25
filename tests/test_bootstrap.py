@@ -221,14 +221,15 @@ def test_find_python_prefers_candidate_with_preinstalled_components(monkeypatch)
 def test_relocate_runtime_migrates_venv_rewrites_pth_and_preserves_backup(tmp_path):
     import subprocess
     import sys
-    from birdcull.runtime import configured_runtime, relocate_runtime, save_runtime_location
+    from birdcull.runtime import _find_site_packages, configured_runtime, relocate_runtime, save_runtime_location
 
     src_env = tmp_path / 'old-env'
     subprocess.run(
         [sys.executable, '-m', 'venv', '--without-pip', '--system-site-packages', str(src_env)],
         check=True,
     )
-    sp = next((src_env / 'lib').glob('python*/site-packages')) if (src_env / 'lib').is_dir() else (src_env / 'Lib' / 'site-packages')
+    sp = _find_site_packages(src_env)
+    assert sp is not None
     (sp / 'sample_mod.py').write_text('VALUE = 42\n', encoding='utf-8')
     (sp / 'custom_link.pth').write_text(str(src_env / 'extra_dir') + '\n', encoding='utf-8')
     (src_env / 'birdcull-install.json').write_text('{"profile": "base"}', encoding='utf-8')
@@ -242,7 +243,8 @@ def test_relocate_runtime_migrates_venv_rewrites_pth_and_preserves_backup(tmp_pa
     # System-site-packages setting preserved
     assert 'include-system-site-packages = true' in (dst_env / 'pyvenv.cfg').read_text('utf-8').lower()
     # .pth rewritten to destination path
-    dst_sp = next((dst_env / 'lib').glob('python*/site-packages')) if (dst_env / 'lib').is_dir() else (dst_env / 'Lib' / 'site-packages')
+    dst_sp = _find_site_packages(dst_env)
+    assert dst_sp is not None
     assert str(dst_env) in (dst_sp / 'custom_link.pth').read_text('utf-8')
     assert str(src_env) not in (dst_sp / 'custom_link.pth').read_text('utf-8')
     # Migrated interpreter runs and imports migrated module
