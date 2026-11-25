@@ -65,3 +65,10 @@ If you use OpenFauna in your application:
 2. You **must** provide attribution to the IOC World Bird List (Gill, Donsker & Rasmussen, Eds) for the multilingual common names.
 3. You **must** share any modified translation files under the same CC BY-SA 4.0 license.
 4. You **must not** use the data for prohibited uses outlined in the BirdNET V3.0 terms (e.g., military use, poaching, wildlife exploitation).
+
+## 6. Species-Level Biogeographic Ranges (`species_ranges.json`)
+
+Derived from the **IOC World Bird List (v15.2)** master list (`master_ioc_list_v15.2.xlsx`, breeding and non-breeding range fields):
+- Gill, F, D Donsker, and P Rasmussen (Eds). 2026. *IOC World Bird List (v 15.2)*. DOI: `10.14344/IOC.ML.15.2`. https://www.worldbirdnames.org/
+- Licensed under **Creative Commons Attribution 3.0 (CC BY 3.0)**.
+

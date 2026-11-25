@@ -33,12 +33,23 @@ REGION_TO_REALM: dict[str, str] = {
     '东亚（日韩等）': 'east_asia',
     '东亚': 'east_asia',
     '东南亚': 'southeast_asia',
-    '南亚': 'southeast_asia',
+    '南亚': 'south_asia',
     '欧洲': 'europe',
     '非洲': 'africa',
     '北美洲': 'north_america',
     '南美洲': 'south_america',
     '大洋洲': 'oceania',
+    '南极洲': 'antarctica',
+}
+
+# Mapping to official eBird API 2.0 country/region codes
+REGION_TO_EBIRD_CODE: dict[str, str] = {
+    '中国大陆': 'CN',
+    '中国香港': 'HK',
+    '中国澳门': 'MO',
+    '中国台湾': 'TW',
+    '北美洲': 'US',
+    '大洋洲': 'AU',
 }
 
 # Mapping to Dongniao BirdID v2 `area` country/region codes
@@ -201,6 +212,17 @@ def location_to_dongniao_area(loc: dict[str, Any] | None) -> str:
         return cc
     region = loc.get('region', '')
     return REGION_TO_DONGNIAO_AREA.get(region, 'WORLD')
+
+
+def location_to_ebird_region(loc: dict[str, Any] | None) -> str:
+    """Return an official eBird API 2.0 country/region code when resolvable, else ''."""
+    if not isinstance(loc, dict):
+        return ''
+    cc = str(loc.get('country_code', '')).upper().strip()
+    if len(cc) == 2 and cc.isalpha():
+        return cc
+    region = loc.get('region', '')
+    return REGION_TO_EBIRD_CODE.get(region, '')
 
 
 def parse_coordinates(text: str) -> tuple[float | None, float | None]:

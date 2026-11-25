@@ -146,11 +146,19 @@ class BioCLIPClassifier:
             self._realm_masks[realm] = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
         return self._realm_masks[realm]
 
+    def _get_species_set_bias(self, local_species: set[str]):
+        key = 'ebird:' + hashlib.sha256(','.join(sorted(local_species)).encode('utf-8')).hexdigest()[:16]
+        if key not in self._realm_masks:
+            mask = [1.0 if x['scientific'].casefold() in local_species else 0.0 for x in self.labels]
+            self._realm_masks[key] = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
+        return self._realm_masks[key]
+
     def classify(
         self,
         image,
         realm: str = '',
         use_regional_prior: bool = True,
+        local_species: set[str] | None = None,
         top_k: int = 3,
     ) -> list[dict[str, Any]]:
         tensor = self.preprocess(image).unsqueeze(0).to(self.device)
@@ -162,14 +170,24 @@ class BioCLIPClassifier:
             logits = (scale * (img_feat @ self.features.T))[0]
 
             boosted_indices: set[int] = set()
-            if use_regional_prior and realm:
-                realm_mask = self._get_realm_bias(realm)
-                # Gentle soft logit bonus (+0.85) favors locally distributed genera
-                # without ever blocking vagrants or rare migrants.
-                logits = logits + 0.85 * realm_mask
-                boosted_indices = set(
-                    self.torch.nonzero(realm_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
-                )
+            regional_source = ''
+            if use_regional_prior:
+                if local_species:
+                    # Cornell Lab eBird API 2.0 real-time local checklist (Merlin-style soft boost)
+                    ebird_mask = self._get_species_set_bias(local_species)
+                    logits = logits + 1.80 * ebird_mask
+                    boosted_indices = set(
+                        self.torch.nonzero(ebird_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
+                    )
+                    regional_source = 'eBird'
+                elif realm:
+                    # Offline IOC World Bird List v15.2 species-level biogeographic range
+                    realm_mask = self._get_realm_bias(realm)
+                    logits = logits + 1.35 * realm_mask
+                    boosted_indices = set(
+                        self.torch.nonzero(realm_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
+                    )
+                    regional_source = 'IOC'
 
             probs = logits.softmax(dim=-1)
             k = min(top_k, len(self.labels))
@@ -178,13 +196,15 @@ class BioCLIPClassifier:
         results: list[dict[str, Any]] = []
         for v, idx in zip(values.cpu().tolist(), indices.cpu().tolist()):
             info = bilingual(self.labels[int(idx)]['scientific'])
+            is_local = int(idx) in boosted_indices
             results.append(
                 {
                     **info,
                     'confidence': float(v),
                     'score_type': 'zeroshot',
                     'uncalibrated': True,
-                    'regional_boost': int(idx) in boosted_indices,
+                    'regional_boost': is_local,
+                    'regional_source': regional_source if is_local else '',
                 }
             )
         return results

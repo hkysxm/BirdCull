@@ -49,6 +49,8 @@ class Viewer(QGraphicsView):
         self.full = False
         self.fitted = True
         self.show_overlays = True
+        self.show_camera_af = True
+        self._force_show_camera_af = False
         self.highlighted_subject = -1
         self.zoom_anchor = None
 
@@ -129,6 +131,11 @@ class Viewer(QGraphicsView):
         self.show_overlays = bool(visible)
         self.redraw_overlays()
 
+    def set_camera_af_visible(self, visible: bool) -> None:
+        self.show_camera_af = bool(visible)
+        self._force_show_camera_af = False
+        self.redraw_overlays()
+
     def _preview_dims(self) -> tuple[float, float]:
         if self.photo and self.photo.preview_width and self.photo.preview_height:
             return float(self.photo.preview_width), float(self.photo.preview_height)
@@ -196,6 +203,7 @@ class Viewer(QGraphicsView):
             self._orig_h = max(image.height, int(getattr(photo, 'height', 0) or image.height))
             self._full_requested = False
         self.highlighted_subject = -1
+        self._force_show_camera_af = False
         self.scene().setSceneRect(self.pixmap.boundingRect())
         self.draw_boxes()
         self.fit()
@@ -334,10 +342,19 @@ class Viewer(QGraphicsView):
             text_item.setPos(5, 2)
             self.scene().addItem(pill)
 
-        # Draw camera's real shooting AF point reticle when embedded in EXIF/MakerNote
+        # Draw camera's real shooting AF point reticle when enabled (linked/camera_af mode)
+        # or when a subject used camera AF or user explicitly jumped to AF via shortcut A.
         exif = self.photo.exif if isinstance(self.photo.exif, dict) else {}
         af = exif.get('af_point')
-        if isinstance(af, dict) and 'u' in af and 'v' in af:
+        should_draw_af = (
+            self.show_camera_af
+            or self._force_show_camera_af
+            or any(
+                s.get('used_camera_af') or s.get('is_camera_af_target') or s.get('category') == 'camera_af'
+                for s in self.photo.birds
+            )
+        )
+        if should_draw_af and isinstance(af, dict) and 'u' in af and 'v' in af:
             try:
                 u, v = float(af['u']), float(af['v'])
                 fw = float(af.get('w', 0.06) or 0.06)
@@ -523,6 +540,9 @@ class Viewer(QGraphicsView):
             return False
         if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
             return False
+        if not self.show_camera_af and not self._force_show_camera_af:
+            self._force_show_camera_af = True
+            self.redraw_overlays()
         pix_w = float(self.pixmap.pixmap().width())
         pix_h = float(self.pixmap.pixmap().height())
         target_pt = QPointF(u * pix_w, v * pix_h)

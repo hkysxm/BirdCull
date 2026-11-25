@@ -13,11 +13,12 @@ from typing import Any, Callable
 
 from PIL import Image
 
+from .ebird import fetch_ebird_local_species
 from .focus import aggregate_subject_scores, assess_subject_focus, detect_salient_subject_region
 from .location import location_to_dongniao_area, location_to_realm
 from .models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo, model_spec
 from .raw_io import read_image
-from .taxonomy import bilingual
+from .taxonomy import bilingual, is_species_in_realm
 
 # Localized Chinese labels for common COCO non-bird subjects detected by YOLO11-seg
 COCO_ZH_LABELS: dict[str, str] = {
@@ -394,14 +395,14 @@ def _camera_af_in_preview(photo: Photo, pw: int, ph: int) -> dict[str, Any] | No
 def analyze_non_bird_focus(
     photo: Photo,
     full_image: Image.Image | None = None,
-    use_camera_af: bool = True,
+    use_camera_af: bool = False,
 ) -> None:
     """Evaluate focus on a normal (non-bird) photo without requiring AI models.
 
-    When ``use_camera_af`` is enabled and the photo embeds a camera shooting AF point
-    (Sony/Fujifilm/EXIF/ExifTool), evaluates 1:1 sharpness directly around that AF point.
-    Otherwise uses class-agnostic salient focus-region detection so blurry bokeh
-    backgrounds are excluded.
+    Defaults to class-agnostic salient foreground detection (excluding bokeh backgrounds).
+    When ``use_camera_af=True`` and the photo embeds a camera shooting AF point
+    (Sony/Fujifilm/EXIF/ExifTool), evaluates 1:1 sharpness directly around that AF point
+    as a fallback/optional alternative.
     """
     with Image.open(photo.preview) as prev_im:
         preview = prev_im.convert('RGB')
@@ -412,7 +413,7 @@ def analyze_non_bird_focus(
                 'box': af_info['box'],
                 'confidence': 1.0,
                 'category': 'camera_af',
-                'category_label': '相机拍摄对焦点',
+                'category_label': '相机拍摄对焦点（备选）',
             }
         else:
             region = detect_salient_subject_region(preview)
@@ -479,7 +480,7 @@ def analyze_non_bird_focus(
             'is_camera_af_target': used_af,
             'af_source': af_info['source'] if af_info else '',
             'focus_method': (
-                f'原图 1:1 · {af_info["source"]}'
+                f'备选 · 原图 1:1 · {af_info["source"]}'
                 if used_af and af_info
                 else '通用前景焦点区（非鸟类普通照片）'
             ),
@@ -491,13 +492,87 @@ def analyze_non_bird_focus(
         photo.focus_status = metrics['focus_status']
         src_prefix = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
         if used_af and af_info:
-            photo.score_source = f'{src_prefix} · {af_info["source"]}'
+            photo.score_source = f'{src_prefix} · 备选：{af_info["source"]}'
             photo.ai_status = f'相机对焦点测焦 · {metrics["focus_status"]}'
         else:
             photo.score_source = f'{src_prefix} · 通用前景主体焦点评估（非鸟类）'
             photo.ai_status = f'通用主体测焦 · {metrics["focus_status"]}'
     finally:
         preview.close()
+
+
+def _rerank_supervised_candidates(
+    candidates: list[dict[str, Any]],
+    location: dict[str, Any] | None,
+    use_regional_prior: bool,
+    local_species: set[str] | None = None,
+    top_k: int = 3,
+) -> list[dict[str, Any]]:
+    """Apply soft species-level regional prior (eBird or IOC v15.2) to supervised model candidates."""
+    if not candidates:
+        return []
+    realm = location_to_realm(location)
+    if not use_regional_prior or (not local_species and not realm):
+        return candidates[:top_k]
+
+    boosted: list[dict[str, Any]] = []
+    source = 'eBird' if local_species else 'IOC'
+    factor = 1.65 if local_species else 1.40
+    for c in candidates:
+        sci = str(c.get('scientific') or '').strip()
+        is_local = (
+            (sci.casefold() in local_species)
+            if local_species
+            else is_species_in_realm(sci, realm)
+        )
+        raw_conf = float(c.get('confidence', 0.0))
+        weighted = raw_conf * (factor if is_local else 1.0)
+        boosted.append({
+            **c,
+            '_weighted': weighted,
+            'regional_boost': bool(is_local),
+            'regional_source': source if is_local else '',
+        })
+    boosted.sort(key=lambda item: item['_weighted'], reverse=True)
+    top = boosted[:top_k]
+    for item in top:
+        item.pop('_weighted', None)
+    return top
+
+
+DEFAULT_FOCUS_MODE = 'linked'
+
+FOCUS_MODES: list[tuple[str, str]] = [
+    ('智能联动焦点（默认 · 识别主体与相机拍摄焦点协同）', 'linked'),
+    ('仅识别焦点（只按 AI 识别主体峰值锐度）', 'detected'),
+    ('相机拍摄焦点优先（优先按相机 EXIF / MakerNote 对焦点）', 'camera_af'),
+]
+
+FOCUS_MODE_SHORT: dict[str, str] = {
+    'linked': '智能联动焦点',
+    'detected': '仅识别焦点',
+    'camera_af': '相机拍摄焦点优先',
+}
+
+
+def normalize_focus_mode(mode: str | None = None, legacy_use_camera_af: bool | None = None) -> str:
+    val = str(mode or '').strip().lower()
+    aliases = {
+        'linked': 'linked',
+        'detected_prefer': 'linked',
+        'hybrid': 'linked',
+        'detected': 'detected',
+        'detected_only': 'detected',
+        'camera_af': 'camera_af',
+        'camera_af_prefer': 'camera_af',
+    }
+    if val in aliases:
+        return aliases[val]
+    if legacy_use_camera_af is True:
+        return 'camera_af'
+    if legacy_use_camera_af is False:
+        return 'detected'
+    return DEFAULT_FOCUS_MODE
 
 
 class BirdAnalysisEngine:
@@ -512,7 +587,8 @@ class BirdAnalysisEngine:
         detect_non_bird: bool = True,
         use_regional_prior: bool = True,
         multi_bird_policy: str = 'primary',
-        use_camera_af: bool = True,
+        focus_mode: str | None = None,
+        use_camera_af: bool | None = None,
         api_config: dict[str, Any] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
     ):
@@ -525,7 +601,8 @@ class BirdAnalysisEngine:
         self.detect_non_bird = detect_non_bird
         self.use_regional_prior = use_regional_prior
         self.multi_bird_policy = multi_bird_policy
-        self.use_camera_af = bool(use_camera_af)
+        self.focus_mode = normalize_focus_mode(focus_mode, legacy_use_camera_af=use_camera_af)
+        self.use_camera_af = self.focus_mode in ('linked', 'camera_af')
         self.api_config = api_config or {}
         self.detector = YOLO(detector)
         self.bioclip = None
@@ -533,10 +610,12 @@ class BirdAnalysisEngine:
         self.api_provider = None
         self.processor = None
         self.classifier_model = None
+        self._ebird_mem_cache: dict[str, set[str] | None] = {}
 
         kind, reference = model_spec(classifier)
         self.classifier_kind = kind
         cache_dir = Path(cache) if cache else (Path.home() / '.cache' / 'birdcull' / 'bioclip')
+        self.cache_root = cache_dir.parent
 
         if kind == 'openclip':
             from .bioclip import BioCLIPClassifier
@@ -577,6 +656,37 @@ class BirdAnalysisEngine:
         self.bird_classes = [k for k, v in self.class_names.items() if v.lower() == 'bird']
         if not self.bird_classes:
             raise ValueError('检测模型需要包含名为 bird 的类别')
+
+    def _effective_focus_mode(self, override: str | None = None) -> str:
+        if override:
+            return normalize_focus_mode(override)
+        raw_mode = getattr(self, 'focus_mode', None)
+        if raw_mode is not None:
+            return normalize_focus_mode(raw_mode)
+        legacy = getattr(self, 'use_camera_af', None)
+        return normalize_focus_mode(None, legacy_use_camera_af=legacy)
+
+    def _resolve_ebird_species(self, location: dict[str, Any] | None) -> set[str] | None:
+        if not getattr(self, 'use_regional_prior', True):
+            return None
+        api_cfg = getattr(self, 'api_config', None) or {}
+        token = str(api_cfg.get('ebird_api_key', '') or '').strip()
+        if not token or not isinstance(location, dict):
+            return None
+        lat = location.get('lat')
+        lon = location.get('lon')
+        key = f'{round(float(lat), 2) if isinstance(lat, (int, float)) else ""}|{round(float(lon), 2) if isinstance(lon, (int, float)) else ""}|{location.get("country_code", "")}|{location.get("region", "")}'
+        mem = getattr(self, '_ebird_mem_cache', None)
+        if mem is None:
+            mem = {}
+            self._ebird_mem_cache = mem
+        if key not in mem:
+            mem[key] = fetch_ebird_local_species(
+                token,
+                location,
+                cache_dir=getattr(self, 'cache_root', None),
+            )
+        return mem[key]
 
     def _tile_regions(self, w: int, h: int) -> list[tuple[int, int, int, int]]:
         regions = [(0, 0, w, h)]
@@ -655,13 +765,18 @@ class BirdAnalysisEngine:
         return filter_boxes(boxes, image.size, self.min_area)
 
     def classify(self, crop: Image.Image, location: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        local_species = self._resolve_ebird_species(location)
         if self.bioclip is not None:
             realm = location_to_realm(location)
             return self.bioclip.classify(
-                crop, realm=realm, use_regional_prior=self.use_regional_prior
+                crop,
+                realm=realm,
+                use_regional_prior=self.use_regional_prior,
+                local_species=local_species,
             )
         if self.timm_model is not None:
-            return self.timm_model.classify(crop)
+            raw = self.timm_model.classify(crop, top_k=8)
+            return _rerank_supervised_candidates(raw, location, self.use_regional_prior, local_species=local_species, top_k=3)
         if self.api_provider is not None:
             return self.api_provider.classify(crop, location=location)
 
@@ -669,8 +784,8 @@ class BirdAnalysisEngine:
         inputs = self.processor(images=crop, return_tensors='pt').to(self.device)
         with self.torch.inference_mode():
             probs = self.classifier_model(**inputs).logits.softmax(dim=-1)[0]
-        values, indices = probs.topk(min(3, probs.shape[0]))
-        return [
+        values, indices = probs.topk(min(8, probs.shape[0]))
+        raw = [
             {
                 **bilingual(self.classifier_model.config.id2label[int(i)]),
                 'confidence': float(v),
@@ -678,22 +793,28 @@ class BirdAnalysisEngine:
             }
             for v, i in zip(values.cpu().tolist(), indices.cpu().tolist())
         ]
+        return _rerank_supervised_candidates(raw, location, self.use_regional_prior, local_species=local_species, top_k=3)
 
     def analyze(
         self,
         photo: Photo,
         sub_progress: Callable[[float, str], None] | None = None,
+        focus_mode: str | None = None,
     ) -> None:
         def _tick(frac: float, stage: str) -> None:
             if sub_progress is not None:
                 sub_progress(max(0.0, min(1.0, frac)), stage)
 
-        use_af = bool(getattr(self, 'use_camera_af', True))
+        mode = self._effective_focus_mode(focus_mode)
+        use_af_inside = mode in ('linked', 'camera_af')
+        allow_af_fallback = mode in ('linked', 'camera_af')
+        af_fusion = 'linked' if mode == 'linked' else 'camera_af'
+
         with Image.open(photo.preview) as preview_file:
             image = preview_file.convert('RGB')
         try:
             _tick(0.08, '检测主体…')
-            af_info = _camera_af_in_preview(photo, image.width, image.height) if use_af else None
+            af_info = _camera_af_in_preview(photo, image.width, image.height) if allow_af_fallback else None
 
             # 1. Bird detection first
             bird_classes = getattr(self, 'bird_classes', None)
@@ -711,20 +832,18 @@ class BirdAnalysisEngine:
                 else:
                     general = []
                 if general:
-                    # Keep top 3 largest/highest-confidence foreground subjects (and prioritize AF target if hit)
                     general.sort(key=lambda s: area(s['box']) * (0.4 + s['confidence']), reverse=True)
                     boxes = general[:3]
                     mode_label = '非鸟主体'
                 else:
                     _tick(0.45, '相机对焦点 / 前景测焦…')
-                    analyze_non_bird_focus(photo, use_camera_af=use_af)
+                    analyze_non_bird_focus(photo, use_camera_af=allow_af_fallback)
                     _tick(1.0, '完成')
                     return
 
-            # 3. Even if non-bird mode is off, if no bird found but camera shooting AF point exists
-            # and use_camera_af is enabled, evaluate the camera's shooting AF point directly.
-            if not boxes and af_info is not None:
-                _tick(0.45, '使用相机拍摄对焦点测焦…')
+            # 3. No detected bird/subject: in linked / camera_af mode, fall back to camera shooting AF point
+            if not boxes and allow_af_fallback and af_info is not None:
+                _tick(0.45, '未检出主体，联动回退相机拍摄对焦点测焦…')
                 analyze_non_bird_focus(photo, use_camera_af=True)
                 _tick(1.0, '完成')
                 return
@@ -733,14 +852,14 @@ class BirdAnalysisEngine:
                 photo.birds = []
                 photo.sharpness = photo.exposure = photo.score = 0.0
                 photo.focus_status = '未检出主体'
-                photo.score_source = '未检测到鸟主体（不使用整图评分；可开启非鸟类主体测焦）'
+                photo.score_source = '未检测到鸟主体（不使用整图评分；可切换联动焦点或开启非鸟类主体测焦）'
                 photo.ai_status = f'{self.device} · 未检测到鸟 · 待人工复核'
                 _tick(1.0, '完成')
                 return
 
-            # Identify which detected subject (if any) contains the camera's shooting AF point
+            # In 'linked' and 'camera_af' modes, locate which detected subject contains the camera AF point
             af_target_idx = -1
-            if af_info is not None:
+            if use_af_inside and af_info is not None:
                 ax, ay = af_info['point']
                 best_dist = float('inf')
                 for idx, subj in enumerate(boxes):
@@ -753,9 +872,24 @@ class BirdAnalysisEngine:
                             best_dist = dist
                             af_target_idx = idx
 
+            # In explicit 'camera_af' mode, if camera AF lies outside all detected boxes,
+            # also evaluate the camera AF area directly so it drives primary focus scoring
+            # while still retaining species classification on detected birds.
+            if mode == 'camera_af' and af_info is not None and af_target_idx == -1:
+                boxes.append(
+                    {
+                        'box': af_info['box'],
+                        'confidence': 1.0,
+                        'category': 'camera_af',
+                        'category_label': '相机拍摄对焦点',
+                    }
+                )
+                af_target_idx = len(boxes) - 1
+
             _tick(0.32, '解码原图 1:1…')
             full = read_image(Path(photo.path), full=True)
             any_camera_af_used = False
+            any_linked_refined = False
             try:
                 sx = full.width / float(image.width)
                 sy = full.height / float(image.height)
@@ -773,14 +907,13 @@ class BirdAnalysisEngine:
                         min(full.height, math.ceil(d * sy)),
                     )
                     af_local = None
-                    if idx == af_target_idx and af_info is not None:
+                    if use_af_inside and idx == af_target_idx and af_info is not None:
                         ax, ay = af_info['point']
                         af_local = (
                             min(float(max(0, bounds[2] - bounds[0] - 1)), max(0.0, ax * sx - bounds[0])),
                             min(float(max(0, bounds[3] - bounds[1] - 1)), max(0.0, ay * sy - bounds[1])),
                         )
 
-                    # Focus assessment strictly on original box & mask (+ camera AF point if matched)
                     focus_crop = full.crop(bounds)
                     try:
                         polygon = (
@@ -793,6 +926,7 @@ class BirdAnalysisEngine:
                             context_image=full,
                             context_box=bounds,
                             af_point_local=af_local,
+                            af_fusion=af_fusion,
                         )
                     finally:
                         focus_crop.close()
@@ -805,12 +939,23 @@ class BirdAnalysisEngine:
                     )
                     subj.update(metrics)
                     subj['focus_point'] = preview_fp
-                    used_af_here = bool(idx == af_target_idx and af_info is not None and metrics.get('used_camera_af'))
+                    used_af_here = bool(
+                        use_af_inside and idx == af_target_idx and af_info is not None and metrics.get('used_camera_af')
+                    )
+                    fusion_state = metrics.get('af_fusion_state', 'detected_only')
                     if used_af_here:
                         any_camera_af_used = True
                         subj['is_camera_af_target'] = True
                         subj['af_source'] = af_info['source']
-                        subj['focus_method'] = f'原图 1:1 · {af_info["source"]}'
+                        if fusion_state == 'linked_confirmed':
+                            subj['focus_method'] = f'智能联动（识别主体 + {af_info["source"]}吻合）'
+                        elif fusion_state == 'linked_peak_refined':
+                            any_linked_refined = True
+                            subj['focus_method'] = f'智能联动（主体眼部峰值修正 · 参考{af_info["source"]}）'
+                        elif fusion_state == 'linked_balanced':
+                            subj['focus_method'] = f'智能联动（综合主体峰值与{af_info["source"]}）'
+                        else:
+                            subj['focus_method'] = f'相机焦点优先 · 原图 1:1 · {af_info["source"]}'
                     else:
                         subj['is_camera_af_target'] = False
                         subj['focus_method'] = (
@@ -835,6 +980,9 @@ class BirdAnalysisEngine:
                             cls_crop.close()
                         subj['candidates'] = candidates
                         subj['species'] = _decide_species_label(candidates)
+                    elif subj.get('category') == 'camera_af':
+                        subj['candidates'] = []
+                        subj['species'] = '相机拍摄对焦点'
                     else:
                         subj['candidates'] = []
                         subj['species'] = f'非鸟主体：{subj.get("category_label", "前景主体")}'
@@ -850,18 +998,29 @@ class BirdAnalysisEngine:
             photo.focus_status = agg['focus_status']
 
             device_tag = 'BirdID API' if self.api_provider else self.device
-            af_note = ' · 含相机拍摄对焦点' if any_camera_af_used else ''
+            mode_tag = FOCUS_MODE_SHORT.get(mode, '智能联动焦点')
+            if any_camera_af_used:
+                af_note = (
+                    ' · 联动峰值修正' if any_linked_refined
+                    else (' · 联动吻合' if mode == 'linked' else ' · 相机拍摄对焦点')
+                )
+            elif mode == 'linked' and af_info is not None:
+                af_note = ' · 相机对焦点在主体外，已用识别焦点'
+            else:
+                af_note = ''
+
             if mode_label == '鸟类':
-                photo.ai_status = f'{device_tag} · 检出 {len(boxes)} 只鸟 · {agg["focus_status"]}'
+                bird_n = photo.bird_count
+                photo.ai_status = f'{device_tag} · 检出 {bird_n} 只鸟 · {agg["focus_status"]}'
                 policy_hint = {'primary': '主鸟优先', 'min': '多鸟取最低', 'max': '多鸟取最高'}.get(
                     self.multi_bird_policy, '主鸟优先'
                 )
                 src = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
-                photo.score_source = f'{src} 鸟主体焦点（{policy_hint}{af_note}）'
+                photo.score_source = f'{src} {mode_tag}（{policy_hint}{af_note}）'
             else:
                 photo.ai_status = f'{device_tag} · 检出 {len(boxes)} 个非鸟主体 · {agg["focus_status"]}'
                 src = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
-                photo.score_source = f'{src} 非鸟主体焦点评估{af_note}'
+                photo.score_source = f'{src} 非鸟主体 · {mode_tag}{af_note}'
             _tick(1.0, '完成')
         finally:
             image.close()

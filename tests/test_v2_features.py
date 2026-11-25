@@ -438,8 +438,9 @@ def test_window_restores_library_persists_settings_and_cleans_cache_on_trash(tmp
 
 
 def test_manual_roi_focus_and_analyze_preserves_custom_photo_location(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication, QDialog
     from birdcull.app import Window
+    from birdcull.ui.dialogs import AnalyzeConfirmDialog
     from test_ui import wait
 
     app = QApplication.instance() or QApplication([])
@@ -456,7 +457,7 @@ def test_manual_roi_focus_and_analyze_preserves_custom_photo_location(tmp_path, 
     wait(app, w)
     assert w.current.location['place'] == '米埔'
 
-    # Change global default location -> analyzing photo MUST NOT overwrite its existing location!
+    # Change global default location -> analyzing photo with "use settings" MUST NOT overwrite its existing location!
     w.location = {'region': '中国大陆', 'place': '深圳', 'lat': None, 'lon': None, 'country_code': 'CN', 'source': '手动'}
 
     class FakeEngine:
@@ -465,7 +466,7 @@ def test_manual_roi_focus_and_analyze_preserves_custom_photo_location(tmp_path, 
             photo.ai_status = 'cpu · 检出 1 只鸟'
 
     w.engine = FakeEngine()
-    monkeypatch.setattr(QMessageBox, 'question', lambda *a: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(AnalyzeConfirmDialog, 'exec', lambda self: QDialog.DialogCode.Accepted)
     w.film.setCurrentRow(0)
     w.analyze('selected')
     wait(app, w)
@@ -673,8 +674,9 @@ def test_progress_bar_tenth_percent_and_streaming_live_results_while_browsing(tm
     import re
     import threading
     import time
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication, QDialog
     from birdcull.app import Window
+    from birdcull.ui.dialogs import AnalyzeConfirmDialog
     from test_ui import wait
 
     app = QApplication.instance() or QApplication([])
@@ -746,7 +748,7 @@ def test_progress_bar_tenth_percent_and_streaming_live_results_while_browsing(tm
                 photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
 
     win.engine = StreamingFakeEngine()
-    monkeypatch.setattr(QMessageBox, 'question', lambda *a: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(AnalyzeConfirmDialog, 'exec', lambda self: QDialog.DialogCode.Accepted)
     win.analyze('visible')
 
     # Wait until photo 1 finishes while photo 2 is STILL blocked
@@ -901,4 +903,324 @@ def test_preview_exposure_single_and_group_never_modifies_originals(tmp_path):
     # Original files MUST remain 100% untouched byte-for-byte!
     for p, digest in hashes_before.items():
         assert hashlib.sha256(p.read_bytes()).hexdigest() == digest
+
+
+# ---------------------------------------------------------------------------
+# 9. v2.2 Features: Exact IOC v15.2 Species-Level Biogeographic Ranges,
+#    3-Mode Focus System (Linked Default / Detected / Camera AF),
+#    Pre-Recognition Region/Focus Dialog, and Cornell eBird API 2.0
+# ---------------------------------------------------------------------------
+
+def test_species_level_regional_ranges_never_mark_foreign_ducks_local_in_china():
+    """Regression test for screenshot bug: Mexican/Mottled/Black/Hawaiian Ducks in Shanghai."""
+    from birdcull.birdid import _rerank_supervised_candidates
+
+    shanghai = {'region': '中国大陆', 'place': '上海', 'lat': 31.23, 'lon': 121.47, 'country_code': 'CN', 'source': 'IP 定位'}
+    realm = location_to_realm(shanghai)
+    assert realm == 'east_asia'
+
+    # Foreign species in cosmopolitan genera (Anas / Aix / Ardea / Egretta / Erithacus / Cyanistes)
+    # MUST NOT be flagged as local to East Asia!
+    foreign_in_shanghai = [
+        'Anas diazi',          # 墨西哥鸭 Mexican Duck (North America)
+        'Anas fulvigula',      # 北美斑鸭 Mottled Duck (North America)
+        'Anas rubripes',       # 北美黑鸭 American Black Duck (North America)
+        'Anas wyvilliana',     # 夏威夷鸭 Hawaiian Duck (Oceania / Hawaii)
+        'Aix sponsa',          # 林鸳鸯 Wood Duck (North America)
+        'Ardea herodias',      # 大蓝鹭 Great Blue Heron (North America)
+        'Egretta thula',       # 雪鹭 Snowy Egret (Americas)
+        'Erithacus rubecula',  # 欧亚鸲 European Robin (Europe/Africa)
+        'Cyanistes caeruleus', # 青山雀 Eurasian Blue Tit (Europe)
+    ]
+    for sci in foreign_in_shanghai:
+        assert is_species_in_realm(sci, 'east_asia') is False, f'{sci} must NOT be marked local in east_asia!'
+
+    # True East Asian / Chinese species MUST be recognized as local
+    local_in_shanghai = [
+        'Anas zonorhyncha',       # 斑嘴鸭 Eastern Spot-billed Duck
+        'Anas platyrhynchos',     # 绿头鸭 Mallard
+        'Aix galericulata',       # 鸳鸯 Mandarin Duck
+        'Alcedo atthis',          # 普通翠鸟 Common Kingfisher
+        'Passer montanus',        # 麻雀 Eurasian Tree Sparrow
+        'Phalacrocorax carbo',    # 普通鸬鹚 Great Cormorant
+        'Urocissa erythroryncha', # 红嘴蓝鹊 Red-billed Blue Magpie
+        'Ardea coromanda',        # 牛背鹭 Eastern Cattle Egret
+        'Saundersilarus saundersi', # 黑嘴鸥 Saunders's Gull
+    ]
+    for sci in local_in_shanghai:
+        assert is_species_in_realm(sci, 'east_asia') is True, f'{sci} SHOULD be marked local in east_asia!'
+
+    # Verify supervised reranking in Shanghai boosts Anas zonorhyncha and NEVER flags Anas diazi / fulvigula as local!
+    raw_candidates = [
+        {**bilingual('Anas diazi'), 'confidence': 0.50, 'score_type': 'supervised'},
+        {**bilingual('Anas fulvigula'), 'confidence': 0.25, 'score_type': 'supervised'},
+        {**bilingual('Anas zonorhyncha'), 'confidence': 0.42, 'score_type': 'supervised'},
+    ]
+    reranked = _rerank_supervised_candidates(raw_candidates, shanghai, use_regional_prior=True, top_k=3)
+    by_sci = {c['scientific']: c for c in reranked}
+    assert by_sci['Anas diazi']['regional_boost'] is False
+    assert by_sci['Anas fulvigula']['regional_boost'] is False
+    assert by_sci['Anas zonorhyncha']['regional_boost'] is True
+    assert by_sci['Anas zonorhyncha']['regional_source'] == 'IOC'
+    assert reranked[0]['scientific'] == 'Anas zonorhyncha'
+
+    # With Cornell eBird real-time checklist, local badge reports 'eBird'
+    ebird_reranked = _rerank_supervised_candidates(
+        raw_candidates, shanghai, use_regional_prior=True, local_species={'anas zonorhyncha'}, top_k=3
+    )
+    assert ebird_reranked[0]['scientific'] == 'Anas zonorhyncha'
+    assert ebird_reranked[0]['regional_source'] == 'eBird'
+    assert all(c['regional_boost'] is False for c in ebird_reranked if c['scientific'] != 'Anas zonorhyncha')
+
+
+def test_three_focus_modes_linked_default_detected_and_camera_af(tmp_path):
+    """Verify first-run default is 'linked', switching/persisting works, and all 3 modes behave distinctly."""
+    from PySide6.QtWidgets import QApplication
+    from birdcull.app import Window
+    from birdcull.birdid import BirdAnalysisEngine, DEFAULT_FOCUS_MODE
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1. First-run Window defaults to 'linked' (智能联动焦点) and persists mode switches cleanly
+    cache = tmp_path / 'ui_cache'
+    w1 = Window(cache)
+    assert DEFAULT_FOCUS_MODE == 'linked'
+    assert w1.focus_mode == 'linked'
+    assert w1.focus_mode_actions['linked'].isChecked() is True
+    assert w1.viewer.show_camera_af is True
+
+    w1.set_focus_mode('detected', persist=True)
+    assert w1.focus_mode == 'detected'
+    assert w1.focus_mode_actions['detected'].isChecked() is True
+    assert w1.viewer.show_camera_af is False
+    w1.close()
+
+    w2 = Window(cache)
+    assert w2.focus_mode == 'detected'
+    w2.set_focus_mode('camera_af', persist=True)
+    assert w2.focus_mode == 'camera_af'
+    w2.close()
+
+    w3 = Window(cache)
+    assert w3.focus_mode == 'camera_af'
+    w3.close()
+
+    # 2. Functional comparison of all 3 modes on a 2-bird scene (large blurry decoy left, crisp bird right)
+    img = Image.new('RGB', (800, 500), (35, 55, 40))
+    draw = ImageDraw.Draw(img)
+    # Left decoy: gentle low-contrast gradient (softer than right)
+    for y in range(100, 400, 12):
+        draw.line([(80, y), (380, y)], fill=(55, 75, 60), width=4)
+    # Right bird: crisp high-contrast eye/feather grid
+    for y in range(180, 320, 4):
+        draw.line([(540, y), (660, y)], fill=(235, 235, 235), width=2)
+    for x in range(540, 660, 6):
+        draw.line([(x, 180), (x, 320)], fill=(210, 160, 40), width=2)
+    p = tmp_path / 'two_birds.jpg'
+    img.save(p, quality=95)
+
+    lib = Library(tmp_path / 'eng_cache')
+
+    def _make_engine(boxes_list):
+        eng = object.__new__(BirdAnalysisEngine)
+        eng.device = 'cpu'
+        eng.api_provider = None
+        eng.detect_non_bird = True
+        eng.focus_mode = 'linked'
+        eng.use_camera_af = True
+        eng.multi_bird_policy = 'primary'
+        eng.bird_classes = [14]
+        eng.predict_boxes = lambda image, classes=None, conf=0.35: [dict(b) for b in boxes_list]
+        eng.classify = lambda crop, location=None: [
+            {**bilingual('Alcedo atthis'), 'confidence': 0.92, 'score_type': 'supervised'}
+        ]
+        return eng
+
+    two_boxes = [
+        {'box': [60.0, 80.0, 400.0, 420.0], 'confidence': 0.95, 'category': 'bird', 'category_label': '鸟类'},
+        {'box': [520.0, 170.0, 680.0, 330.0], 'confidence': 0.85, 'category': 'bird', 'category_label': '鸟类'},
+    ]
+    af_on_right = {'u': 0.75, 'v': 0.50, 'w': 0.12, 'h': 0.16, 'source': 'Sony 相机拍摄对焦点 (FocusLocation)'}
+
+    # Mode A: 'linked' picks right bird via AF and confirms sharp match
+    rec_linked = lib.import_one(p)
+    rec_linked.exif['af_point'] = dict(af_on_right)
+    _make_engine(two_boxes).analyze(rec_linked, focus_mode='linked')
+    assert rec_linked.birds[1]['is_camera_af_target'] is True
+    assert rec_linked.birds[1]['af_fusion_state'] == 'linked_confirmed'
+    assert '智能联动焦点' in rec_linked.score_source
+    assert rec_linked.score == pytest.approx(rec_linked.birds[1]['score'])
+
+    # Mode B: 'detected' completely ignores camera AF point!
+    rec_det = lib.import_one(p)
+    rec_det.exif['af_point'] = dict(af_on_right)
+    _make_engine(two_boxes).analyze(rec_det, focus_mode='detected')
+    assert all(b['is_camera_af_target'] is False for b in rec_det.birds)
+    assert all(b['af_fusion_state'] == 'detected_only' for b in rec_det.birds)
+    assert '仅识别焦点' in rec_det.score_source
+
+    # Mode C: 'camera_af' directly prioritizes camera AF point
+    rec_af = lib.import_one(p)
+    rec_af.exif['af_point'] = dict(af_on_right)
+    _make_engine(two_boxes).analyze(rec_af, focus_mode='camera_af')
+    assert rec_af.birds[1]['is_camera_af_target'] is True
+    assert rec_af.birds[1]['af_fusion_state'] == 'camera_af_direct'
+    assert '相机拍摄焦点优先' in rec_af.score_source
+
+    # 3. Smart Linkage Advantage: AF box lags onto soft feathers while bird's eye is tack-sharp!
+    lag_img = Image.new('RGB', (800, 500), (45, 65, 50))
+    lag_draw = ImageDraw.Draw(lag_img)
+    # Tack-sharp eye area in top-left of bird box [200..600, 100..400] -> [230..330, 130..230]
+    for y in range(130, 230, 4):
+        lag_draw.line([(230, y), (330, y)], fill=(245, 245, 245), width=2)
+    for x in range(230, 330, 4):
+        lag_draw.line([(x, 130), (x, 230)], fill=(15, 15, 15), width=1)
+    # Bottom-right of bird box [460..580, 280..380] is completely smooth (soft belly/lagged AF)
+    p_lag = tmp_path / 'lagged_af_bird.jpg'
+    lag_img.save(p_lag, quality=95)
+
+    single_box = [{'box': [200.0, 100.0, 600.0, 400.0], 'confidence': 0.95, 'category': 'bird', 'category_label': '鸟类'}]
+    af_on_soft_belly = {'u': 520.0 / 800.0, 'v': 330.0 / 500.0, 'w': 0.08, 'h': 0.08, 'source': 'Sony 相机拍摄对焦点'}
+
+    rec_lag_linked = lib.import_one(p_lag)
+    rec_lag_linked.exif['af_point'] = dict(af_on_soft_belly)
+    _make_engine(single_box).analyze(rec_lag_linked, focus_mode='linked')
+    assert rec_lag_linked.birds[0]['af_fusion_state'] == 'linked_peak_refined'
+    assert '联动峰值修正' in rec_lag_linked.score_source
+
+    rec_lag_cam = lib.import_one(p_lag)
+    rec_lag_cam.exif['af_point'] = dict(af_on_soft_belly)
+    _make_engine(single_box).analyze(rec_lag_cam, focus_mode='camera_af')
+    assert rec_lag_cam.birds[0]['af_fusion_state'] == 'camera_af_direct'
+    assert rec_lag_linked.score > rec_lag_cam.score + 20.0
+
+    # 4. Out-of-box camera AF (background hunt): 'linked' trusts bird, 'camera_af' obeys camera AF!
+    af_on_blurry_bg = {'u': 0.08, 'v': 0.12, 'w': 0.06, 'h': 0.06, 'source': 'Sony 相机拍摄对焦点'}
+    rec_bg_linked = lib.import_one(p_lag)
+    rec_bg_linked.exif['af_point'] = dict(af_on_blurry_bg)
+    _make_engine(single_box).analyze(rec_bg_linked, focus_mode='linked')
+    assert '相机对焦点在主体外，已用识别焦点' in rec_bg_linked.score_source
+    assert rec_bg_linked.score > 55.0
+
+    rec_bg_cam = lib.import_one(p_lag)
+    rec_bg_cam.exif['af_point'] = dict(af_on_blurry_bg)
+    _make_engine(single_box).analyze(rec_bg_cam, focus_mode='camera_af')
+    assert any(b.get('category') == 'camera_af' and b.get('is_camera_af_target') for b in rec_bg_cam.birds)
+    assert rec_bg_cam.bird_count == 1
+    assert rec_bg_cam.score < 20.0
+
+
+def test_pre_recognition_dialog_region_choice_and_focus_mode_override(tmp_path, monkeypatch):
+    """Pre-recognition dialog lets user either keep settings region or type a new region + pick focus mode."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from birdcull.app import Window
+    from birdcull.ui.dialogs import AnalyzeConfirmDialog
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    p = tmp_path / 'lake_bird.jpg'
+    Image.new('RGB', (400, 300), (40, 90, 120)).save(p)
+
+    cache = tmp_path / 'cache'
+    win = Window(cache)
+    win.location = {'region': '中国香港', 'place': '米埔', 'lat': 22.49, 'lon': 114.04, 'country_code': 'HK', 'source': '手动'}
+    win.import_paths([p])
+    wait(app, win)
+    win.film.setCurrentRow(0)
+
+    seen_calls: list[tuple[dict, str]] = []
+
+    class CaptureEngine:
+        device = 'cpu'
+        def analyze(self, photo, sub_progress=None, focus_mode=None):
+            seen_calls.append((dict(photo.location), str(focus_mode)))
+            photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+
+    win.engine = CaptureEngine()
+
+    # Case 1: Manually enter a new region (青海湖) + switch focus mode to 'detected' + save both as default!
+    def simulate_manual_region(self):
+        self.use_manual_loc.setChecked(True)
+        self.region.setCurrentText('中国大陆')
+        self.place.setText('青海湖')
+        self.coords.setText('36.89, 100.20')
+        self.save_as_default_loc.setChecked(True)
+        idx = self.focus_mode.findData('detected')
+        self.focus_mode.setCurrentIndex(idx)
+        self.save_default_focus.setChecked(True)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(AnalyzeConfirmDialog, 'exec', simulate_manual_region)
+    win.analyze('selected')
+    wait(app, win)
+
+    assert len(seen_calls) == 1
+    loc_used, mode_used = seen_calls[0]
+    assert loc_used['region'] == '中国大陆'
+    assert loc_used['place'] == '青海湖'
+    assert loc_used['lat'] == pytest.approx(36.89)
+    assert mode_used == 'detected'
+    assert win.current.location['place'] == '青海湖'
+    assert win.location['place'] == '青海湖'
+    assert win.focus_mode == 'detected'
+    win.close()
+
+    # Restart -> both newly saved default location & default focus mode persisted!
+    win2 = Window(cache)
+    assert win2.location['place'] == '青海湖'
+    assert win2.focus_mode == 'detected'
+    win2.close()
+
+
+def test_ebird_api_client_geo_region_and_disk_cache(tmp_path, monkeypatch):
+    """Verify Cornell Lab eBird API 2.0 client queries geo/region endpoints, caches 7d, and degrades cleanly offline."""
+    import birdcull.ebird as ebird_mod
+
+    requests_made: list[tuple[str, str]] = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self._data = json.dumps(payload).encode('utf-8')
+        def read(self):
+            return self._data
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=8.0):
+        requests_made.append((req.full_url, req.get_header('X-ebirdapitoken')))
+        return FakeResp([
+            {'sciName': 'Anas zonorhyncha', 'comName': 'Eastern Spot-billed Duck'},
+            {'sciName': 'Alcedo atthis', 'comName': 'Common Kingfisher'},
+        ])
+
+    monkeypatch.setattr(ebird_mod.urllib.request, 'urlopen', fake_urlopen)
+
+    loc_geo = {'region': '中国大陆', 'place': '上海', 'lat': 31.23, 'lon': 121.47, 'country_code': 'CN'}
+    species = ebird_mod.fetch_ebird_local_species('test-token-123', loc_geo, cache_dir=tmp_path)
+    assert species == {'anas zonorhyncha', 'alcedo atthis'}
+    assert len(requests_made) == 1
+    assert '/data/obs/geo/recent' in requests_made[0][0]
+    assert requests_made[0][1] == 'test-token-123'
+
+    # Second call MUST hit the 7-day disk cache without making another network call!
+    species_cached = ebird_mod.fetch_ebird_local_species('test-token-123', loc_geo, cache_dir=tmp_path)
+    assert species_cached == {'anas zonorhyncha', 'alcedo atthis'}
+    assert len(requests_made) == 1
+
+    # Region-only query (no lat/lon) uses /data/obs/CN/recent
+    loc_reg = {'region': '中国大陆', 'place': '北京', 'lat': None, 'lon': None, 'country_code': ''}
+    species_reg = ebird_mod.fetch_ebird_local_species('test-token-123', loc_reg, cache_dir=tmp_path)
+    assert species_reg == {'anas zonorhyncha', 'alcedo atthis'}
+    assert '/data/obs/CN/recent' in requests_made[-1][0]
+
+    # Network failure degrades gracefully to None without raising
+    def fail_urlopen(req, timeout=8.0):
+        raise OSError('offline')
+
+    monkeypatch.setattr(ebird_mod.urllib.request, 'urlopen', fail_urlopen)
+    loc_offline = {'region': '日本', 'place': '东京', 'lat': None, 'lon': None, 'country_code': 'JP'}
+    assert ebird_mod.fetch_ebird_local_species('test-token-123', loc_offline, cache_dir=tmp_path) is None
+
 

@@ -1,4 +1,4 @@
-"""Main desktop culling workspace for BirdCull v2.1."""
+"""Main desktop culling workspace for BirdCull v2.2."""
 from __future__ import annotations
 
 import argparse
@@ -13,11 +13,12 @@ from typing import Any
 
 from PIL import Image
 from PySide6.QtCore import QObject, QPointF, QRunnable, QStandardPaths, QThreadPool, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -35,7 +36,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..birdid import analyze_non_bird_focus
+from ..birdid import (
+    DEFAULT_FOCUS_MODE,
+    FOCUS_MODES,
+    FOCUS_MODE_SHORT,
+    analyze_non_bird_focus,
+    normalize_focus_mode,
+)
 from ..cache import configured_cache, relocate_cache, save_cache_location
 from ..catalog import Library, trash_photos
 from ..exposure import MAX_EV, MIN_EV, clamp_ev
@@ -50,7 +57,7 @@ from ..runtime import (
     runtime_config_file,
     save_runtime_location,
 )
-from .dialogs import Settings
+from .dialogs import AnalyzeConfirmDialog, Settings
 from .filmstrip import FilmStrip
 from .theme import STYLE
 from .viewer import Viewer
@@ -144,7 +151,8 @@ class Window(QMainWindow):
         self.use_regional_prior = True
         self.min_bird_area = 0.0003
         self.detect_non_bird = True
-        self.use_camera_af = True
+        self.focus_mode: str = DEFAULT_FOCUS_MODE  # First-run default: 'linked' (智能联动焦点)
+        self.use_camera_af = self.focus_mode in ('linked', 'camera_af')
         self.multi_bird_policy = 'primary'
         self.api_config: dict[str, Any] = {}
         self._pref_auto_advance = True
@@ -199,13 +207,31 @@ class Window(QMainWindow):
         act_unanalyzed.triggered.connect(lambda: self.analyze('unanalyzed'))
         act_visible = QAction('识别当前视图全部', self)
         act_visible.triggered.connect(lambda: self.analyze('visible'))
-        act_quick_focus = QAction('普通照片 / 相机对焦点测焦（无需 AI 模型）', self)
-        act_quick_focus.triggered.connect(lambda: self.quick_focus_selected())
         ai_menu.addAction(act_group)
         ai_menu.addAction(act_unanalyzed)
         ai_menu.addAction(act_visible)
+
         ai_menu.addSeparator()
+        focus_submenu = ai_menu.addMenu('默认焦点方式（切换即保存）')
+        self.focus_mode_group = QActionGroup(self)
+        self.focus_mode_group.setExclusive(True)
+        self.focus_mode_actions: dict[str, QAction] = {}
+        for label, value in FOCUS_MODES:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(value == self.focus_mode)
+            act.triggered.connect(lambda checked, m=value: self.set_focus_mode(m, persist=True) if checked else None)
+            self.focus_mode_group.addAction(act)
+            focus_submenu.addAction(act)
+            self.focus_mode_actions[value] = act
+
+        ai_menu.addSeparator()
+        act_quick_focus = QAction('普通照片前景主体测焦（无需 AI 模型）', self)
+        act_quick_focus.triggered.connect(lambda: self.quick_focus_selected(use_camera_af=False))
+        act_quick_af = QAction('使用相机拍摄对焦点测焦（备选 · 无需 AI 模型）', self)
+        act_quick_af.triggered.connect(lambda: self.quick_focus_selected(use_camera_af=True))
         ai_menu.addAction(act_quick_focus)
+        ai_menu.addAction(act_quick_af)
         self.ai_more_button.setMenu(ai_menu)
         header.addWidget(self.ai_more_button)
 
@@ -341,6 +367,7 @@ class Window(QMainWindow):
         ml.addWidget(self.toolbar_widget)
 
         self.viewer = Viewer()
+        self.viewer.show_camera_af = self.focus_mode != 'detected'
         self.viewer.needs_full.connect(self.load_full)
         self.viewer.roi_selected.connect(self._evaluate_manual_roi)
         ml.addWidget(self.viewer, 1)
@@ -767,6 +794,29 @@ class Window(QMainWindow):
         os.environ['YOLO_CONFIG_DIR'] = str(self.library.cache / 'ultralytics')
         os.environ['TORCH_HOME'] = str(self.library.cache / 'torch')
 
+    def set_focus_mode(self, mode: str, persist: bool = True) -> None:
+        normalized = normalize_focus_mode(mode)
+        self.focus_mode = normalized
+        self.use_camera_af = normalized in ('linked', 'camera_af')
+        if hasattr(self, 'focus_mode_actions'):
+            act = self.focus_mode_actions.get(normalized)
+            if act is not None and not act.isChecked():
+                act.blockSignals(True)
+                act.setChecked(True)
+                act.blockSignals(False)
+        if hasattr(self, 'viewer'):
+            self.viewer.set_camera_af_visible(normalized != 'detected')
+        if self.engine is not None and hasattr(self.engine, 'focus_mode'):
+            self.engine.focus_mode = normalized
+            self.engine.use_camera_af = self.use_camera_af
+        if persist:
+            self.save_preferences()
+            self.statusBar().showMessage(
+                f'默认焦点方式已切换为：{FOCUS_MODE_SHORT.get(normalized, normalized)}'
+            )
+        if self.current is not None and hasattr(self, 'info'):
+            self.update_info()
+
     def load_preferences(self) -> None:
         try:
             config = json.loads((self.library.cache / 'preferences.json').read_text('utf-8'))
@@ -782,7 +832,11 @@ class Window(QMainWindow):
             self.distance = float(config.get('distance', self.distance))
             self.use_regional_prior = bool(config.get('use_regional_prior', self.use_regional_prior))
             self.detect_non_bird = bool(config.get('detect_non_bird', self.detect_non_bird))
-            self.use_camera_af = bool(config.get('use_camera_af', self.use_camera_af))
+            self.focus_mode = normalize_focus_mode(
+                config.get('focus_mode'),
+                legacy_use_camera_af=config.get('use_camera_af') if 'focus_mode' not in config else None,
+            )
+            self.use_camera_af = self.focus_mode in ('linked', 'camera_af')
             self.multi_bird_policy = str(config.get('multi_bird_policy', self.multi_bird_policy))
             self.api_config = dict(config.get('api_config', {})) if isinstance(config.get('api_config'), dict) else {}
             self._pref_auto_advance = bool(config.get('auto_advance', True))
@@ -801,7 +855,8 @@ class Window(QMainWindow):
             'distance': self.distance,
             'use_regional_prior': self.use_regional_prior,
             'detect_non_bird': self.detect_non_bird,
-            'use_camera_af': self.use_camera_af,
+            'focus_mode': self.focus_mode,
+            'use_camera_af': self.focus_mode in ('linked', 'camera_af'),
             'multi_bird_policy': self.multi_bird_policy,
             'api_config': self.api_config,
             'auto_advance': self.auto_advance.isChecked() if hasattr(self, 'auto_advance') else self._pref_auto_advance,
@@ -895,10 +950,12 @@ class Window(QMainWindow):
             self.location = dialog.location_payload()
             self.use_regional_prior = dialog.use_regional_prior.isChecked()
             self.detect_non_bird = dialog.detect_non_bird.isChecked()
-            self.use_camera_af = dialog.use_camera_af.isChecked()
+            chosen_focus = str(dialog.focus_mode.currentData() or DEFAULT_FOCUS_MODE)
+            self.set_focus_mode(chosen_focus, persist=False)
             self.multi_bird_policy = str(dialog.multi_bird_policy.currentData() or 'primary')
             self.min_bird_area = dialog.min_area.value() / 100.0
             self.api_config = {
+                'ebird_api_key': dialog.ebird_api_key.text().strip(),
                 'dongniao_api_key': dialog.dongniao_api_key.text().strip(),
                 'custom_endpoint': dialog.custom_endpoint.text().strip(),
                 'custom_api_key': dialog.custom_api_key.text().strip(),
@@ -1259,6 +1316,7 @@ class Window(QMainWindow):
         af = exif.get('af_point')
         af_line = f'拍摄焦点：{af.get("source", "已读取")} ({af["u"]:.2f}, {af["v"]:.2f})\n' if isinstance(af, dict) and 'u' in af else ''
         ev_line = f'预览曝光：{_format_ev(p.exposure_ev)}（未改动原件）\n' if abs(p.exposure_ev) >= 1e-3 else ''
+        focus_mode_line = f'默认焦点：{FOCUS_MODE_SHORT.get(self.focus_mode, self.focus_mode)}'
 
         self.info.setText(
             f'{Path(p.path).name}  ({p.width} × {p.height})\n'
@@ -1271,7 +1329,7 @@ class Window(QMainWindow):
             f'{af_line}'
             f'{ev_line}\n'
             f'状态：{p.ai_status}\n'
-            f'解码：{p.decode_source or "预览"}\n'
+            f'{focus_mode_line} · 解码：{p.decode_source or "预览"}\n'
             f'地点：{format_location(p.location)}'
         )
         self._style_focus_badge(p.focus_status, p.score)
@@ -1281,14 +1339,25 @@ class Window(QMainWindow):
         for n, subj in enumerate(p.birds, 1):
             bg_c = subj.get('bg_contrast')
             bg_str = f' · 焦外对比 {bg_c:.1f}x' if isinstance(bg_c, (int, float)) and bg_c != 1.0 else ''
-            af_tag = ' ◎相机焦点' if subj.get('is_camera_af_target') else ''
+            fusion_state = str(subj.get('af_fusion_state', ''))
+            if fusion_state.startswith('linked_'):
+                af_tag = ' ◎智能联动'
+            elif subj.get('is_camera_af_target'):
+                af_tag = ' ◎相机焦点'
+            else:
+                af_tag = ''
             lines = [
                 f'{n}. {subj.get("species", "主体")} · {subj.get("score", 0.0):.1f}分{af_tag}',
                 f'{subj.get("focus_status", "待评估")}{bg_str}',
             ]
             for c in subj.get('candidates', []):
                 sci = f' ({c["scientific"]})' if c.get('scientific') else ''
-                reg_tag = ' ★本地' if c.get('regional_boost') else ''
+                if c.get('regional_source') == 'eBird':
+                    reg_tag = ' ★eBird本地'
+                elif c.get('regional_boost'):
+                    reg_tag = ' ★本地'
+                else:
+                    reg_tag = ''
                 lines.append(f'  • {c["name"]}{sci}  {c["confidence"]:.0%}{reg_tag}')
             self.bird_list.addItem('\n'.join(lines))
 
@@ -1542,7 +1611,7 @@ class Window(QMainWindow):
             self.viewer.redraw_overlays()
             self.update_info()
 
-    def quick_focus_selected(self) -> None:
+    def quick_focus_selected(self, use_camera_af: bool | None = None) -> None:
         """Pure-CV / camera-AF focus evaluation with streaming live results and 0.1% progress."""
         if self.busy or self.analyzing:
             return
@@ -1550,7 +1619,7 @@ class Window(QMainWindow):
         if not targets:
             self.statusBar().showMessage('请先导入或选择照片')
             return
-        use_af = self.use_camera_af
+        use_af = (self.focus_mode == 'camera_af') if use_camera_af is None else bool(use_camera_af)
 
         def work(progress, item_done):
             results: list[Photo] = []
@@ -1607,20 +1676,22 @@ class Window(QMainWindow):
             'visible': '当前视图全部',
         }.get(scope, '选中的')
 
-        result = QMessageBox.question(
-            self,
-            '开始识别与主体焦点分析',
-            f'将分析{scope_desc} {len(targets)} 张照片（识别过程中已完成的将立即展示，可随时浏览与选片）。\n'
-            f'模型/接口：{self.classifier}\n'
-            f'优先使用相机拍摄对焦点：{"已开启" if self.use_camera_af else "已关闭"}\n'
-            f'非鸟类普通照片焦点识别：{"已开启" if self.detect_non_bird else "已关闭"}\n'
-            '首次使用本地大模型会下载权重并构建物种特征缓存；照片仅在本地处理（云端 BirdID 接口除外）。继续？',
-        )
-        if result != QMessageBox.StandardButton.Yes:
+        dialog = AnalyzeConfirmDialog(self, scope_desc, len(targets))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        default_loc = dict(self.location)
-        use_af = self.use_camera_af
+        chosen_loc = dialog.selected_location()
+        chosen_focus_mode = dialog.selected_focus_mode()
+        override_loc = dialog.should_override_photo_location()
+        save_def_loc = dialog.should_save_default_location()
+        save_def_focus = dialog.should_save_default_focus()
+
+        if save_def_loc:
+            self.location = dict(chosen_loc)
+        if save_def_focus:
+            self.set_focus_mode(chosen_focus_mode, persist=False)
+        if save_def_loc or save_def_focus:
+            self.save_preferences()
 
         def work(progress, item_done):
             self.configure_model_cache()
@@ -1649,7 +1720,7 @@ class Window(QMainWindow):
                     detect_non_bird=self.detect_non_bird,
                     use_regional_prior=self.use_regional_prior,
                     multi_bird_policy=self.multi_bird_policy,
-                    use_camera_af=use_af,
+                    focus_mode=chosen_focus_mode,
                     api_config=self.api_config,
                     progress=_init_progress,
                 )
@@ -1675,15 +1746,18 @@ class Window(QMainWindow):
                     )
 
                 try:
-                    if not copy.location or (
+                    if override_loc or not copy.location or (
                         copy.location.get('region', '未指定') == '未指定' and not copy.location.get('place')
                     ):
-                        copy.location = dict(default_loc)
+                        copy.location = dict(chosen_loc)
                     try:
-                        self.engine.analyze(copy, sub_progress=_sub_progress)
+                        self.engine.analyze(copy, sub_progress=_sub_progress, focus_mode=chosen_focus_mode)
                     except TypeError:
-                        # Backward compatibility for custom/mocked engines without sub_progress arg
-                        self.engine.analyze(copy)
+                        try:
+                            self.engine.analyze(copy, sub_progress=_sub_progress)
+                        except TypeError:
+                            # Backward compatibility for custom/mocked engines
+                            self.engine.analyze(copy)
                     results.append(copy)
                     item_done.emit(copy)
                 except Exception as exc:

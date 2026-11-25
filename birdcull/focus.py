@@ -73,6 +73,7 @@ def assess_subject_focus(
     context_image: Image.Image | None = None,
     context_box: tuple[int, int, int, int] | None = None,
     af_point_local: tuple[float, float] | None = None,
+    af_fusion: str = 'camera_af',
 ) -> dict[str, Any]:
     """Evaluate focus precision, local peak sharpness, noise floor, and bokeh contrast.
 
@@ -88,8 +89,10 @@ def assess_subject_focus(
         against the subject for front/back-focus miss detection.
     af_point_local:
         Optional camera shooting AF coordinate ``(ax, ay)`` in ``image`` coordinates.
-        When provided inside the subject, measures 1:1 sharpness directly around the
-        camera's shooting focus point and incorporates it into the focus verdict.
+    af_fusion:
+        ``'linked'`` (smart fusion between AI-detected peak sharpness and camera AF
+        so confirmed locks reinforce each other while AF box lag never penalizes a
+        tack-sharp eye) or ``'camera_af'`` (direct camera AF priority).
     """
     w, h = image.size
     if min(w, h) < 16:
@@ -103,6 +106,7 @@ def assess_subject_focus(
             'focus_status': '主体像素不足，无法评估',
             'focus_point': None,
             'used_camera_af': False,
+            'af_fusion_state': 'insufficient',
         }
 
     # Preserve native 1:1 micro-contrast up to 2400px; for giant close-ups (>2400px),
@@ -181,14 +185,17 @@ def assess_subject_focus(
         patch_scores.sort(key=lambda t: t[0], reverse=True)
         top_k = max(1, int(math.ceil(len(patch_scores) * 0.15)))
         peak_energy = float(np.mean([p[0] for p in patch_scores[:top_k]]))
-        peak_point = [round(patch_scores[0][1], 1), round(patch_scores[0][2], 1)]
+        detected_peak_point = [round(patch_scores[0][1], 1), round(patch_scores[0][2], 1)]
     else:
         peak_energy = body_energy
-        peak_point = [round(w * 0.5, 1), round(h * 0.5, 1)]
+        detected_peak_point = [round(w * 0.5, 1), round(h * 0.5, 1)]
 
-    # Direct camera shooting AF point measurement when available inside the subject
+    peak_point = list(detected_peak_point)
+
+    # Measure sharpness at camera shooting AF point when available inside the subject
     used_camera_af = False
     af_energy = None
+    af_pt_coords = None
     if af_point_local is not None:
         ax_s = float(af_point_local[0]) * scale - 1.0
         ay_s = float(af_point_local[1]) * scale - 1.0
@@ -202,7 +209,39 @@ def assess_subject_focus(
                 # Use upper-half mean in the AF box to evaluate actual edge crispness at AF point
                 af_energy = float(np.mean(np.sort(af_vals)[len(af_vals) // 2 :]))
                 used_camera_af = True
-                peak_point = [round(float(af_point_local[0]), 1), round(float(af_point_local[1]), 1)]
+                af_pt_coords = [round(float(af_point_local[0]), 1), round(float(af_point_local[1]), 1)]
+
+    peak_score = _energy_to_score(peak_energy, ref=2400.0)
+    body_score = _energy_to_score(body_energy, ref=1200.0)
+    af_fusion_state = 'detected_only'
+    if af_energy is not None and af_pt_coords is not None:
+        af_score = _energy_to_score(af_energy, ref=2200.0)
+        if af_fusion == 'linked':
+            if af_energy >= 0.70 * max(peak_energy, 1.0):
+                # Camera AF point and AI-detected subject peak confirm each other!
+                raw_score = 0.45 * af_score + 0.40 * peak_score + 0.15 * body_score
+                eff_peak = max(af_energy, peak_energy)
+                peak_point = af_pt_coords
+                af_fusion_state = 'linked_confirmed'
+            elif peak_energy > af_energy * 1.45:
+                # Subject has a much sharper eye/head plane than lagged AF box -> trust detected eye peak!
+                raw_score = 0.15 * af_score + 0.70 * peak_score + 0.15 * body_score
+                eff_peak = peak_energy
+                peak_point = detected_peak_point
+                af_fusion_state = 'linked_peak_refined'
+            else:
+                raw_score = 0.35 * af_score + 0.50 * peak_score + 0.15 * body_score
+                eff_peak = 0.40 * af_energy + 0.60 * peak_energy
+                peak_point = detected_peak_point
+                af_fusion_state = 'linked_balanced'
+        else:
+            raw_score = 0.55 * af_score + 0.30 * peak_score + 0.15 * body_score
+            eff_peak = af_energy
+            peak_point = af_pt_coords
+            af_fusion_state = 'camera_af_direct'
+    else:
+        raw_score = 0.65 * peak_score + 0.35 * body_score
+        eff_peak = peak_energy
 
     # Background ring sharpness contrast (detect back/front focus miss!)
     bg_contrast = 1.0
@@ -234,24 +273,13 @@ def assess_subject_focus(
                 ring_mask[iy1:iy2, ix1:ix2] = False
                 if int(ring_mask.sum()) >= 64:
                     bg_energy = float(np.percentile(rmap[ring_mask], 85))
-                    ref_energy = af_energy if af_energy is not None else peak_energy
-                    bg_contrast = round((ref_energy + 10.0) / (bg_energy + 10.0), 2)
+                    bg_contrast = round((eff_peak + 10.0) / (bg_energy + 10.0), 2)
             finally:
                 ring_crop.close()
 
     pixels = gray_raw[1:-1, 1:-1][active]
     clipped = float(np.mean((pixels < 5.0) | (pixels > 250.0)))
     exposure = round(max(0.0, 100.0 * (1.0 - clipped)), 1)
-
-    peak_score = _energy_to_score(peak_energy, ref=2400.0)
-    body_score = _energy_to_score(body_energy, ref=1200.0)
-    if af_energy is not None:
-        af_score = _energy_to_score(af_energy, ref=2200.0)
-        raw_score = 0.55 * af_score + 0.30 * peak_score + 0.15 * body_score
-        eff_peak = af_energy
-    else:
-        raw_score = 0.65 * peak_score + 0.35 * body_score
-        eff_peak = peak_energy
 
     focus_miss = bg_energy > 120.0 and bg_contrast < 0.45 and peak_score < 62.0
     if focus_miss:
@@ -279,6 +307,7 @@ def assess_subject_focus(
         'focus_status': status,
         'focus_point': peak_point,
         'used_camera_af': used_camera_af,
+        'af_fusion_state': af_fusion_state,
     }
 
 

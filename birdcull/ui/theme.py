@@ -224,4 +224,56 @@ QMenu::item:selected {
     background: #2e4332;
     color: #e2f8c4;
 }
+QGroupBox {
+    border: 1px solid #2b363d;
+    border-radius: 6px;
+    margin-top: 10px;
+    padding: 12px 10px 8px 10px;
+    font-weight: 600;
+    color: #d6e4eb;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 5px;
+    color: #c9f28e;
+}
+QRadioButton, QCheckBox {
+    spacing: 7px;
+    color: #dfe6ea;
+}
+QRadioButton:disabled, QCheckBox:disabled {
+    color: #6b7880;
+}
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+    border: 1px solid #52646e;
+    background: #171e22;
+}
+QCheckBox::indicator:checked {
+    background: #c2eb88;
+    border-color: #c2eb88;
+}
+QCheckBox::indicator:disabled {
+    border-color: #303b42;
+    background: #14191c;
+}
+QRadioButton::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 8px;
+    border: 1px solid #52646e;
+    background: #171e22;
+}
+QRadioButton::indicator:checked {
+    background: #c2eb88;
+    border: 3px solid #21301b;
+}
+QLineEdit:disabled, QComboBox:disabled {
+    background: #151b1f;
+    border-color: #252f35;
+    color: #67767e;
+}
 '''

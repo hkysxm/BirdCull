@@ -103,12 +103,16 @@ _BIRD_EN_WORDS = {
 
 _NON_BIRD_EN_WORDS = {
     'frog', 'toad', 'bat', 'monkey', 'mouse', 'rat', 'deer', 'fox', 'wolf',
-    'dog', 'cat', 'bear', 'whale', 'dolphin', 'seal', 'snake', 'lizard',
+    'dog', 'cat', 'bear', 'whale', 'dolphin', 'seal', 'snake', 'rattlesnake', 'lizard',
     'turtle', 'fish', 'shark', 'cricket', 'katydid', 'cicada', 'beetle',
     'spider', 'antelope', 'lemur', 'squirrel', 'rabbit', 'hare', 'pika',
     'alligator', 'crocodile', 'salamander', 'newt', 'gibbon', 'macaque',
     'moth', 'butterfly', 'wasp', 'bee', 'mosquito', 'grasshopper', 'locust',
+    'skunk', 'marmoset', 'capuchin', 'armadillo', 'bandicoot', 'weasel',
+    'chipmunk', 'mongoose', 'possum', 'gecko', 'gazelle', 'paca', 'margay',
+    'rousette', 'massasauga',
 }
+_NON_BIRD_ZH_CHARS = set('猴蛇鼠猫鼬蝠貂羚虎狸狳獴鹿鲸鲨蛙龟蛛蚁蜂蛾蝶')
 
 # Common dataset label typos & spelling aliases (e.g. Birds-526 / Kaggle / IOC variants)
 _ALIASES = {
@@ -174,90 +178,27 @@ _CORRECTIONS = {
     'CRESTED WOOD PARTRIDGE': 'Crested Partridge',
 }
 
-# Soft biogeographic genus hints for optional location-aware re-ranking.
-# Never hard-excludes vagrants or migratory species; applies only a gentle logit boost.
-REALM_GENERA: dict[str, set[str]] = {
-    'east_asia': {
-        'Alcedo', 'Aix', 'Anas', 'Ardea', 'Ardeola', 'Butorides', 'Egretta', 'Nycticorax',
-        'Passer', 'Pica', 'Cyanopica', 'Urocissa', 'Garrulus', 'Corvus', 'Parus', 'Sittiparus',
-        'Aegithalos', 'Pycnonotus', 'Hypsipetes', 'Spizixos', 'Zosterops', 'Copsychus',
-        'Phoenicurus', 'Tarsiger', 'Luscinia', 'Turdus', 'Zoothera', 'Motacilla', 'Anthus',
-        'Phylloscopus', 'Acrocephalus', 'Prinia', 'Cisticola', 'Orthotomus', 'Horornis',
-        'Garrulax', 'Pterorhinus', 'Trochalopteron', 'Leiothrix', 'Alcippe', 'Yuhina', 'Paradoxornis',
-        'Sinosuthora', 'Lanius', 'Dicrurus', 'Oriolus', 'Spodiopsar', 'Acridotheres', 'Gracupica',
-        'Sturnus', 'Hirundo', 'Cecropis', 'Delichon', 'Spilopelia', 'Streptopelia', 'Columba',
-        'Treron', 'Cuculus', 'Eudynamys', 'Centropus', 'Upupa', 'Halcyon', 'Ceryle', 'Megaceryle',
-        'Merops', 'Eurystomus', 'Psilopogon', 'Dendrocopos', 'Picus', 'Yungipicus', 'Falco',
-        'Accipiter', 'Milvus', 'Buteo', 'Haliaeetus', 'Pandion', 'Circus', 'Aegypius',
-        'Grus', 'Fulica', 'Gallinula', 'Amaurornis', 'Hydrophasianus', 'Charadrius', 'Vanellus',
-        'Calidris', 'Tringa', 'Actitis', 'Himantopus', 'Recurvirostra', 'Larus', 'Chroicocephalus',
-        'Sterna', 'Chlidonias', 'Phalacrocorax', 'Podiceps', 'Tachybaptus', 'Cygnus', 'Anser',
-        'Tadorna', 'Aythya', 'Mergus', 'Emberiza', 'Fringilla', 'Chloris', 'Carpodacus', 'Eophona',
-        'Lonchura', 'Aethopyga', 'Dicaeum', 'Pericrocotus', 'Rhipidura', 'Terpsiphone',
-        'Ficedula', 'Niltava', 'Cyornis', 'Muscicapa', 'Saxicola', 'Monticola', 'Enicurus',
-        'Myophonus', 'Bubo', 'Otus', 'Glaucidium', 'Strix', 'Asio', 'Phasianus', 'Chrysolophus',
-        'Lophura', 'Tragopan', 'Alectoris', 'Bambusicola', 'Nipponia', 'Platalea', 'Ciconia',
-    },
-    'southeast_asia': {
-        'Alcedo', 'Halcyon', 'Pelargopsis', 'Ceyx', 'Merops', 'Anthracoceros', 'Buceros',
-        'Pycnonotus', 'Alophoixus', 'Iole', 'Aethopyga', 'Cinnyris', 'Arachnothera', 'Dicaeum',
-        'Zosterops', 'Orthotomus', 'Prinia', 'Copsychus', 'Rhipidura', 'Hypothymis', 'Terpsiphone',
-        'Dicrurus', 'Oriolus', 'Acridotheres', 'Gracula', 'Aplonis', 'Pitta', 'Psilopogon',
-        'Treron', 'Ducula', 'Chalcophaps', 'Spilopelia', 'Geopelia', 'Ardea', 'Egretta', 'Ardeola',
-        'Ixobrychus', 'Amaurornis', 'Porphyrio', 'Haliastur', 'Spilornis', 'Nisaetus', 'Loriculus',
-        'Psittacula', 'Lonchura', 'Passer', 'Chloropsis', 'Aegithina', 'Pericrocotus', 'Picus',
-    },
-    'north_america': {
-        'Cardinalis', 'Cyanocitta', 'Aphelocoma', 'Poecile', 'Baeolophus', 'Sitta', 'Thryothorus',
-        'Troglodytes', 'Sialia', 'Turdus', 'Catharus', 'Mimus', 'Dumetella', 'Toxostoma',
-        'Bombycilla', 'Setophaga', 'Geothlypis', 'Vireo', 'Tyrannus', 'Sayornis', 'Empidonax',
-        'Myiarchus', 'Melospiza', 'Zonotrichia', 'Junco', 'Spizella', 'Pipilo', 'Passerculus',
-        'Agelaius', 'Quiscalus', 'Molothrus', 'Icterus', 'Sturnella', 'Haemorhous', 'Spinus',
-        'Piranga', 'Pheucticus', 'Passerina', 'Archilochus', 'Calypte', 'Selasphorus',
-        'Melanerpes', 'Dryobates', 'Colaptes', 'Dryocopus', 'Buteo', 'Accipiter', 'Haliaeetus',
-        'Falco', 'Cathartes', 'Bubo', 'Strix', 'Megascops', 'Anas', 'Branta', 'Aix', 'Ardea',
-        'Egretta', 'Zenaida', 'Corvus', 'Pica', 'Passer', 'Meleagris', 'Callipepla',
-    },
-    'europe': {
-        'Erithacus', 'Turdus', 'Parus', 'Cyanistes', 'Periparus', 'Aegithalos', 'Sylvia',
-        'Curruca', 'Phylloscopus', 'Acrocephalus', 'Regulus', 'Troglodytes', 'Prunella',
-        'Motacilla', 'Anthus', 'Fringilla', 'Carduelis', 'Chloris', 'Linaria', 'Pyrrhula',
-        'Coccothraustes', 'Emberiza', 'Passer', 'Sturnus', 'Pica', 'Garrulus', 'Corvus',
-        'Coloeus', 'Alcedo', 'Picus', 'Dendrocopos', 'Columba', 'Streptopelia', 'Falco',
-        'Accipiter', 'Buteo', 'Milvus', 'Circus', 'Aquila', 'Haliaeetus', 'Strix', 'Tyto',
-        'Athene', 'Asio', 'Anas', 'Anser', 'Cygnus', 'Aythya', 'Podiceps', 'Ardea', 'Egretta',
-        'Ciconia', 'Larus', 'Chroicocephalus', 'Sterna', 'Vanellus', 'Charadrius', 'Tringa',
-        'Hirundo', 'Delichon', 'Apus', 'Phoenicurus', 'Saxicola', 'Oenanthe', 'Muscicapa',
-        'Ficedula', 'Sitta', 'Certhia', 'Lanius', 'Oriolus', 'Upupa', 'Merops', 'Cuculus',
-    },
-    'oceania': {
-        'Cacatua', 'Eolophus', 'Trichoglossus', 'Platycercus', 'Alisterus', 'Melopsittacus',
-        'Nymphicus', 'Dacelo', 'Todiramphus', 'Malurus', 'Acanthiza', 'Sericornis', 'Gerygone',
-        'Pardalotus', 'Acanthorhynchus', 'Phylidonyris', 'Manorina', 'Anthochaera', 'Lichenostomus',
-        'Gymnorhina', 'Cracticus', 'Strepera', 'Rhipidura', 'Grallina', 'Corcorax', 'Pachycephala',
-        'Colluricincla', 'Petroica', 'Eopsaltria', 'Zosterops', 'Hirundo', 'Corvus', 'Ptilonorhynchus',
-        'Menura', 'Dromaius', 'Apteryx', 'Nestor', 'Prosthemadera', 'Anthornis', 'Ocyphaps',
-    },
-    'africa': {
-        'Ploceus', 'Euplectes', 'Quelea', 'Vidua', 'Estrilda', 'Lagonosticta', 'Uraeginthus',
-        'Nectarinia', 'Cinnyris', 'Chalcomitra', 'Lamprotornis', 'Creatophora', 'Buphagus',
-        'Laniarius', 'Malaconotus', 'Tchagra', 'Dryoscopus', 'Batis', 'Pycnonotus', 'Andropadus',
-        'Cisticola', 'Prinia', 'Apalis', 'Camaroptera', 'Cossypha', 'Turdus', 'Merops', 'Coracias',
-        'Halcyon', 'Ceryle', 'Tockus', 'Bucorvus', 'Tauraco', 'Crinifer', 'Agapornis', 'Poicephalus',
-        'Psittacus', 'Struthio', 'Sagittarius', 'Terathopius', 'Polemaetus', 'Gyps', 'Torgos',
-        'Balearica', 'Scopus', 'Balaeniceps', 'Ardea', 'Egretta', 'Alopochen', 'Numida', 'Francolinus',
-    },
-    'south_america': {
-        'Amazona', 'Ara', 'Aratinga', 'Pyrrhura', 'Brotogeris', 'Forpus', 'Ramphastos',
-        'Pteroglossus', 'Aulacorhynchus', 'Amazilia', 'Anthracothorax', 'Chlorostilbon',
-        'Colibri', 'Heliodoxa', 'Phaethornis', 'Thalurania', 'Tangara', 'Thraupis', 'Ramphocelus',
-        'Dacnis', 'Cyanerpes', 'Euphonia', 'Sporophila', 'Saltator', 'Sicalis', 'Zonotrichia',
-        'Tyrannus', 'Pitangus', 'Myiozetetes', 'Elaenia', 'Todirostrum', 'Pyrocephalus',
-        'Furnarius', 'Synallaxis', 'Dendrocolaptes', 'Thamnophilus', 'Myrmotherula', 'Pipra',
-        'Cotinga', 'Rupicola', 'Trogon', 'Pharomachrus', 'Momotus', 'Galbula', 'Bucco',
-        'Cacicus', 'Psarocolius', 'Icterus', 'Turdus', 'Mimus', 'Troglodytes', 'Harpia',
-        'Caracara', 'Vultur', 'Sarcoramphus', 'Jabiru', 'Anhima', 'Tinamus', 'Penelope', 'Crax',
-    },
+# Mapping from location.py realm names to compact codes stored in data/species_ranges.json
+_REALM_NAME_TO_CODE: dict[str, str] = {
+    'east_asia': 'ea',
+    'southeast_asia': 'sea',
+    'south_asia': 'sa',
+    'europe': 'eu',
+    'africa': 'af',
+    'north_america': 'na',
+    'south_america': 'sam',
+    'oceania': 'oc',
+    'antarctica': 'an',
+    # Also accept compact codes directly
+    'ea': 'ea',
+    'sea': 'sea',
+    'sa': 'sa',
+    'eu': 'eu',
+    'af': 'af',
+    'na': 'na',
+    'sam': 'sam',
+    'oc': 'oc',
+    'an': 'an',
 }
 
 
@@ -287,8 +228,33 @@ def taxonomy() -> list[dict[str, Any]]:
 
 
 @lru_cache(maxsize=1)
+def species_ranges() -> dict[str, frozenset[str]]:
+    """Species-level biogeographic realm lookup derived from IOC World Bird List v15.2.
+
+    Unlike coarse genus-level lists (which falsely mark North American *Anas diazi*
+    or Hawaiian *Anas wyvilliana* as local to East Asia simply because *Anas* is a
+    cosmopolitan genus), this table resolves geographic range per exact species.
+    """
+    path = Path(__file__).parent / 'data' / 'species_ranges.json'
+    if not path.is_file():
+        return {}
+    raw = json.loads(path.read_text('utf-8'))
+    return {
+        str(sci).casefold(): frozenset(c.strip() for c in str(codes).split(',') if c.strip())
+        for sci, codes in raw.items()
+    }
+
+
+def species_realms(scientific: str) -> frozenset[str]:
+    """Return the set of compact biogeographic realm codes for ``scientific``."""
+    if not scientific:
+        return frozenset()
+    return species_ranges().get(scientific.strip().casefold(), frozenset())
+
+
+@lru_cache(maxsize=1)
 def bird_taxonomy() -> list[dict[str, Any]]:
-    """Return the complete cleaned Aves species list (~11,170 species).
+    """Return the complete cleaned Aves species list (~11,150 species).
 
     Recovers valid bird species missing ``class == 'Aves'`` in OpenFauna while
     excluding all non-bird taxa and AudioSet sound classes.
@@ -314,7 +280,7 @@ def bird_taxonomy() -> list[dict[str, Any]]:
         elif cls == '' and _BINOMIAL_RE.match(sci) and not sci.startswith('Human '):
             genus = sci.split()[0]
             words = set(re.findall(r'[a-z]+', en.lower()))
-            has_non_bird = bool(words & _NON_BIRD_EN_WORDS)
+            has_non_bird = bool(words & _NON_BIRD_EN_WORDS) or any(c in _NON_BIRD_ZH_CHARS for c in zh)
             if not has_non_bird:
                 if (
                     genus in aves_genera
@@ -402,8 +368,8 @@ def bilingual(label: str) -> dict[str, str]:
 
 
 def is_species_in_realm(scientific: str, realm: str) -> bool:
-    """Return True if the species' genus is common in the given biogeographic realm."""
-    if not realm or realm not in REALM_GENERA:
+    """Return True iff the exact species occurs in ``realm`` (IOC v15.2 species-level range)."""
+    code = _REALM_NAME_TO_CODE.get((realm or '').strip().lower(), '')
+    if not code or not scientific:
         return False
-    genus = scientific.split()[0] if scientific else ''
-    return genus in REALM_GENERA[realm]
+    return code in species_realms(scientific)
