@@ -78,16 +78,85 @@ def _write_location_json(config_file: Path, key: str, directory: str | Path) -> 
     return target
 
 
-def resolve_env_dir(cli_env_dir: str | Path | None = None) -> Path:
-    """Resolve dependency installation directory with precedence: CLI > env var > config > default."""
+def resolve_install_root(cli_install_root: str | Path | None = None) -> Path | None:
+    raw = cli_install_root or os.environ.get('BIRDCULL_INSTALL_ROOT')
+    if not raw:
+        return None
+    text = str(raw).strip().strip('"').strip("'")
+    if not text:
+        return None
+    # Convenience: allow single Windows drive letter like "D" or "D:" -> "D:\BirdCullData"
+    if len(text) in (1, 2) and text[0].isalpha() and (len(text) == 1 or text[1] == ':'):
+        text = f'{text[0].upper()}:\\BirdCullData'
+    return Path(text).expanduser().resolve()
+
+
+def resolve_env_dir(
+    cli_env_dir: str | Path | None = None,
+    cli_install_root: str | Path | None = None,
+) -> Path:
+    """Resolve dependency installation directory: CLI --env-dir > BIRDCULL_ENV_DIR > install-root/venv > config > default."""
     if cli_env_dir:
         return Path(cli_env_dir).expanduser().resolve()
     env_var = os.environ.get('BIRDCULL_ENV_DIR')
     if env_var:
         return Path(env_var).expanduser().resolve()
+    install_root = resolve_install_root(cli_install_root)
+    if install_root is not None:
+        return (install_root / 'venv').resolve()
     # Qt on macOS can classify plugins beneath a dot-directory as hidden.
     default_env = ROOT / ('venv-macos' if sys.platform == 'darwin' else '.venv')
     return _read_location_json(runtime_config_file(), 'runtime_directory', default_env)
+
+
+def resolve_cache_dir(
+    cli_cache_dir: str | Path | None = None,
+    cli_install_root: str | Path | None = None,
+) -> Path | None:
+    """Resolve explicit custom cache directory from CLI, env var, or install-root/cache."""
+    if cli_cache_dir:
+        return Path(cli_cache_dir).expanduser().resolve()
+    env_var = os.environ.get('BIRDCULL_CACHE_DIR')
+    if env_var:
+        return Path(env_var).expanduser().resolve()
+    install_root = resolve_install_root(cli_install_root)
+    if install_root is not None:
+        return (install_root / 'cache').resolve()
+    return None
+
+
+@contextmanager
+def _pip_staging_env(env: Path):
+    """Redirect pip wheel downloads and temp unpacking onto the SAME drive as ``env``.
+
+    Prevents large wheels (e.g. PyTorch CUDA 2.8 GB -> ~7 GB unpacked) from filling up
+    the system C: drive's ``%TEMP%`` or ``%LOCALAPPDATA%\\pip\\cache`` when the user
+    installs BirdCull onto another drive such as D: or E:.
+    """
+    staging_parent = env.parent
+    tmp_dir = staging_parent / '.birdcull-tmp'
+    pip_cache_dir = staging_parent / '.birdcull-pip-cache'
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    pip_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    child_env = os.environ.copy()
+    child_env['TMP'] = str(tmp_dir)
+    child_env['TEMP'] = str(tmp_dir)
+    child_env['TMPDIR'] = str(tmp_dir)
+    # Keep user-explicit PIP_CACHE_DIR only if explicitly overridden; otherwise stay on target drive
+    owns_cache = not bool(os.environ.get('PIP_CACHE_DIR'))
+    if owns_cache:
+        child_env['PIP_CACHE_DIR'] = str(pip_cache_dir)
+
+    succeeded = False
+    try:
+        yield child_env
+        succeeded = True
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Clean up wheel archive cache once installation succeeds so we don't waste 3-4 GB
+        if succeeded and owns_cache:
+            shutil.rmtree(pip_cache_dir, ignore_errors=True)
 
 
 def requires_arm64() -> bool:
@@ -449,10 +518,12 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
             return
         # Fast path: only BirdCull source files changed — update package without touching PyTorch!
         print('Updating BirdCull package code (reusing installed AI/CUDA dependencies)...', flush=True)
-        subprocess.run(
-            [str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', str(ROOT)],
-            check=True,
-        )
+        with _pip_staging_env(env) as pip_env:
+            subprocess.run(
+                [str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', str(ROOT)],
+                env=pip_env,
+                check=True,
+            )
         current['code_fingerprint'] = code_fp
         _write_install_stamp(stamp, current)
         print('BirdCull package updated (' + selected + ').', flush=True)
@@ -468,10 +539,12 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
         print('All required components already installed; installing BirdCull package only (no re-download).', flush=True)
         pip_ok = subprocess.run([str(python), '-m', 'pip', '--version'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
         if pip_ok:
-            subprocess.run(
-                [str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', str(ROOT)],
-                check=True,
-            )
+            with _pip_staging_env(env) as pip_env:
+                subprocess.run(
+                    [str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', str(ROOT)],
+                    env=pip_env,
+                    check=True,
+                )
         else:
             # Offline fallback when pip itself isn't present: register ROOT via a .pth file
             sp_probe = subprocess.run(
@@ -496,39 +569,41 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
 
     pip = [str(python), '-m', 'pip']
     pip_check = subprocess.run(pip + ['--version'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if pip_check.returncode != 0:
-        subprocess.run([str(python), '-m', 'ensurepip', '--upgrade'], check=True)
-    subprocess.run(pip + ['install', '--upgrade', 'pip', 'setuptools', 'wheel'], check=True)
+    with _pip_staging_env(env) as pip_env:
+        if pip_check.returncode != 0:
+            subprocess.run([str(python), '-m', 'ensurepip', '--upgrade'], env=pip_env, check=True)
+        subprocess.run(pip + ['install', '--upgrade', 'pip', 'setuptools', 'wheel'], env=pip_env, check=True)
 
-    channel = cuda_channel_for_accelerator(selected)
-    reuse_torch = bool(
-        comp is not None
-        and comp['torch_ok']
-        and 'torch' in comp['present']
-        and 'torchvision' in comp['present']
-    )
-    if channel is not None and not reuse_torch:
-        print('Installing PyTorch from official ' + channel + ' wheel index...', flush=True)
-        subprocess.run(
-            pip
-            + [
-                'install',
-                '--upgrade',
-                '--force-reinstall',
-                'torch',
-                'torchvision',
-                '--index-url',
-                'https://download.pytorch.org/whl/' + channel,
-            ],
-            check=True,
+        channel = cuda_channel_for_accelerator(selected)
+        reuse_torch = bool(
+            comp is not None
+            and comp['torch_ok']
+            and 'torch' in comp['present']
+            and 'torchvision' in comp['present']
         )
-    elif reuse_torch:
-        print(f'Reusing existing PyTorch/torchvision matching {selected} ({comp["device"]}); skipping download.', flush=True)
+        if channel is not None and not reuse_torch:
+            print('Installing PyTorch from official ' + channel + ' wheel index...', flush=True)
+            subprocess.run(
+                pip
+                + [
+                    'install',
+                    '--upgrade',
+                    '--force-reinstall',
+                    'torch',
+                    'torchvision',
+                    '--index-url',
+                    'https://download.pytorch.org/whl/' + channel,
+                ],
+                env=pip_env,
+                check=True,
+            )
+        elif reuse_torch:
+            print(f'Reusing existing PyTorch/torchvision matching {selected} ({comp["device"]}); skipping download.', flush=True)
 
-    # With --system-site-packages, pip automatically skips any already-satisfied system components.
-    target = str(ROOT) if base_only else str(ROOT) + '[ai]'
-    subprocess.run(pip + ['install', target], check=True)
-    subprocess.run(pip + ['check'], check=True)
+        # With --system-site-packages, pip automatically skips any already-satisfied system components.
+        target = str(ROOT) if base_only else str(ROOT) + '[ai]'
+        subprocess.run(pip + ['install', target], env=pip_env, check=True)
+        subprocess.run(pip + ['check'], env=pip_env, check=True)
     subprocess.run([str(python), '-c', imports], check=True)
 
     device = 'not installed'
@@ -568,9 +643,10 @@ def prepare_environment(
     accelerator: str = 'auto',
     env_dir: str | Path | None = None,
     isolate: bool = False,
+    install_root: str | Path | None = None,
 ) -> Path:
-    env = resolve_env_dir(env_dir)
-    if env_dir is not None:
+    env = resolve_env_dir(env_dir, cli_install_root=install_root)
+    if env_dir is not None or install_root is not None or os.environ.get('BIRDCULL_INSTALL_ROOT'):
         _write_location_json(runtime_config_file(), 'runtime_directory', env)
     python = env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
     use_system_sp = not (isolate or os.environ.get('BIRDCULL_ISOLATED') == '1')
@@ -622,6 +698,7 @@ def main() -> int:
         parser.add_argument('--base-only', action='store_true', help='Skip AI dependencies')
         parser.add_argument('--install-only', action='store_true', help='Install/check without opening a window')
         parser.add_argument('--accelerator', choices=['auto', 'cpu', 'cuda'], default='auto')
+        parser.add_argument('--install-root', default=None, help='Unified custom directory for dependencies, cache, and temp files')
         parser.add_argument('--env-dir', default=None, help='Custom dependency installation directory (pre/post-install)')
         parser.add_argument('--cache-dir', default=None, help='Custom software cache directory (pre/post-install)')
         parser.add_argument('--move-env', default=None, help='Safely relocate installed dependency environment to a new directory')
@@ -634,11 +711,12 @@ def main() -> int:
             _cli_move_env(args.move_env)
         if args.move_cache:
             _cli_move_cache(args.move_cache)
-        if (args.move_env or args.move_cache) and args.install_only and not args.env_dir:
+        if (args.move_env or args.move_cache) and args.install_only and not (args.env_dir or args.install_root):
             return 0
 
-        if args.cache_dir:
-            saved_cache = _write_location_json(cache_config_file(), 'cache_directory', args.cache_dir)
+        chosen_cache = resolve_cache_dir(args.cache_dir, args.install_root)
+        if chosen_cache is not None:
+            saved_cache = _write_location_json(cache_config_file(), 'cache_directory', chosen_cache)
             os.environ['BIRDCULL_CACHE_DIR'] = str(saved_cache)
 
         python = prepare_environment(
@@ -646,13 +724,14 @@ def main() -> int:
             args.accelerator,
             env_dir=args.env_dir,
             isolate=args.isolated,
+            install_root=args.install_root,
         )
         if args.install_only:
             return 0
 
         cmd = [str(python), '-m', 'birdcull']
-        if args.cache_dir:
-            cmd += ['--cache-dir', str(Path(args.cache_dir).expanduser().resolve())]
+        if chosen_cache is not None:
+            cmd += ['--cache-dir', str(chosen_cache)]
         cmd += args.photos
         return subprocess.call(cmd)
     except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as exc:

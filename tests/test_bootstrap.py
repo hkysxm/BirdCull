@@ -266,3 +266,86 @@ def test_relocate_runtime_migrates_venv_rewrites_pth_and_preserves_backup(tmp_pa
     with pytest.raises(ValueError):
         relocate_runtime(dst_env, populated, migrate=True)
 
+
+def test_install_root_and_off_system_drive_pip_staging_cleanup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    # 1. BIRDCULL_INSTALL_ROOT resolves both venv and cache under the chosen root
+    custom_root = tmp_path / 'D_Drive' / 'BirdCullData'
+    monkeypatch.delenv('BIRDCULL_ENV_DIR', raising=False)
+    monkeypatch.delenv('BIRDCULL_CACHE_DIR', raising=False)
+    monkeypatch.setenv('BIRDCULL_INSTALL_ROOT', str(custom_root))
+    assert bootstrap.resolve_env_dir() == (custom_root / 'venv').resolve()
+    assert bootstrap.resolve_cache_dir() == (custom_root / 'cache').resolve()
+
+    # Explicit --env-dir / --cache-dir override install_root
+    override_env = tmp_path / 'explicit-env'
+    override_cache = tmp_path / 'explicit-cache'
+    assert bootstrap.resolve_env_dir(cli_env_dir=override_env) == override_env.resolve()
+    assert bootstrap.resolve_cache_dir(cli_cache_dir=override_cache) == override_cache.resolve()
+
+    # 2. install_dependencies redirects TMP/TEMP/TMPDIR & PIP_CACHE_DIR onto env.parent and cleans up on success!
+    (tmp_path / 'pyproject.toml').write_text('requirements')
+    (tmp_path / 'bootstrap.py').write_text('bootstrap')
+    pkg = tmp_path / 'birdcull'
+    pkg.mkdir()
+    (pkg / '__init__.py').write_text('__version__ = "2.2.0"')
+    env = custom_root / 'venv'
+    env.mkdir(parents=True)
+    monkeypatch.setattr(bootstrap, 'ROOT', tmp_path)
+    monkeypatch.delenv('PIP_CACHE_DIR', raising=False)
+
+    seen_pip_envs = []
+
+    def fake_run(args, **kwargs):
+        if 'pip' in args and 'install' in args:
+            seen_pip_envs.append(dict(kwargs.get('env') or {}))
+            # Verify staging directories exist on env.parent while pip runs
+            assert (env.parent / '.birdcull-tmp').is_dir()
+            assert (env.parent / '.birdcull-pip-cache').is_dir()
+        return SimpleNamespace(returncode=0, stdout='cpu')
+
+    monkeypatch.setattr(bootstrap.subprocess, 'run', fake_run)
+    bootstrap.install_dependencies('python', env, False, 'cpu')
+
+    assert seen_pip_envs, 'Expected pip install to receive custom staging env'
+    for e in seen_pip_envs:
+        assert Path(e['TEMP']) == env.parent / '.birdcull-tmp'
+        assert Path(e['TMP']) == env.parent / '.birdcull-tmp'
+        assert Path(e['TMPDIR']) == env.parent / '.birdcull-tmp'
+        assert Path(e['PIP_CACHE_DIR']) == env.parent / '.birdcull-pip-cache'
+
+    # Both temp and wheel cache cleaned up after successful install (zero wasted GB!)
+    assert not (env.parent / '.birdcull-tmp').exists()
+    assert not (env.parent / '.birdcull-pip-cache').exists()
+
+
+def test_launcher_scripts_encoding_and_custom_install_vars():
+    repo = Path(__file__).parents[1]
+    win_cmd = repo / '启动-Windows.cmd'
+    win_ps1 = repo / 'windows-bootstrap.ps1'
+    mac_cmd = repo / '启动-macOS.command'
+
+    # Windows .cmd MUST NOT have UTF-8 BOM (cmd.exe chokes on BOM), and MUST expose custom path variables
+    cmd_bytes = win_cmd.read_bytes()
+    assert not cmd_bytes.startswith(b'\xef\xbb\xbf')
+    cmd_text = cmd_bytes.decode('utf-8')
+    assert 'BIRDCULL_INSTALL_ROOT' in cmd_text
+    assert 'BIRDCULL_ENV_DIR' in cmd_text
+    assert 'BIRDCULL_CACHE_DIR' in cmd_text
+
+    # Windows PowerShell 5.1 script with Chinese text MUST have UTF-8 BOM so any Windows locale parses it cleanly
+    ps1_bytes = win_ps1.read_bytes()
+    assert ps1_bytes.startswith(b'\xef\xbb\xbf')
+    ps1_text = ps1_bytes.decode('utf-8-sig')
+    assert '[string]$InstallRoot' in ps1_text
+    assert '[switch]$ChooseDir' in ps1_text
+    assert 'Select-InstallRootInteractive' in ps1_text
+    assert 'Write-JsonNoBom' in ps1_text
+
+    # macOS launcher must expose BIRDCULL_INSTALL_ROOT and use LF line endings
+    mac_bytes = mac_cmd.read_bytes()
+    assert b'\r\n' not in mac_bytes
+    assert 'BIRDCULL_INSTALL_ROOT' in mac_bytes.decode('utf-8')
+
+

@@ -1,5 +1,16 @@
 #!/bin/zsh
 cd "$(dirname "$0")" || exit 1
+
+# ============================================================================
+# BirdCull 自定义依赖与模型缓存安装位置（系统盘空间不足时，可直接填写外接 SSD 等路径）
+# 示例：BIRDCULL_INSTALL_ROOT="/Volumes/SSD/BirdCullData"
+# 留空则使用已保存的配置或默认目录；可传 --install-root / --env-dir / --cache-dir 覆盖
+# ============================================================================
+: "${BIRDCULL_INSTALL_ROOT:=}"
+: "${BIRDCULL_ENV_DIR:=}"
+: "${BIRDCULL_CACHE_DIR:=}"
+export BIRDCULL_INSTALL_ROOT BIRDCULL_ENV_DIR BIRDCULL_CACHE_DIR
+
 # Finder does not inherit the terminal's Homebrew or Conda PATH.
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/miniforge3/bin:$HOME/miniconda3/bin:$HOME/anaconda3/bin:$PATH"
 python_cmd=""
@@ -29,7 +40,17 @@ if [[ -z "$python_cmd" ]]; then
   echo "Please install native arm64 Python 3.12 for macOS from https://www.python.org/downloads/ (or: brew install python@3.12)." | tee "$log_file"
   result=1
 else
-  "$python_cmd" bootstrap.py "$@" 2>&1 | tee "$log_file"
+  extra_args=()
+  if [[ -n "$BIRDCULL_INSTALL_ROOT" ]]; then
+    extra_args+=(--install-root "$BIRDCULL_INSTALL_ROOT")
+  fi
+  if [[ -n "$BIRDCULL_ENV_DIR" ]]; then
+    extra_args+=(--env-dir "$BIRDCULL_ENV_DIR")
+  fi
+  if [[ -n "$BIRDCULL_CACHE_DIR" ]]; then
+    extra_args+=(--cache-dir "$BIRDCULL_CACHE_DIR")
+  fi
+  "$python_cmd" bootstrap.py "${extra_args[@]}" "$@" 2>&1 | tee "$log_file"
   result=${pipestatus[1]}
 fi
 if (( result != 0 )); then

@@ -9,18 +9,27 @@ Windows 优先、兼顾 Apple Silicon macOS 的本地 RAW 选片桌面工具。�
 - 默认通过 `--system-site-packages` 继承并直接复用系统已安装的组件；若系统已安装匹配当前显卡的 PyTorch/CUDA 或全部依赖，会直接跳过重复下载。
 - 若系统 `PATH` 已安装 `exiftool`，读取相机拍摄对焦点时也会自动直接调用，扩展至佳能/尼康等全品牌。
 
-### 2. 安装前后自由指定/移动「依赖位置」与「缓存位置」
-- **安装前指定（Windows PowerShell / CMD）**：
+### 2. 安装前后自由指定/移动「依赖位置」与「缓存位置」（彻底避开 C 盘）
+- **方式一（最简单 · 首次双击自动选盘）**：直接双击 `启动-Windows.cmd`，首次安装会自动检测本机 C/D/E 各磁盘剩余空间、优先推荐非 C 盘目录（如 `D:\BirdCullData`），支持**直接回车确认**、**输入盘符（如 `D`）**、**输入完整路径**或**输入 `B` 弹出图形化文件夹选择框**。选定后，Python 3.12、AI 依赖虚拟环境（`venv`）、模型缓存（`cache`）及 `pip` 下载解压临时目录（`.birdcull-tmp`）**全部放在所选磁盘**，几乎不占用 C 盘空间（后续启动自动记忆，不再重复询问；随时可运行 `.\启动-Windows.cmd -ChooseDir` 重选）。
+- **方式二（直接编辑启动脚本）**：用记事本打开 `启动-Windows.cmd`（或 `启动-macOS.command`），在文件顶部填写一行即可：
+```bat
+set "BIRDCULL_INSTALL_ROOT=D:\BirdCullData"
+```
+- **方式三（命令行参数 / 环境变量）**：
 ```powershell
+# Windows PowerShell / CMD：统一指定根目录，或分别指定 EnvDir / CacheDir
+.\启动-Windows.cmd -InstallRoot "D:\BirdCullData"
 .\启动-Windows.cmd -EnvDir "D:\BirdCull\env" -CacheDir "D:\BirdCull\cache"
+.\启动-Windows.cmd -ChooseDir
 .\启动-Windows.cmd -InstallOnly
 .\启动-Windows.cmd -Accelerator cpu
 .\启动-Windows.cmd -BaseOnly
 ```
-- **安装前指定（macOS / Linux / Python）**：
 ```bash
+# macOS / Linux / Python
+./启动-macOS.command --install-root "/Volumes/SSD/BirdCullData"
 ./启动-macOS.command --env-dir "/Volumes/SSD/BirdCull/env" --cache-dir "/Volumes/SSD/BirdCull/cache"
-# 或通过环境变量：BIRDCULL_ENV_DIR / BIRDCULL_CACHE_DIR
+# 或通过环境变量：BIRDCULL_INSTALL_ROOT / BIRDCULL_ENV_DIR / BIRDCULL_CACHE_DIR
 ```
 - **安装后安全迁移**：
   - 图形界面：打开 **设置 → 依赖与缓存路径**，可分别选择新目录并安全迁移 **Python 依赖安装位置** 或 **软件缓存目录**（均保留旧目录作备份，原 RAW 照片绝不移动）。
