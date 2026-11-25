@@ -4,26 +4,32 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+
+def _fmt_path(path: str | Path, plat: str) -> str:
+    raw = str(path)
+    if plat == 'win32':
+        return raw.replace('/', '\\')
+    return raw.replace('\\', '/')
 
 
 def build_reveal_command(path: str | Path, platform_name: str | None = None) -> list[str]:
     """Build the OS command to reveal and highlight ``path`` in the system file manager."""
     plat = platform_name or sys.platform
-    target = Path(path)
+    formatted = _fmt_path(path, plat)
     if plat == 'win32':
         # Windows Explorer requires `/select,<path>` with backslashes as a single argument
-        norm = str(target).replace('/', '\\')
-        return ['explorer.exe', f'/select,{norm}']
+        return ['explorer.exe', f'/select,{formatted}']
     if plat == 'darwin':
-        return ['open', '-R', str(target)]
-    return ['xdg-open', str(target.parent)]
+        return ['open', '-R', formatted]
+    return ['xdg-open', str(PurePosixPath(formatted).parent)]
 
 
 def build_open_default_command(path: str | Path, platform_name: str | None = None) -> list[str]:
     """Build the OS command to open ``path`` in the system default application."""
     plat = platform_name or sys.platform
-    target = str(Path(path))
+    target = _fmt_path(path, plat)
     if plat == 'win32':
         return ['cmd', '/c', 'start', '', target]
     if plat == 'darwin':
@@ -38,20 +44,20 @@ def build_open_with_command(
 ) -> list[str]:
     """Build the OS command to launch the 'Open With...' picker or a chosen application."""
     plat = platform_name or sys.platform
-    target = Path(path)
+    target = _fmt_path(path, plat)
+    app = _fmt_path(app_path, plat) if app_path else ''
     if plat == 'win32':
-        norm = str(target).replace('/', '\\')
-        if app_path:
-            return [str(app_path), norm]
+        if app:
+            return [app, target]
         # Native Windows "Open With" system dialog (Lightroom, Photoshop, FastRawViewer, etc.)
-        return ['rundll32.exe', 'shell32.dll,OpenAs_RunDLL', norm]
+        return ['rundll32.exe', 'shell32.dll,OpenAs_RunDLL', target]
     if plat == 'darwin':
-        if app_path:
-            return ['open', '-a', str(app_path), str(target)]
-        return ['open', str(target)]
-    if app_path:
-        return [str(app_path), str(target)]
-    return ['xdg-open', str(target)]
+        if app:
+            return ['open', '-a', app, target]
+        return ['open', target]
+    if app:
+        return [app, target]
+    return ['xdg-open', target]
 
 
 def reveal_in_file_manager(path: str | Path, runner=None) -> list[str]:
