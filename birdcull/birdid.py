@@ -14,9 +14,10 @@ from typing import Any, Callable
 
 from PIL import Image
 
+from .bioclip import rerank_zeroshot_from_cache
 from .ebird import fetch_ebird_local_species
 from .focus import aggregate_subject_scores, assess_subject_focus, detect_salient_subject_region
-from .location import location_to_dongniao_area, location_to_realm, location_to_species_realm
+from .location import location_to_dongniao_area, location_to_realm, location_to_species_realm, normalize_location
 from .models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo, model_spec
 from .raw_io import read_image
 from .taxonomy import bilingual, is_species_in_realm
@@ -577,6 +578,86 @@ def _rerank_supervised_candidates(
     return top
 
 
+def rerank_photo_for_location(
+    photo: Photo,
+    location: dict[str, Any] | None,
+    use_regional_prior: bool = True,
+    local_species: set[str] | None = None,
+    top_k: int = 3,
+) -> dict[str, int]:
+    """Update ``photo.location`` and instantaneously re-rank already-recognized birds without running AI models.
+
+    - Birds with ``raw_logits_cache`` (BioCLIP) or ``raw_candidates`` (supervised) are re-ranked
+      with full regional prior math in < 1 ms on CPU.
+    - Legacy/API birds that only have top-3 ``candidates`` have their ``regional_boost`` /
+      ``regional_source`` tags refreshed immediately so stale local badges never remain.
+    """
+    norm_loc = normalize_location(location)
+    photo.location = dict(location) if isinstance(location, dict) else norm_loc
+    realm = location_to_species_realm(norm_loc)
+    local_cf = {s.casefold() for s in local_species} if local_species else None
+
+    reranked = 0
+    legacy_updated = 0
+    for subj in photo.birds:
+        if not isinstance(subj, dict) or subj.get('category', 'bird') != 'bird':
+            continue
+        raw_logits = subj.get('raw_logits_cache')
+        if isinstance(raw_logits, dict) and raw_logits.get('entries'):
+            new_cands = rerank_zeroshot_from_cache(
+                raw_logits,
+                realm=realm,
+                use_regional_prior=use_regional_prior,
+                local_species=local_cf,
+                top_k=top_k,
+            )
+            if new_cands:
+                subj['candidates'] = new_cands
+                subj['species'] = _decide_species_label(new_cands)
+                reranked += 1
+                continue
+
+        raw_sup = subj.get('raw_candidates')
+        if isinstance(raw_sup, list) and raw_sup:
+            # Reset regional flags cleanly before re-ranking
+            clean_sup = [
+                {**c, 'regional_boost': False, 'regional_source': ''}
+                for c in raw_sup
+                if isinstance(c, dict)
+            ]
+            new_cands = _rerank_supervised_candidates(
+                clean_sup,
+                norm_loc,
+                use_regional_prior=use_regional_prior,
+                local_species=local_cf,
+                top_k=top_k,
+            )
+            if new_cands:
+                subj['candidates'] = new_cands
+                subj['species'] = _decide_species_label(new_cands)
+                reranked += 1
+                continue
+
+        cands = subj.get('candidates')
+        if isinstance(cands, list) and cands:
+            source = 'eBird' if (use_regional_prior and local_cf) else ('IOC' if (use_regional_prior and realm) else '')
+            for c in cands:
+                if not isinstance(c, dict):
+                    continue
+                sci = str(c.get('scientific') or '').strip()
+                if use_regional_prior and local_cf:
+                    is_local = sci.casefold() in local_cf
+                elif use_regional_prior and realm:
+                    is_local = is_species_in_realm(sci, realm)
+                else:
+                    is_local = False
+                c['regional_boost'] = bool(is_local)
+                c['regional_source'] = source if is_local else ''
+            legacy_updated += 1
+
+    return {'reranked': reranked, 'legacy_updated': legacy_updated}
+
+
 def _prepare_classifier_crop(
     full: Image.Image,
     bounds: tuple[int, int, int, int],
@@ -675,6 +756,7 @@ class BirdAnalysisEngine:
         use_camera_af: bool | None = None,
         api_config: dict[str, Any] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
+        load_classifier: bool = True,
     ):
         import torch
         from ultralytics import YOLO
@@ -696,16 +778,38 @@ class BirdAnalysisEngine:
         self.classifier_model = None
         self._ebird_mem_cache: dict[str, set[str] | None] = {}
 
+        self.classifier_id = classifier
         kind, reference = model_spec(classifier)
         self.classifier_kind = kind
-        cache_dir = Path(cache) if cache else (Path.home() / '.cache' / 'birdcull' / 'bioclip')
-        self.cache_root = cache_dir.parent
+        self.classifier_reference = reference
+        self.cache_dir = Path(cache) if cache else (Path.home() / '.cache' / 'birdcull' / 'bioclip')
+        self.cache_root = self.cache_dir.parent
+        self.classifier_loaded = False
+
+        if load_classifier:
+            self.ensure_classifier_loaded(progress=progress)
+
+        self.class_names = {int(k): str(v) for k, v in self.detector.names.items()}
+        self.bird_classes = [k for k, v in self.class_names.items() if v.lower() == 'bird']
+        if not self.bird_classes:
+            raise ValueError('检测模型需要包含名为 bird 的类别')
+
+    def ensure_classifier_loaded(
+        self,
+        progress: Callable[[int, int, str], None] | None = None,
+    ) -> None:
+        """Load the configured species classifier once (in-place upgrade from focus-only mode)."""
+        if self.classifier_loaded:
+            return
+        kind = self.classifier_kind
+        reference = self.classifier_reference
+        cache_dir = self.cache_dir
 
         if kind == 'openclip':
             from .bioclip import BioCLIPClassifier
 
             self.bioclip = BioCLIPClassifier(
-                self.device, cache_dir, model_id=classifier, progress=progress
+                self.device, cache_dir, model_id=self.classifier_id, progress=progress
             )
         elif kind == 'timm':
             self.timm_model = TimmClassifier(self.device, reference)
@@ -735,11 +839,7 @@ class BirdAnalysisEngine:
                 .to(self.device)
                 .eval()
             )
-
-        self.class_names = {int(k): str(v) for k, v in self.detector.names.items()}
-        self.bird_classes = [k for k, v in self.class_names.items() if v.lower() == 'bird']
-        if not self.bird_classes:
-            raise ValueError('检测模型需要包含名为 bird 的类别')
+        self.classifier_loaded = True
 
     def update_options(
         self,
@@ -878,27 +978,46 @@ class BirdAnalysisEngine:
 
         return filter_boxes(boxes, image.size, self.min_area)
 
-    def classify(self, crop: Image.Image, location: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    def classify_with_cache(
+        self,
+        crop: Image.Image,
+        location: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]] | None]:
+        """Classify a bird crop and also return compact location-independent visual scores for future reranking."""
+        if not getattr(self, 'classifier_loaded', True) and hasattr(self, 'ensure_classifier_loaded'):
+            self.ensure_classifier_loaded()
         local_species = self._resolve_ebird_species(location)
         if self.bioclip is not None:
             realm = location_to_species_realm(location)
-            return self.bioclip.classify(
+            if hasattr(self.bioclip, 'classify_with_cache'):
+                cands, raw_cache = self.bioclip.classify_with_cache(
+                    crop,
+                    realm=realm,
+                    use_regional_prior=self.use_regional_prior,
+                    local_species=local_species,
+                )
+                return cands, raw_cache, None
+            cands = self.bioclip.classify(
                 crop,
                 realm=realm,
                 use_regional_prior=self.use_regional_prior,
                 local_species=local_species,
             )
+            return cands, None, None
         if self.timm_model is not None:
-            raw = self.timm_model.classify(crop, top_k=8)
-            return _rerank_supervised_candidates(raw, location, self.use_regional_prior, local_species=local_species, top_k=3)
+            raw = self.timm_model.classify(crop, top_k=16)
+            cands = _rerank_supervised_candidates(
+                raw, location, self.use_regional_prior, local_species=local_species, top_k=3
+            )
+            return cands, None, raw
         if self.api_provider is not None:
-            return self.api_provider.classify(crop, location=location)
+            return self.api_provider.classify(crop, location=location), None, None
 
         assert self.processor is not None and self.classifier_model is not None
         inputs = self.processor(images=crop, return_tensors='pt').to(self.device)
         with self.torch.inference_mode():
             probs = self.classifier_model(**inputs).logits.softmax(dim=-1)[0]
-        values, indices = probs.topk(min(8, probs.shape[0]))
+        values, indices = probs.topk(min(16, probs.shape[0]))
         raw = [
             {
                 **bilingual(self.classifier_model.config.id2label[int(i)]),
@@ -907,13 +1026,21 @@ class BirdAnalysisEngine:
             }
             for v, i in zip(values.cpu().tolist(), indices.cpu().tolist())
         ]
-        return _rerank_supervised_candidates(raw, location, self.use_regional_prior, local_species=local_species, top_k=3)
+        cands = _rerank_supervised_candidates(
+            raw, location, self.use_regional_prior, local_species=local_species, top_k=3
+        )
+        return cands, None, raw
+
+    def classify(self, crop: Image.Image, location: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        cands, _, _ = self.classify_with_cache(crop, location=location)
+        return cands
 
     def analyze(
         self,
         photo: Photo,
         sub_progress: Callable[[float, str], None] | None = None,
         focus_mode: str | None = None,
+        classify_species: bool = True,
     ) -> None:
         def _tick(frac: float, stage: str) -> None:
             if sub_progress is not None:
@@ -923,6 +1050,11 @@ class BirdAnalysisEngine:
         use_af_inside = mode in ('linked', 'camera_af')
         allow_af_fallback = mode in ('linked', 'camera_af')
         af_fusion = 'linked' if mode == 'linked' else 'camera_af'
+        prev_birds = [
+            dict(b)
+            for b in (photo.birds or [])
+            if isinstance(b, dict) and b.get('category', 'bird') == 'bird' and b.get('box')
+        ]
 
         with Image.open(photo.preview) as preview_file:
             image = preview_file.convert('RGB')
@@ -967,7 +1099,8 @@ class BirdAnalysisEngine:
                 photo.sharpness = photo.exposure = photo.score = 0.0
                 photo.focus_status = '未检出主体'
                 photo.score_source = '未检测到鸟主体（不使用整图评分；可切换联动焦点或开启非鸟类主体测焦）'
-                photo.ai_status = f'{self.device} · 未检测到鸟 · 待人工复核'
+                tag = '仅测焦 · 未检测到鸟' if not classify_species else '未检测到鸟'
+                photo.ai_status = f'{self.device} · {tag} · 待人工复核'
                 _tick(1.0, '完成')
                 return
 
@@ -1004,6 +1137,10 @@ class BirdAnalysisEngine:
             full = read_image(Path(photo.path), full=True)
             any_camera_af_used = False
             any_linked_refined = False
+            custom_classify_override = (
+                type(self).classify is not BirdAnalysisEngine.classify
+                or (hasattr(self, '__dict__') and 'classify' in self.__dict__)
+            )
             try:
                 sx = full.width / float(image.width)
                 sy = full.height / float(image.height)
@@ -1012,7 +1149,8 @@ class BirdAnalysisEngine:
 
                 total_boxes = max(1, len(boxes))
                 for idx, subj in enumerate(boxes):
-                    _tick(0.35 + 0.58 * (idx / total_boxes), f'测焦与识别主体 {idx + 1}/{total_boxes}…')
+                    stage_verb = '测焦与识别主体' if classify_species else '极速测焦主体'
+                    _tick(0.35 + 0.58 * (idx / total_boxes), f'{stage_verb} {idx + 1}/{total_boxes}…')
                     a, b, c, d = subj['box']
                     bounds = (
                         max(0, int(a * sx)),
@@ -1076,15 +1214,45 @@ class BirdAnalysisEngine:
                             '原图分割掩膜·局部峰值锐度' if polygon else '原图主体区域·局部峰值锐度'
                         )
 
-                    # Species classification only for bird subjects, with square context-preserving padding
+                    # Species classification only for bird subjects when classify_species=True
                     if subj.get('category', 'bird') == 'bird':
-                        cls_crop = _prepare_classifier_crop(full, bounds, pad_ratio=0.18)
-                        try:
-                            candidates = self.classify(cls_crop, location=photo.location)
-                        finally:
-                            cls_crop.close()
-                        subj['candidates'] = candidates
-                        subj['species'] = _decide_species_label(candidates)
+                        if classify_species:
+                            cls_crop = _prepare_classifier_crop(full, bounds, pad_ratio=0.18)
+                            try:
+                                if custom_classify_override:
+                                    candidates = self.classify(cls_crop, location=photo.location)
+                                    raw_logits_cache, raw_sup = None, None
+                                else:
+                                    candidates, raw_logits_cache, raw_sup = self.classify_with_cache(
+                                        cls_crop, location=photo.location
+                                    )
+                            finally:
+                                cls_crop.close()
+                            subj['candidates'] = candidates
+                            subj['species'] = _decide_species_label(candidates)
+                            if raw_logits_cache is not None:
+                                subj['raw_logits_cache'] = raw_logits_cache
+                            if raw_sup is not None:
+                                subj['raw_candidates'] = raw_sup
+                        else:
+                            # Fast focus-only mode: preserve any prior species ID on matching boxes!
+                            matched_old = None
+                            best_iou = 0.45
+                            for old in prev_birds:
+                                ov = iou(subj['box'], old['box'])
+                                if ov >= best_iou and old.get('candidates'):
+                                    best_iou = ov
+                                    matched_old = old
+                            if matched_old is not None:
+                                subj['candidates'] = list(matched_old.get('candidates', []))
+                                subj['species'] = str(matched_old.get('species') or _decide_species_label(subj['candidates']))
+                                if matched_old.get('raw_logits_cache'):
+                                    subj['raw_logits_cache'] = matched_old['raw_logits_cache']
+                                if matched_old.get('raw_candidates'):
+                                    subj['raw_candidates'] = matched_old['raw_candidates']
+                            else:
+                                subj['candidates'] = []
+                                subj['species'] = '鸟类（仅测焦，未辨种）'
                     elif subj.get('category') == 'camera_af':
                         subj['candidates'] = []
                         subj['species'] = '相机拍摄对焦点'
@@ -1102,7 +1270,7 @@ class BirdAnalysisEngine:
             photo.score = agg['score']
             photo.focus_status = agg['focus_status']
 
-            device_tag = 'BirdID API' if self.api_provider else self.device
+            device_tag = 'BirdID API' if (classify_species and self.api_provider) else self.device
             mode_tag = FOCUS_MODE_SHORT.get(mode, '智能联动焦点')
             if any_camera_af_used:
                 af_note = (
@@ -1116,7 +1284,8 @@ class BirdAnalysisEngine:
 
             if mode_label == '鸟类':
                 bird_n = photo.bird_count
-                photo.ai_status = f'{device_tag} · 检出 {bird_n} 只鸟 · {agg["focus_status"]}'
+                focus_only_tag = '仅测焦 · ' if not classify_species else ''
+                photo.ai_status = f'{device_tag} · {focus_only_tag}检出 {bird_n} 只鸟 · {agg["focus_status"]}'
                 policy_hint = {'primary': '主鸟优先', 'min': '多鸟取最低', 'max': '多鸟取最高'}.get(
                     self.multi_bird_policy, '主鸟优先'
                 )

@@ -1,9 +1,11 @@
-"""Shooting location customization: searchable region/country/place catalog, opt-in IP lookup, and EXIF GPS."""
+"""Shooting location customization: global province/state catalog, online place search, opt-in IP lookup, and EXIF GPS."""
 from __future__ import annotations
 
 import json
 import re
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -25,7 +27,7 @@ REGIONS: list[str] = [
     '其他',
 ]
 
-# Quick region presets for common China / East Asia / global birding hotspots
+# Region -> coarse biogeographic realm
 REGION_TO_REALM: dict[str, str] = {
     '中国大陆': 'east_asia',
     '中国香港': 'east_asia',
@@ -85,13 +87,16 @@ REGION_TO_DONGNIAO_AREA: dict[str, str] = {
 }
 
 _COUNTRY_CODE_TO_REGION: dict[str, str] = {
+    # China & East Asia
     'CN': '中国大陆',
     'HK': '中国香港',
     'MO': '中国澳门',
     'TW': '中国台湾',
     'JP': '东亚（日韩等）',
     'KR': '东亚（日韩等）',
+    'KP': '东亚（日韩等）',
     'MN': '东亚（日韩等）',
+    # Southeast Asia
     'SG': '东南亚',
     'MY': '东南亚',
     'TH': '东南亚',
@@ -101,46 +106,108 @@ _COUNTRY_CODE_TO_REGION: dict[str, str] = {
     'MM': '东南亚',
     'KH': '东南亚',
     'LA': '东南亚',
+    'BN': '东南亚',
+    'TL': '东南亚',
+    # South Asia
     'IN': '南亚',
     'NP': '南亚',
     'LK': '南亚',
     'PK': '南亚',
     'BD': '南亚',
     'BT': '南亚',
+    'MV': '南亚',
+    # North & Central America / Caribbean
     'US': '北美洲',
     'CA': '北美洲',
     'MX': '北美洲',
     'CR': '北美洲',
+    'PA': '北美洲',
+    'GT': '北美洲',
+    'BZ': '北美洲',
+    'HN': '北美洲',
+    'NI': '北美洲',
+    'SV': '北美洲',
+    'CU': '北美洲',
+    'JM': '北美洲',
+    'DO': '北美洲',
+    'PR': '北美洲',
+    'BS': '北美洲',
+    # South America
     'BR': '南美洲',
     'AR': '南美洲',
     'CL': '南美洲',
     'CO': '南美洲',
     'PE': '南美洲',
     'EC': '南美洲',
+    'BO': '南美洲',
+    'VE': '南美洲',
+    'UY': '南美洲',
+    'PY': '南美洲',
+    'GY': '南美洲',
+    'SR': '南美洲',
+    # Oceania
     'AU': '大洋洲',
     'NZ': '大洋洲',
+    'PG': '大洋洲',
+    'FJ': '大洋洲',
+    'NC': '大洋洲',
+    # Europe
     'GB': '欧洲',
+    'IE': '欧洲',
     'DE': '欧洲',
     'FR': '欧洲',
     'IT': '欧洲',
     'ES': '欧洲',
+    'PT': '欧洲',
     'NL': '欧洲',
+    'BE': '欧洲',
+    'LU': '欧洲',
     'SE': '欧洲',
     'NO': '欧洲',
     'FI': '欧洲',
+    'DK': '欧洲',
     'IS': '欧洲',
     'CH': '欧洲',
     'AT': '欧洲',
     'PL': '欧洲',
+    'CZ': '欧洲',
+    'SK': '欧洲',
+    'HU': '欧洲',
+    'RO': '欧洲',
+    'BG': '欧洲',
+    'GR': '欧洲',
+    'HR': '欧洲',
+    'SI': '欧洲',
+    'RS': '欧洲',
+    'UA': '欧洲',
+    'EE': '欧洲',
+    'LV': '欧洲',
+    'LT': '欧洲',
     'RU': '欧洲',
+    'TR': '欧洲',
+    'CY': '欧洲',
+    # Africa
     'ZA': '非洲',
     'KE': '非洲',
     'TZ': '非洲',
+    'UG': '非洲',
+    'RW': '非洲',
+    'ET': '非洲',
     'EG': '非洲',
     'MA': '非洲',
+    'TN': '非洲',
+    'DZ': '非洲',
     'NA': '非洲',
     'BW': '非洲',
+    'ZW': '非洲',
+    'ZM': '非洲',
     'MG': '非洲',
+    'GH': '非洲',
+    'NG': '非洲',
+    'SN': '非洲',
+    'CM': '非洲',
+    # Antarctica
+    'AQ': '南极洲',
 }
 
 
@@ -164,102 +231,130 @@ def _entry(
     }
 
 
-# Offline searchable catalog of Chinese provinces/cities/birding wetlands + global countries & regions.
-# Built-in center coordinates power optional eBird 50km checklists silently without asking users to enter lat/lon.
+# Standardized offline catalog: global countries + complete Chinese 34 provincial divisions
+# and major global provinces/states. Common city/wetland aliases are kept for convenient
+# offline lookup while online search (`search_locations_online`) handles any county/district/park.
 LOCATION_CATALOG: list[dict[str, Any]] = [
     # ---- Broad regions ----
     _entry('未指定（全球鸟种库，不按地区加权）', '未指定', '', '', None, None, 'global worldwide all 全球 不限 未指定'),
-    _entry('中国大陆', '中国大陆', '', 'CN', None, None, 'china mainland cn zhongguo 中国'),
-    _entry('中国香港', '中国香港', '香港', 'HK', 22.3193, 114.1694, 'hong kong hk xianggang'),
-    _entry('中国香港 · 米埔自然保护区', '中国香港', '米埔自然保护区', 'HK', 22.495, 114.038, 'mai po maipo mipu hong kong hk 米埔'),
-    _entry('中国澳门', '中国澳门', '澳门', 'MO', 22.1987, 113.5439, 'macau macao mo aomen 路氹'),
-    _entry('中国台湾', '中国台湾', '台湾', 'TW', 23.6978, 120.9605, 'taiwan tw 台北 台南 阿里山 大雪山 七股'),
-    _entry('中国台湾 · 台北 / 关渡', '中国台湾', '台北', 'TW', 25.033, 121.565, 'taipei guandu tw 台北 关渡'),
-    _entry('中国台湾 · 台南七股湿地', '中国台湾', '台南七股', 'TW', 23.145, 120.11, 'tainan qigu tw 台南 七股'),
-    # ---- Famous Chinese coastal wetlands & municipalities ----
-    _entry('中国大陆 · 江苏 盐城（条子泥 / 丹顶鹤湿地）', '中国大陆', '江苏 盐城', 'CN', 33.3474, 120.1636, 'yancheng tiaozini jiangsu 盐城 条子泥 东台 大丰 丹顶鹤 江苏'),
-    _entry('中国大陆 · 上海（崇明东滩 / 南汇东滩）', '中国大陆', '上海', 'CN', 31.2304, 121.4737, 'shanghai chongming dongtan nanhui 上海 崇明 东滩 南汇'),
-    _entry('中国大陆 · 北京（野鸭湖 / 奥森 / 密云）', '中国大陆', '北京', 'CN', 39.9042, 116.4074, 'beijing yeyahu miyun 北京 野鸭湖 延庆 密云 奥森 圆明园'),
-    _entry('中国大陆 · 天津（北大港 / 七里海湿地）', '中国大陆', '天津', 'CN', 39.0842, 117.2009, 'tianjin beidagang qilihai 天津 北大港 七里海'),
-    _entry('中国大陆 · 广东 深圳（深圳湾 / 福田红树林）', '中国大陆', '深圳', 'CN', 22.5228, 113.9445, 'shenzhen bay futian guangdong 深圳 深圳湾 福田 红树林 广东'),
-    _entry('中国大陆 · 广东 广州（南沙湿地 / 白云山）', '中国大陆', '广州', 'CN', 23.1291, 113.2644, 'guangzhou nansha guangdong 广州 南沙 海珠湿地 广东'),
-    _entry('中国大陆 · 广东 珠海 / 湛江', '中国大陆', '广东 珠海', 'CN', 22.271, 113.5767, 'zhuhai zhanjiang guangdong 珠海 湛江 雷州 广东'),
-    _entry('中国大陆 · 江苏 南京 / 苏州 / 连云港', '中国大陆', '江苏 南京', 'CN', 32.0603, 118.7969, 'nanjing suzhou wuxi lianyungang jiangsu 南京 苏州 无锡 连云港 太湖 江苏'),
-    _entry('中国大陆 · 浙江 杭州（西溪湿地 / 钱塘江）', '中国大陆', '浙江 杭州', 'CN', 30.2741, 120.1551, 'hangzhou xixi zhejiang 杭州 西溪 浙江'),
-    _entry('中国大陆 · 浙江 宁波 / 舟山 / 温州', '中国大陆', '浙江 宁波', 'CN', 29.8683, 121.544, 'ningbo zhoushan wenzhou hangzhouwan zhejiang 宁波 舟山 温州 杭州湾 浙江'),
-    _entry('中国大陆 · 福建 福州（闽江河口湿地）', '中国大陆', '福建 福州', 'CN', 26.0745, 119.2965, 'fuzhou minjiang fujian 福州 闽江 河口 福建'),
-    _entry('中国大陆 · 福建 厦门 / 明溪', '中国大陆', '福建 厦门', 'CN', 24.4798, 118.0894, 'xiamen mingxi fujian 厦门 明溪 福建'),
-    _entry('中国大陆 · 山东 东营（黄河口湿地）', '中国大陆', '山东 东营', 'CN', 37.75, 118.98, 'dongying yellow river shandong 东营 黄河口 山东'),
-    _entry('中国大陆 · 山东 青岛 / 荣成（天鹅湖）', '中国大陆', '山东 青岛', 'CN', 36.0671, 120.3826, 'qingdao rongcheng weihai yantai shandong 青岛 荣成 威海 烟台 天鹅湖 山东'),
-    _entry('中国大陆 · 河北 秦皇岛（北戴河）', '中国大陆', '河北 北戴河', 'CN', 39.835, 119.486, 'beidaihe qinhuangdao hebei 北戴河 秦皇岛 河北'),
-    _entry('中国大陆 · 河北 衡水湖 / 曹妃甸 / 石家庄', '中国大陆', '河北 衡水湖', 'CN', 37.65, 115.62, 'hengshui caofeidian shijiazhuang tangshan hebei 衡水湖 曹妃甸 唐山 石家庄 河北'),
-    _entry('中国大陆 · 辽宁 丹东（鸭绿江口湿地）', '中国大陆', '辽宁 丹东', 'CN', 39.85, 124.15, 'dandong yalu liaoning 丹东 鸭绿江口 辽宁'),
-    _entry('中国大陆 · 辽宁 盘锦（辽河口）/ 大连', '中国大陆', '辽宁 盘锦', 'CN', 41.12, 122.07, 'panjin dalian shenyang liaoning 盘锦 辽河口 大连 沈阳 辽宁'),
-    _entry('中国大陆 · 吉林 向海 / 莫莫格 / 长春', '中国大陆', '吉林 向海', 'CN', 45.02, 122.3, 'xianghai momoge changchun jilin 向海 莫莫格 长春 吉林'),
-    _entry('中国大陆 · 黑龙江 扎龙 / 兴凯湖 / 哈尔滨', '中国大陆', '黑龙江 扎龙', 'CN', 47.2, 124.22, 'zhalong xingkai harbin qiqihar heilongjiang 扎龙 兴凯湖 齐齐哈尔 哈尔滨 黑龙江'),
-    _entry('中国大陆 · 内蒙古 呼伦贝尔 / 达里湖 / 呼和浩特', '中国大陆', '内蒙古 呼伦贝尔', 'CN', 49.21, 119.76, 'hulunbuir dali hohhot neimenggu inner mongolia 呼伦贝尔 达里湖 乌梁素海 呼和浩特 内蒙古'),
-    _entry('中国大陆 · 江西 鄱阳湖 / 南昌 / 婺源', '中国大陆', '江西 鄱阳湖', 'CN', 29.05, 116.28, 'poyang nanchang wuyuan jiangxi 鄱阳湖 南昌 婺源 江西'),
-    _entry('中国大陆 · 湖南 洞庭湖 / 长沙', '中国大陆', '湖南 洞庭湖', 'CN', 29.32, 112.95, 'dongting changsha yueyang hunan 洞庭湖 岳阳 长沙 湖南'),
-    _entry('中国大陆 · 湖北 武汉（沉湖 / 府河湿地）', '中国大陆', '湖北 武汉', 'CN', 30.5928, 114.3055, 'wuhan chenhu hubei 武汉 沉湖 府河 湖北'),
-    _entry('中国大陆 · 安徽 升金湖 / 合肥', '中国大陆', '安徽 升金湖', 'CN', 30.38, 117.08, 'shengjin hefei anhui 升金湖 合肥 安徽'),
-    _entry('中国大陆 · 河南 董寨 / 郑州 / 三门峡', '中国大陆', '河南 郑州', 'CN', 34.7466, 113.6253, 'dongzhai zhengzhou sanmenxia henan 董寨 郑州 三门峡 河南'),
-    _entry('中国大陆 · 山西 运城盐湖 / 太原', '中国大陆', '山西 运城', 'CN', 35.02, 111.0, 'yuncheng taiyuan shanxi 运城 盐湖 太原 山西'),
-    _entry('中国大陆 · 陕西 西安 / 洋县（朱鹮保护区）/ 秦岭', '中国大陆', '陕西 秦岭', 'CN', 33.22, 107.55, 'xian yangxian qinling shaanxi 西安 洋县 朱鹮 秦岭 汉中 陕西'),
-    _entry('中国大陆 · 云南 昆明（滇池）', '中国大陆', '云南 昆明', 'CN', 25.0389, 102.7183, 'kunming dianchi yunnan 昆明 滇池 云南'),
-    _entry('中国大陆 · 云南 保山（高黎贡山 / 百花岭）', '中国大陆', '云南 高黎贡山', 'CN', 25.3, 98.8, 'gaoligong baihualing baoshan yunnan 高黎贡山 百花岭 保山 腾冲 云南'),
-    _entry('中国大陆 · 云南 盈江 / 西双版纳 / 大理 / 香格里拉', '中国大陆', '云南 盈江', 'CN', 24.71, 97.93, 'yingjiang xishuangbanna dali lijiang shangrila yunnan 盈江 西双版纳 大理 丽江 洱海 香格里拉 云南'),
-    _entry('中国大陆 · 四川 成都 / 雅安 / 龙泉山', '中国大陆', '四川 成都', 'CN', 30.5728, 104.0668, 'chengdu yaan sichuan 成都 雅安 青龙湖 龙泉山 四川'),
-    _entry('中国大陆 · 四川 若尔盖 / 唐家河 / 卧龙 / 甘孜', '中国大陆', '四川 若尔盖', 'CN', 33.58, 102.96, 'ruoergai zoige tangjiahe wolong ganzi sichuan 若尔盖 唐家河 卧龙 甘孜 阿坝 四川'),
-    _entry('中国大陆 · 重庆', '中国大陆', '重庆', 'CN', 29.563, 106.5516, 'chongqing 重庆 梁平'),
-    _entry('中国大陆 · 贵州 草海 / 贵阳', '中国大陆', '贵州 草海', 'CN', 26.85, 104.24, 'caohai guiyang guizhou 草海 威宁 贵阳 贵州'),
-    _entry('中国大陆 · 广西 弄岗 / 北海 / 南宁', '中国大陆', '广西 弄岗', 'CN', 22.47, 106.95, 'nonggang beihai nanning guangxi 弄岗 北海 涠洲岛 南宁 广西'),
-    _entry('中国大陆 · 海南 霸王岭 / 尖峰岭 / 海口 / 三亚', '中国大陆', '海南', 'CN', 19.1, 109.1, 'hainan bawangling jianfengling haikou sanya 海南 霸王岭 尖峰岭 海口 三亚 东寨港'),
-    _entry('中国大陆 · 青海 青海湖 / 西宁 / 三江源 / 玉树', '中国大陆', '青海湖', 'CN', 36.89, 100.2, 'qinghai lake xining yushu 青海 青海湖 西宁 玉树 三江源 柴达木'),
-    _entry('中国大陆 · 西藏 拉萨 / 林芝 / 雅鲁藏布江', '中国大陆', '西藏 拉萨', 'CN', 29.65, 91.13, 'tibet xizang lhasa nyingchi linzhi 西藏 拉萨 林芝 墨脱 纳木错'),
-    _entry('中国大陆 · 新疆 乌鲁木齐 / 阿勒泰 / 巴音布鲁克 / 喀什', '中国大陆', '新疆', 'CN', 43.8256, 87.6168, 'xinjiang urumqi altay kashgar ili bayanbulak 新疆 乌鲁木齐 阿勒泰 喀什 伊犁 巴音布鲁克 赛里木湖'),
-    _entry('中国大陆 · 甘肃 兰州 / 张掖 / 甘南 / 敦煌', '中国大陆', '甘肃', 'CN', 36.0611, 103.8343, 'gansu lanzhou zhangye gannan dunhuang 甘肃 兰州 张掖 甘南 敦煌'),
-    _entry('中国大陆 · 宁夏 银川 / 沙湖', '中国大陆', '宁夏 银川', 'CN', 38.4872, 106.2309, 'ningxia yinchuan shahu 宁夏 银川 沙湖'),
+    _entry('中国大陆（全国）', '中国大陆', '', 'CN', None, None, 'china mainland cn zhongguo 中国 大陆'),
+    # ---- China: Complete 34 Provincial-Level Divisions (省级) ----
+    _entry('中国大陆 · 北京市', '中国大陆', '北京市', 'CN', 39.9042, 116.4074, 'beijing bj yeyahu miyun 北京 北京市 野鸭湖 延庆 密云 奥森 圆明园'),
+    _entry('中国大陆 · 天津市', '中国大陆', '天津市', 'CN', 39.0842, 117.2009, 'tianjin tj beidagang qilihai 天津 天津市 北大港 七里海'),
+    _entry('中国大陆 · 上海市', '中国大陆', '上海市', 'CN', 31.2304, 121.4737, 'shanghai sh chongming dongtan nanhui 上海 上海市 崇明 东滩 南汇'),
+    _entry('中国大陆 · 重庆市', '中国大陆', '重庆市', 'CN', 29.5630, 106.5516, 'chongqing cq 重庆 重庆市 梁平'),
+    _entry('中国大陆 · 河北省', '中国大陆', '河北省', 'CN', 38.0428, 114.5149, 'hebei beidaihe qinhuangdao hengshui caofeidian shijiazhuang tangshan 河北 河北省 北戴河 秦皇岛 衡水湖 曹妃甸 唐山 石家庄'),
+    _entry('中国大陆 · 山西省', '中国大陆', '山西省', 'CN', 37.8706, 112.5489, 'shanxi taiyuan yuncheng 山西 山西省 太原 运城 盐湖'),
+    _entry('中国大陆 · 内蒙古自治区', '中国大陆', '内蒙古自治区', 'CN', 40.8414, 111.7519, 'neimenggu inner mongolia hohhot hulunbuir dali 内蒙古 呼和浩特 呼伦贝尔 达里湖 乌梁素海'),
+    _entry('中国大陆 · 辽宁省', '中国大陆', '辽宁省', 'CN', 41.8057, 123.4315, 'liaoning shenyang dalian dandong yalu panjin 辽宁 辽宁省 沈阳 大连 丹东 鸭绿江口 盘锦 辽河口'),
+    _entry('中国大陆 · 吉林省', '中国大陆', '吉林省', 'CN', 43.8171, 125.3235, 'jilin changchun xianghai momoge 吉林 吉林省 长春 向海 莫莫格 查干湖 长白山'),
+    _entry('中国大陆 · 黑龙江省', '中国大陆', '黑龙江省', 'CN', 45.8038, 126.5350, 'heilongjiang harbin qiqihar zhalong xingkai 黑龙江 黑龙江省 哈尔滨 齐齐哈尔 扎龙 兴凯湖'),
+    _entry('中国大陆 · 江苏省', '中国大陆', '江苏省', 'CN', 32.0603, 118.7969, 'jiangsu nanjing suzhou wuxi yancheng tiaozini dongtai dafeng lianyungang nantong 江苏 江苏省 南京 苏州 无锡 盐城 条子泥 东台 大丰 连云港 南通 太湖'),
+    _entry('中国大陆 · 浙江省', '中国大陆', '浙江省', 'CN', 30.2741, 120.1551, 'zhejiang hangzhou xixi ningbo zhoushan wenzhou hangzhouwan 浙江 浙江省 杭州 西溪 宁波 舟山 温州 杭州湾 钱塘江'),
+    _entry('中国大陆 · 安徽省', '中国大陆', '安徽省', 'CN', 31.8206, 117.2272, 'anhui hefei shengjin huangshan 安徽 安徽省 合肥 升金湖 黄山 巢湖'),
+    _entry('中国大陆 · 福建省', '中国大陆', '福建省', 'CN', 26.0745, 119.2965, 'fujian fuzhou minjiang xiamen mingxi wuyishan 福建 福建省 福州 闽江 厦门 明溪 武夷山 泉州'),
+    _entry('中国大陆 · 江西省', '中国大陆', '江西省', 'CN', 28.6829, 115.8582, 'jiangxi nanchang poyang wuyuan 江西 江西省 南昌 鄱阳湖 婺源 九江'),
+    _entry('中国大陆 · 山东省', '中国大陆', '山东省', 'CN', 36.6512, 117.1201, 'shandong jinan qingdao dongying rongcheng weihai yantai 山东 山东省 济南 青岛 东营 黄河口 荣成 威海 烟台 天鹅湖'),
+    _entry('中国大陆 · 河南省', '中国大陆', '河南省', 'CN', 34.7466, 113.6253, 'henan zhengzhou dongzhai sanmenxia luoyang 河南 河南省 郑州 董寨 三门峡 洛阳'),
+    _entry('中国大陆 · 湖北省', '中国大陆', '湖北省', 'CN', 30.5928, 114.3055, 'hubei wuhan chenhu shennongjia 湖北 湖北省 武汉 沉湖 府河 神农架'),
+    _entry('中国大陆 · 湖南省', '中国大陆', '湖南省', 'CN', 28.2282, 112.9388, 'hunan changsha dongting yueyang zhangjiajie 湖南 湖南省 长沙 洞庭湖 岳阳 张家界'),
+    _entry('中国大陆 · 广东省', '中国大陆', '广东省', 'CN', 23.1291, 113.2644, 'guangdong guangzhou shenzhen zhuhai zhanjiang nansha futian 广东 广东省 广州 深圳 深圳湾 福田 红树林 南沙 珠海 湛江 雷州 海珠'),
+    _entry('中国大陆 · 广西壮族自治区', '中国大陆', '广西壮族自治区', 'CN', 22.8170, 108.3665, 'guangxi nanning nonggang beihai guilin 广西 南宁 弄岗 北海 涠洲岛 桂林'),
+    _entry('中国大陆 · 海南省', '中国大陆', '海南省', 'CN', 20.0440, 110.1999, 'hainan haikou sanya bawangling jianfengling 海南 海南省 海口 三亚 霸王岭 尖峰岭 东寨港'),
+    _entry('中国大陆 · 四川省', '中国大陆', '四川省', 'CN', 30.5728, 104.0668, 'sichuan chengdu yaan ruoergai zoige tangjiahe wolong ganzi aba 四川 四川省 成都 雅安 龙泉山 青龙湖 若尔盖 唐家河 卧龙 甘孜 阿坝 峨眉山'),
+    _entry('中国大陆 · 贵州省', '中国大陆', '贵州省', 'CN', 26.6470, 106.6302, 'guizhou guiyang caohai weining 贵州 贵州省 贵阳 草海 威宁 梵净山'),
+    _entry('中国大陆 · 云南省', '中国大陆', '云南省', 'CN', 25.0389, 102.7183, 'yunnan kunming dianchi baoshan gaoligong baihualing yingjiang xishuangbanna dali lijiang shangrila 云南 云南省 昆明 滇池 保山 高黎贡山 百花岭 腾冲 盈江 西双版纳 大理 洱海 丽江 香格里拉'),
+    _entry('中国大陆 · 西藏自治区', '中国大陆', '西藏自治区', 'CN', 29.6500, 91.1300, 'tibet xizang lhasa nyingchi linzhi medog 西藏 拉萨 林芝 墨脱 纳木错 雅鲁藏布江'),
+    _entry('中国大陆 · 陕西省', '中国大陆', '陕西省', 'CN', 34.3416, 108.9398, 'shaanxi xian yangxian qinling hanzhong 陕西 陕西省 西安 洋县 朱鹮 秦岭 汉中'),
+    _entry('中国大陆 · 甘肃省', '中国大陆', '甘肃省', 'CN', 36.0611, 103.8343, 'gansu lanzhou zhangye gannan dunhuang 甘肃 甘肃省 兰州 张掖 甘南 敦煌'),
+    _entry('中国大陆 · 青海省', '中国大陆', '青海省', 'CN', 36.6171, 101.7782, 'qinghai xining qinghai lake yushu 青海 青海省 西宁 青海湖 三江源 玉树 柴达木'),
+    _entry('中国大陆 · 宁夏回族自治区', '中国大陆', '宁夏回族自治区', 'CN', 38.4872, 106.2309, 'ningxia yinchuan shahu 宁夏 银川 沙湖 贺兰山'),
+    _entry('中国大陆 · 新疆维吾尔自治区', '中国大陆', '新疆维吾尔自治区', 'CN', 43.8256, 87.6168, 'xinjiang urumqi altay kashgar ili bayanbulak 新疆 乌鲁木齐 阿勒泰 喀什 伊犁 巴音布鲁克 赛里木湖'),
+    _entry('中国香港', '中国香港', '香港', 'HK', 22.3193, 114.1694, 'hong kong hk xianggang mai po maipo mipu 香港 米埔 新界'),
+    _entry('中国澳门', '中国澳门', '澳门', 'MO', 22.1987, 113.5439, 'macau macao mo aomen 澳门 路氹'),
+    _entry('中国台湾', '中国台湾', '台湾', 'TW', 23.6978, 120.9605, 'taiwan tw taipei tainan kaohsiung taichung guandu qigu 台湾 台北 台南 高雄 台中 花莲 阿里山 大雪山 关渡 七股'),
     # ---- East Asia (outside China) ----
-    _entry('东亚 · 日本（东京 / 北海道 / 九州 / 冲绳）', '东亚（日韩等）', '日本', 'JP', 35.6762, 139.6503, 'japan jp tokyo hokkaido kyushu okinawa osaka kyoto 日本 东京 北海道 九州 冲绳 大阪 京都'),
-    _entry('东亚 · 韩国（首尔 / 济州岛 / 顺天湾）', '东亚（日韩等）', '韩国', 'KR', 37.5665, 126.978, 'korea south korea kr seoul jeju suncheon 韩国 首尔 济州 顺天湾'),
+    _entry('东亚 · 日本（全国）', '东亚（日韩等）', '日本', 'JP', 35.6762, 139.6503, 'japan jp 日本'),
+    _entry('东亚 · 日本 · 北海道', '东亚（日韩等）', '日本 北海道', 'JP', 43.0618, 141.3545, 'japan hokkaido sapporo kushiro jp 日本 北海道 札幌 钏路'),
+    _entry('东亚 · 日本 · 关东 / 东京都', '东亚（日韩等）', '日本 东京都', 'JP', 35.6762, 139.6503, 'japan tokyo kanto yokohama chiba jp 日本 东京 东京都 关东 横滨 千叶'),
+    _entry('东亚 · 日本 · 关西（大阪 / 京都）', '东亚（日韩等）', '日本 关西', 'JP', 34.6937, 135.5023, 'japan osaka kyoto kansai nara jp 日本 大阪 京都 关西 奈良'),
+    _entry('东亚 · 日本 · 九州 / 冲绳', '东亚（日韩等）', '日本 九州', 'JP', 33.5902, 130.4017, 'japan kyushu fukuoka okinawa kagoshima izumi jp 日本 九州 福冈 冲绳 鹿儿岛 出水'),
+    _entry('东亚 · 韩国', '东亚（日韩等）', '韩国', 'KR', 37.5665, 126.9780, 'korea south korea kr seoul jeju busan suncheon 韩国 首尔 济州 釜山 顺天湾'),
     _entry('东亚 · 蒙古', '东亚（日韩等）', '蒙古', 'MN', 47.9184, 106.9177, 'mongolia mn ulaanbaatar 蒙古 乌兰巴托'),
     _entry('东亚（日韩等）', '东亚（日韩等）', '', '', None, None, 'east asia 东亚'),
     # ---- Southeast Asia ----
-    _entry('东南亚 · 泰国（清迈 / 曼谷 / 岗卡章）', '东南亚', '泰国', 'TH', 13.7563, 100.5018, 'thailand th bangkok chiang mai doi inthanon 泰国 曼谷 清迈 因他暖'),
-    _entry('东南亚 · 新加坡（双溪布洛湿地）', '东南亚', '新加坡', 'SG', 1.3521, 103.8198, 'singapore sg sungei buloh 新加坡 双溪布洛'),
-    _entry('东南亚 · 马来西亚（沙巴 / 婆罗洲 / 吉隆坡）', '东南亚', '马来西亚', 'MY', 3.139, 101.6869, 'malaysia my sabah borneo kuala lumpur 马来西亚 沙巴 婆罗洲 吉隆坡'),
-    _entry('东南亚 · 越南', '东南亚', '越南', 'VN', 21.0285, 105.8542, 'vietnam vn hanoi ho chi minh 越南 河内 胡志明'),
-    _entry('东南亚 · 印度尼西亚（巴厘岛 / 苏门答腊 / 爪哇）', '东南亚', '印度尼西亚', 'ID', -6.2088, 106.8456, 'indonesia id bali java sumatra sulawesi 印尼 印度尼西亚 巴厘岛'),
-    _entry('东南亚 · 菲律宾 / 缅甸 / 柬埔寨 / 老挝', '东南亚', '东南亚', 'PH', 14.5995, 120.9842, 'philippines myanmar cambodia laos 菲律宾 缅甸 柬埔寨 老挝 东南亚'),
+    _entry('东南亚 · 泰国', '东南亚', '泰国', 'TH', 13.7563, 100.5018, 'thailand th bangkok chiang mai doi inthanon phuket 泰国 曼谷 清迈 因他暖 普吉'),
+    _entry('东南亚 · 新加坡', '东南亚', '新加坡', 'SG', 1.3521, 103.8198, 'singapore sg sungei buloh 新加坡 双溪布洛'),
+    _entry('东南亚 · 马来西亚', '东南亚', '马来西亚', 'MY', 3.1390, 101.6869, 'malaysia my sabah sarawak borneo kuala lumpur penang 马来西亚 沙巴 砂拉越 婆罗洲 吉隆坡 槟城'),
+    _entry('东南亚 · 越南', '东南亚', '越南', 'VN', 21.0285, 105.8542, 'vietnam vn hanoi ho chi minh da nang 越南 河内 胡志明 岘港'),
+    _entry('东南亚 · 印度尼西亚', '东南亚', '印度尼西亚', 'ID', -6.2088, 106.8456, 'indonesia id bali java sumatra sulawesi papua jakarta 印尼 印度尼西亚 巴厘岛 爪哇 苏门答腊 苏拉威西'),
+    _entry('东南亚 · 菲律宾', '东南亚', '菲律宾', 'PH', 14.5995, 120.9842, 'philippines ph manila luzon palawan mindanao 菲律宾 马尼拉 吕宋 巴拉望'),
+    _entry('东南亚 · 缅甸', '东南亚', '缅甸', 'MM', 19.7633, 96.0785, 'myanmar burma mm yangon mandalay 缅甸 仰光 曼德勒'),
+    _entry('东南亚 · 柬埔寨 / 老挝', '东南亚', '柬埔寨', 'KH', 11.5564, 104.9282, 'cambodia laos kh la phnom penh vientiane 柬埔寨 老挝 金边 万象'),
     _entry('东南亚', '东南亚', '', '', None, None, 'southeast asia 东南亚'),
     # ---- South Asia ----
-    _entry('南亚 · 印度', '南亚', '印度', 'IN', 28.6139, 77.209, 'india in delhi mumbai assam 印度'),
-    _entry('南亚 · 尼泊尔 / 斯里兰卡 / 不丹', '南亚', '尼泊尔', 'NP', 27.7172, 85.324, 'nepal sri lanka bhutan pakistan bangladesh 尼泊尔 斯里兰卡 不丹 巴基斯坦 孟加拉 南亚'),
+    _entry('南亚 · 印度', '南亚', '印度', 'IN', 28.6139, 77.2090, 'india in delhi mumbai assam kerala himachal 印度 新德里 孟买 阿萨姆'),
+    _entry('南亚 · 尼泊尔', '南亚', '尼泊尔', 'NP', 27.7172, 85.3240, 'nepal np kathmandu pokhara chitwan 尼泊尔 加德满都 奇特旺'),
+    _entry('南亚 · 斯里兰卡', '南亚', '斯里兰卡', 'LK', 6.9271, 79.8612, 'sri lanka lk colombo sinharaja 斯里兰卡 科伦坡'),
+    _entry('南亚 · 不丹 / 巴基斯坦 / 孟加拉国', '南亚', '南亚', 'BT', 27.4728, 89.6390, 'bhutan pakistan bangladesh bt pk bd 不丹 巴基斯坦 孟加拉 南亚'),
     _entry('南亚', '南亚', '', '', None, None, 'south asia 南亚'),
     # ---- Europe ----
-    _entry('欧洲 · 英国（伦敦 / 苏格兰）', '欧洲', '英国', 'GB', 51.5072, -0.1276, 'uk united kingdom britain england scotland london gb 英国 伦敦 苏格兰'),
-    _entry('欧洲 · 法国（巴黎 / 卡马格湿地）', '欧洲', '法国', 'FR', 48.8566, 2.3522, 'france fr paris camargue 法国 巴黎'),
-    _entry('欧洲 · 德国（柏林 / 慕尼黑）', '欧洲', '德国', 'DE', 52.52, 13.405, 'germany de berlin munich 德国 柏林 慕尼黑'),
-    _entry('欧洲 · 西班牙 / 葡萄牙 / 意大利', '欧洲', '西班牙', 'ES', 40.4168, -3.7038, 'spain portugal italy es pt it madrid rome 西班牙 葡萄牙 意大利'),
-    _entry('欧洲 · 荷兰 / 瑞士 / 奥地利 / 波兰', '欧洲', '荷兰', 'NL', 52.3676, 4.9041, 'netherlands switzerland austria poland nl ch at pl 荷兰 瑞士 奥地利 波兰'),
-    _entry('欧洲 · 北欧（挪威 / 瑞典 / 芬兰 / 冰岛）', '欧洲', '北欧', 'NO', 59.9139, 10.7522, 'norway sweden finland iceland denmark no se fi is 挪威 瑞典 芬兰 冰岛 丹麦 北欧'),
-    _entry('欧洲 · 俄罗斯（莫斯科 / 欧洲部分）', '欧洲', '俄罗斯', 'RU', 55.7558, 37.6173, 'russia ru moscow 俄罗斯 莫斯科'),
+    _entry('欧洲 · 英国', '欧洲', '英国', 'GB', 51.5072, -0.1276, 'uk united kingdom britain england scotland wales london gb 英国 英格兰 苏格兰 威尔士 伦敦'),
+    _entry('欧洲 · 法国', '欧洲', '法国', 'FR', 48.8566, 2.3522, 'france fr paris camargue provence 法国 巴黎 卡马格 普罗旺斯'),
+    _entry('欧洲 · 德国', '欧洲', '德国', 'DE', 52.5200, 13.4050, 'germany de berlin munich bavaria hamburg 德国 柏林 慕尼黑 巴伐利亚 汉堡'),
+    _entry('欧洲 · 西班牙', '欧洲', '西班牙', 'ES', 40.4168, -3.7038, 'spain es madrid barcelona andalusia extremadura 西班牙 马德里 巴塞罗那 安达卢西亚'),
+    _entry('欧洲 · 葡萄牙', '欧洲', '葡萄牙', 'PT', 38.7223, -9.1393, 'portugal pt lisbon algarve 葡萄牙 里斯本'),
+    _entry('欧洲 · 意大利', '欧洲', '意大利', 'IT', 41.9028, 12.4964, 'italy it rome milan venice tuscany 意大利 罗马 米兰 威尼斯 托斯卡纳'),
+    _entry('欧洲 · 荷兰 / 比利时', '欧洲', '荷兰', 'NL', 52.3676, 4.9041, 'netherlands belgium nl be amsterdam brussels 荷兰 比利时 阿姆斯特丹 布鲁塞尔'),
+    _entry('欧洲 · 瑞士 / 奥地利', '欧洲', '瑞士', 'CH', 46.9480, 7.4474, 'switzerland austria ch at zurich geneva vienna 瑞士 奥地利 苏黎世 日内瓦 维也纳'),
+    _entry('欧洲 · 波兰 / 捷克 / 匈牙利', '欧洲', '波兰', 'PL', 52.2297, 21.0122, 'poland czech hungary pl cz hu warsaw prague budapest 波兰 捷克 匈牙利 华沙 布拉格 布达佩斯'),
+    _entry('欧洲 · 挪威', '欧洲', '挪威', 'NO', 59.9139, 10.7522, 'norway no oslo tromso lofoten varanger 挪威 奥斯陆 特罗姆瑟 罗弗敦'),
+    _entry('欧洲 · 瑞典 / 芬兰 / 丹麦', '欧洲', '瑞典', 'SE', 59.3293, 18.0686, 'sweden finland denmark se fi dk stockholm helsinki copenhagen 瑞典 芬兰 丹麦 斯德哥尔摩 赫尔辛基 哥本哈根 北欧'),
+    _entry('欧洲 · 冰岛', '欧洲', '冰岛', 'IS', 64.1466, -21.9426, 'iceland is reykjavik 冰岛 雷克雅未克'),
+    _entry('欧洲 · 希腊 / 土耳其', '欧洲', '希腊', 'GR', 37.9838, 23.7275, 'greece turkey gr tr athens istanbul 希腊 土耳其 雅典 伊斯坦布尔'),
+    _entry('欧洲 · 俄罗斯', '欧洲', '俄罗斯', 'RU', 55.7558, 37.6173, 'russia ru moscow saint petersburg siberia 俄罗斯 莫斯科 圣彼得堡 西伯利亚'),
     _entry('欧洲', '欧洲', '', '', None, None, 'europe eu 欧洲'),
-    # ---- North America ----
-    _entry('北美洲 · 美国（全国）', '北美洲', '美国', 'US', 39.8283, -98.5795, 'usa us united states america new york california florida texas alaska 美国 纽约 加州 佛罗里达 德州 阿拉斯加'),
-    _entry('北美洲 · 加拿大（温哥华 / 多伦多）', '北美洲', '加拿大', 'CA', 49.2827, -123.1207, 'canada ca vancouver toronto 加拿大 温哥华 多伦多'),
-    _entry('北美洲 · 墨西哥 / 哥斯达黎加', '北美洲', '墨西哥', 'MX', 19.4326, -99.1332, 'mexico costa rica panama mx cr 墨西哥 哥斯达黎加 中美洲'),
+    # ---- North America (Countries & Major States / Provinces) ----
+    _entry('北美洲 · 美国（全国）', '北美洲', '美国', 'US', 39.8283, -98.5795, 'usa us united states america 美国'),
+    _entry('北美洲 · 美国 · 加利福尼亚州', '北美洲', '美国 加利福尼亚州', 'US', 36.7783, -119.4179, 'california ca los angeles san francisco monterey san diego 加州 加利福尼亚 洛杉矶 旧金山 圣地亚哥'),
+    _entry('北美洲 · 美国 · 佛罗里达州', '北美洲', '美国 佛罗里达州', 'US', 27.6648, -81.5158, 'florida fl miami everglades orlando 佛罗里达 迈阿密 大沼泽地'),
+    _entry('北美洲 · 美国 · 德克萨斯州', '北美洲', '美国 德克萨斯州', 'US', 31.9686, -99.9018, 'texas tx houston austin dallas rio grande 德州 德克萨斯 休斯顿'),
+    _entry('北美洲 · 美国 · 纽约州 / 东北部', '北美洲', '美国 纽约州', 'US', 40.7128, -74.0060, 'new york ny boston massachusetts new jersey maine 纽约 波士顿 麻省 缅因'),
+    _entry('北美洲 · 美国 · 华盛顿州 / 俄勒冈州', '北美洲', '美国 华盛顿州', 'US', 47.7511, -120.7401, 'washington wa oregon or seattle portland 华盛顿州 俄勒冈 西雅图 波特兰'),
+    _entry('北美洲 · 美国 · 亚利桑那州 / 科罗拉多州', '北美洲', '美国 亚利桑那州', 'US', 34.0489, -111.0937, 'arizona az colorado co utah new mexico tucson 亚利桑那 科罗拉多 犹他'),
+    _entry('北美洲 · 美国 · 阿拉斯加州', '北美洲', '美国 阿拉斯加州', 'US', 64.2008, -149.4937, 'alaska ak anchorage nome 阿拉斯加 安克雷奇'),
+    _entry('北美洲 · 美国 · 夏威夷州', '北美洲', '美国 夏威夷州', 'US', 19.8968, -155.5828, 'hawaii hi honolulu maui kauai 夏威夷 檀香山'),
+    _entry('北美洲 · 加拿大（全国）', '北美洲', '加拿大', 'CA', 56.1304, -106.3468, 'canada ca 加拿大'),
+    _entry('北美洲 · 加拿大 · 不列颠哥伦比亚省', '北美洲', '加拿大 不列颠哥伦比亚省', 'CA', 53.7267, -127.6476, 'british columbia bc vancouver victoria canada 不列颠哥伦比亚 卑诗 温哥华 维多利亚'),
+    _entry('北美洲 · 加拿大 · 安大略省 / 魁北克省', '北美洲', '加拿大 安大略省', 'CA', 43.6532, -79.3832, 'ontario quebec toronto ottawa montreal point pelee canada 安大略 魁北克 多伦多 渥太华 蒙特利尔'),
+    _entry('北美洲 · 加拿大 · 阿尔伯塔省', '北美洲', '加拿大 阿尔伯塔省', 'CA', 53.9333, -116.5765, 'alberta calgary edmonton banff canada 阿尔伯塔 卡尔加里 班夫'),
+    _entry('北美洲 · 墨西哥', '北美洲', '墨西哥', 'MX', 23.6345, -102.5528, 'mexico mx yucatan oaxaca 墨西哥'),
+    _entry('北美洲 · 哥斯达黎加 / 巴拿马', '北美洲', '哥斯达黎加', 'CR', 9.7489, -83.7534, 'costa rica panama cr pa monteverde 哥斯达黎加 巴拿马 中美洲'),
     _entry('北美洲', '北美洲', '', '', None, None, 'north america 北美 北美洲'),
     # ---- South America ----
-    _entry('南美洲 · 巴西 / 哥伦比亚 / 秘鲁 / 厄瓜多尔', '南美洲', '南美洲', 'BR', -14.235, -51.9253, 'brazil colombia peru ecuador galapagos argentina chile br co pe ec ar cl 巴西 哥伦比亚 秘鲁 厄瓜多尔 加拉帕戈斯 阿根廷 智利 南美 南美洲'),
+    _entry('南美洲 · 巴西', '南美洲', '巴西', 'BR', -14.2350, -51.9253, 'brazil br pantanal amazon rio sao paulo 巴西 潘塔纳尔 亚马逊'),
+    _entry('南美洲 · 哥伦比亚', '南美洲', '哥伦比亚', 'CO', 4.5709, -74.2973, 'colombia co bogota medellin 哥伦比亚'),
+    _entry('南美洲 · 秘鲁', '南美洲', '秘鲁', 'PE', -9.1900, -75.0152, 'peru pe lima cusco manu 秘鲁 利马 库斯科'),
+    _entry('南美洲 · 厄瓜多尔（含加拉帕戈斯）', '南美洲', '厄瓜多尔', 'EC', -1.8312, -78.1834, 'ecuador ec quito galapagos mindo 厄瓜多尔 加拉帕戈斯'),
+    _entry('南美洲 · 阿根廷 / 智利', '南美洲', '阿根廷', 'AR', -38.4161, -63.6167, 'argentina chile ar cl patagonia santiago buenos aires 阿根廷 智利 巴塔哥尼亚'),
     _entry('南美洲', '南美洲', '', '', None, None, 'south america 南美 南美洲'),
-    # ---- Oceania ----
-    _entry('大洋洲 · 澳大利亚（悉尼 / 墨尔本 / 凯恩斯 / 塔斯马尼亚）', '大洋洲', '澳大利亚', 'AU', -33.8688, 151.2093, 'australia au sydney melbourne cairns tasmania 澳大利亚 澳洲 悉尼 墨尔本 凯恩斯 塔斯马尼亚'),
-    _entry('大洋洲 · 新西兰（奥克兰 / 南岛）', '大洋洲', '新西兰', 'NZ', -36.8485, 174.7633, 'new zealand nz auckland 新西兰 奥克兰'),
+    # ---- Oceania (Australia States & New Zealand) ----
+    _entry('大洋洲 · 澳大利亚（全国）', '大洋洲', '澳大利亚', 'AU', -25.2744, 133.7751, 'australia au 澳大利亚 澳洲'),
+    _entry('大洋洲 · 澳大利亚 · 新南威尔士州', '大洋洲', '澳大利亚 新南威尔士州', 'AU', -33.8688, 151.2093, 'new south wales nsw sydney canberra australia 新南威尔士 悉尼 堪培拉'),
+    _entry('大洋洲 · 澳大利亚 · 维多利亚州', '大洋洲', '澳大利亚 维多利亚州', 'AU', -37.8136, 144.9631, 'victoria vic melbourne australia 维多利亚 墨尔本'),
+    _entry('大洋洲 · 澳大利亚 · 昆士兰州', '大洋洲', '澳大利亚 昆士兰州', 'AU', -20.9176, 142.7028, 'queensland qld brisbane cairns daintree australia 昆士兰 布里斯班 凯恩斯'),
+    _entry('大洋洲 · 澳大利亚 · 西澳大利亚州', '大洋洲', '澳大利亚 西澳大利亚州', 'AU', -31.9505, 115.8605, 'western australia wa perth broome australia 西澳 西澳大利亚 珀斯 布鲁姆'),
+    _entry('大洋洲 · 澳大利亚 · 南澳大利亚州 / 塔斯马尼亚州', '大洋洲', '澳大利亚 塔斯马尼亚州', 'AU', -42.8821, 147.3272, 'south australia tasmania sa tas adelaide hobart australia 南澳 塔斯马尼亚 阿德莱德 霍巴特'),
+    _entry('大洋洲 · 澳大利亚 · 北领地', '大洋洲', '澳大利亚 北领地', 'AU', -12.4634, 130.8456, 'northern territory nt darwin kakadu australia 北领地 达尔文 卡卡杜'),
+    _entry('大洋洲 · 新西兰', '大洋洲', '新西兰', 'NZ', -40.9006, 174.8860, 'new zealand nz auckland wellington christchurch queenstown 新西兰 奥克兰 惠灵顿 基督城 皇后镇 南岛 北岛'),
     _entry('大洋洲', '大洋洲', '', '', None, None, 'oceania 大洋洲'),
     # ---- Africa & Antarctica ----
-    _entry('非洲 · 肯尼亚 / 坦桑尼亚（东非）', '非洲', '肯尼亚', 'KE', -1.2921, 36.8219, 'kenya tanzania ke tz nairobi serengeti masai mara 肯尼亚 坦桑尼亚 东非'),
-    _entry('非洲 · 南非 / 纳米比亚 / 埃及 / 摩洛哥 / 马达加斯加', '非洲', '南非', 'ZA', -33.9249, 18.4241, 'south africa namibia egypt morocco madagascar botswana za na eg ma mg bw 南非 纳米比亚 埃及 摩洛哥 马达加斯加 非洲'),
+    _entry('非洲 · 肯尼亚', '非洲', '肯尼亚', 'KE', -1.2921, 36.8219, 'kenya ke nairobi masai mara nakuru 肯尼亚 内罗毕 马赛马拉'),
+    _entry('非洲 · 坦桑尼亚', '非洲', '坦桑尼亚', 'TZ', -6.3690, 34.8888, 'tanzania tz serengeti arusha ngorongoro 坦桑尼亚 塞伦盖蒂'),
+    _entry('非洲 · 南非', '非洲', '南非', 'ZA', -30.5595, 22.9375, 'south africa za cape town kruger johannesburg 南非 开普敦 克鲁格'),
+    _entry('非洲 · 纳米比亚 / 博茨瓦纳', '非洲', '纳米比亚', 'NA', -22.9576, 18.4904, 'namibia botswana na bw okavango etosha 纳米比亚 博茨瓦纳'),
+    _entry('非洲 · 马达加斯加 / 乌干达 / 埃塞俄比亚', '非洲', '马达加斯加', 'MG', -18.7669, 46.8691, 'madagascar uganda ethiopia mg ug et 马达加斯加 乌干达 埃塞俄比亚'),
+    _entry('非洲 · 埃及 / 摩洛哥', '非洲', '埃及', 'EG', 26.8206, 30.8025, 'egypt morocco eg ma cairo marrakech 埃及 摩洛哥'),
     _entry('非洲', '非洲', '', '', None, None, 'africa 非洲'),
     _entry('南极洲', '南极洲', '南极洲', 'AQ', -75.0, 0.0, 'antarctica south georgia 南极 南极洲'),
 ]
@@ -273,6 +368,9 @@ _CN_PLACE_CUES = (
     '省', '市', '县', '区', '镇', '乡', '村', '湿地', '保护区', '公园', '水库',
     '湖', '湾', '滩', '岛', '江', '河', '山', '林场', '植物园', '森林',
 )
+
+_ONLINE_SEARCH_LOCK = threading.Lock()
+_ONLINE_SEARCH_CACHE: dict[tuple[str, int], list[dict[str, Any]]] = {}
 
 
 def empty_location() -> dict[str, Any]:
@@ -329,8 +427,8 @@ def format_location_search_text(loc: dict[str, Any] | None) -> str:
     return '' if reg == '未指定' else reg
 
 
-def search_locations(query: str, limit: int = 12) -> list[dict[str, Any]]:
-    """Search built-in global countries, regions, Chinese provinces, cities, and birding hotspots."""
+def search_locations(query: str, limit: int = 14) -> list[dict[str, Any]]:
+    """Search built-in global country & province/state catalog (with city/hotspot aliases)."""
     q = str(query or '').strip().lower()
     if not q:
         return [dict(item) for item in LOCATION_CATALOG[:limit]]
@@ -363,18 +461,196 @@ def search_locations(query: str, limit: int = 12) -> list[dict[str, Any]]:
     return [dict(r[2]) for r in scored[:limit]]
 
 
+def _region_from_country_and_coords(cc: str, lat: float | None, lon: float | None) -> str:
+    cc_u = str(cc or '').upper().strip()
+    reg = _COUNTRY_CODE_TO_REGION.get(cc_u, '')
+    if not reg and isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+        reg = infer_region_from_coords(float(lat), float(lon))
+    return reg or '其他'
+
+
+def _dedup_join(parts: list[str], sep: str = ' ') -> str:
+    out: list[str] = []
+    for raw in parts:
+        p = str(raw or '').strip()
+        if not p:
+            continue
+        if any(p == existing or p in existing for existing in out):
+            continue
+        out.append(p)
+    return sep.join(out)
+
+
+def _parse_open_meteo_results(payload: Any, limit: int) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+    rows = payload.get('results')
+    if not isinstance(rows, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    seen_disp: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get('name') or '').strip()
+        if not name:
+            continue
+        cc = str(row.get('country_code') or '').upper().strip()
+        country = str(row.get('country') or '').strip()
+        admin1 = str(row.get('admin1') or '').strip()
+        admin2 = str(row.get('admin2') or '').strip()
+        lat = row.get('latitude')
+        lon = row.get('longitude')
+        lat_f = round(float(lat), 5) if isinstance(lat, (int, float)) else None
+        lon_f = round(float(lon), 5) if isinstance(lon, (int, float)) else None
+        region = _region_from_country_and_coords(cc, lat_f, lon_f)
+
+        if cc in ('CN', 'HK', 'MO', 'TW'):
+            place = _dedup_join([admin1, admin2, name])
+            display = f'{region} · {place}' if place and place != region else region
+        else:
+            place = _dedup_join([country, admin1, name])
+            display = f'{region} · {place}' if place else region
+
+        if display in seen_disp:
+            continue
+        seen_disp.add(display)
+        entries.append(
+            {
+                'display': f'{display} [在线]',
+                'region': region,
+                'place': place,
+                'country_code': cc,
+                'lat': lat_f,
+                'lon': lon_f,
+                'source': '在线搜索',
+            }
+        )
+        if len(entries) >= limit:
+            break
+    return entries
+
+
+def _parse_nominatim_results(payload: Any, limit: int) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    seen_disp: set[str] = set()
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        addr = row.get('address') if isinstance(row.get('address'), dict) else {}
+        cc = str(addr.get('country_code') or '').upper().strip()
+        country = str(addr.get('country') or '').strip()
+        state = str(addr.get('state') or addr.get('province') or addr.get('region') or '').strip()
+        city = str(addr.get('city') or addr.get('town') or addr.get('county') or addr.get('district') or '').strip()
+        name = str(row.get('name') or '').strip()
+        if not name:
+            disp_raw = str(row.get('display_name') or '').strip()
+            name = disp_raw.split(',')[0].strip() if disp_raw else ''
+        try:
+            lat_f = round(float(row['lat']), 5) if row.get('lat') is not None else None
+            lon_f = round(float(row['lon']), 5) if row.get('lon') is not None else None
+        except (TypeError, ValueError):
+            lat_f, lon_f = None, None
+        region = _region_from_country_and_coords(cc, lat_f, lon_f)
+
+        if cc in ('CN', 'HK', 'MO', 'TW'):
+            place = _dedup_join([state, city, name])
+            display = f'{region} · {place}' if place and place != region else region
+        else:
+            place = _dedup_join([country, state, city, name])
+            display = f'{region} · {place}' if place else region
+
+        if not place or display in seen_disp:
+            continue
+        seen_disp.add(display)
+        entries.append(
+            {
+                'display': f'{display} [在线]',
+                'region': region,
+                'place': place,
+                'country_code': cc,
+                'lat': lat_f,
+                'lon': lon_f,
+                'source': '在线搜索',
+            }
+        )
+        if len(entries) >= limit:
+            break
+    return entries
+
+
+def search_locations_online(
+    query: str,
+    limit: int = 8,
+    timeout: float = 5.0,
+    fetcher=None,
+) -> list[dict[str, Any]]:
+    """Search global places (counties, districts, towns, wetlands, parks) via free geocoding APIs.
+
+    Primary: Open-Meteo Geocoding API (fast, Chinese/English, no API key).
+    Fallback: OpenStreetMap Nominatim (covers wetlands, parks, nature reserves worldwide).
+    """
+    raw = str(query or '').strip()
+    if len(raw) < 2:
+        return []
+
+    cache_key = (raw.casefold(), int(limit))
+    if fetcher is None:
+        with _ONLINE_SEARCH_LOCK:
+            cached = _ONLINE_SEARCH_CACHE.get(cache_key)
+            if cached is not None:
+                return [dict(x) for x in cached]
+
+    fetch = fetcher or _fetch_json
+    encoded = urllib.parse.quote(raw)
+    endpoints = [
+        (
+            f'https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count={int(limit)}&language=zh&format=json',
+            _parse_open_meteo_results,
+        ),
+        (
+            f'https://nominatim.openstreetmap.org/search?q={encoded}&format=jsonv2&addressdetails=1&accept-language=zh-CN,en&limit={int(limit)}',
+            _parse_nominatim_results,
+        ),
+    ]
+
+    errors: list[str] = []
+    any_succeeded = False
+    for url, parser in endpoints:
+        try:
+            payload = fetch(url, timeout)
+            any_succeeded = True
+            results = parser(payload, int(limit))
+            if results:
+                if fetcher is None:
+                    with _ONLINE_SEARCH_LOCK:
+                        _ONLINE_SEARCH_CACHE[cache_key] = [dict(x) for x in results]
+                return results
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError, TypeError) as exc:
+            errors.append(str(exc))
+
+    if any_succeeded:
+        return []
+    raise RuntimeError(f'在线搜索地点失败（请检查网络，或直接从离线省级列表选择）：{"; ".join(errors[:2])}')
+
+
 def resolve_location_query(
     query: str,
     fallback_region: str = '未指定',
     source: str = '手动',
 ) -> dict[str, Any]:
-    """Resolve free-typed or catalog-selected region/country/place text into a normalized location dict."""
+    """Resolve free-typed or catalog-selected region/country/province/place text into a normalized location dict."""
     raw = str(query or '').strip()
     if not raw or raw in ('未指定', '全球', '不限') or raw.startswith('未指定（'):
         return empty_location()
 
+    # Strip display suffix like " [在线]" if user re-submitted formatted online string
+    cleaned_raw = re.sub(r'\s*\[在线\]\s*$', '', raw).strip()
+
     # 1. Exact catalog display match
-    exact = _CATALOG_BY_DISPLAY.get(raw)
+    exact = _CATALOG_BY_DISPLAY.get(cleaned_raw)
     if exact is not None:
         return {
             'region': exact['region'],
@@ -386,10 +662,10 @@ def resolve_location_query(
         }
 
     # 2. Direct match on REGIONS name
-    if raw in REGIONS:
-        cc = REGION_TO_EBIRD_CODE.get(raw, '')
+    if cleaned_raw in REGIONS:
+        cc = REGION_TO_EBIRD_CODE.get(cleaned_raw, '')
         return {
-            'region': raw,
+            'region': cleaned_raw,
             'place': '',
             'lat': None,
             'lon': None,
@@ -397,19 +673,15 @@ def resolve_location_query(
             'source': source,
         }
 
-    # 3. Direct catalog search (handles e.g. "盐城", "青海湖", "日本", "UK", "深圳湾", "东京")
-    matches = search_locations(raw, limit=3)
+    # 3. Direct catalog search (handles e.g. "江苏省", "盐城", "青海湖", "日本", "UK", "深圳湾", "东京")
+    matches = search_locations(cleaned_raw, limit=3)
     if matches:
         best = matches[0]
-        # Preserve user's custom detail if they typed a specific sub-spot (e.g. "盐城条子泥"),
-        # otherwise use the clean canonical place name from catalog.
         place_text = best['place']
         if not place_text:
-            place_text = '' if raw == best['region'] else raw
-        elif raw.lower() not in (best['place'].lower(), best['display'].lower()):
-            # Strip redundant region prefix like "中国大陆 · 青海湖" -> "青海湖"
-            cleaned = re.sub(r'^' + re.escape(best['region']) + r'[\s·\-]+', '', raw).strip()
-            # Use user's typed text when it is a specific Chinese/English place name rather than a bare alias code
+            place_text = '' if cleaned_raw == best['region'] else cleaned_raw
+        elif cleaned_raw.lower() not in (best['place'].lower(), best['display'].lower()):
+            cleaned = re.sub(r'^' + re.escape(best['region']) + r'[\s·\-]+', '', cleaned_raw).strip()
             if len(cleaned) >= 2 and cleaned.upper() != best['country_code']:
                 place_text = cleaned
         return {
@@ -422,7 +694,7 @@ def resolve_location_query(
         }
 
     # 4. Partial keyword match inside longer user input (e.g. "江苏省盐城市条子泥湿地" or "Japan Hokkaido")
-    raw_low = raw.lower()
+    raw_low = cleaned_raw.lower()
     best_partial: tuple[int, dict[str, Any]] | None = None
     for item in LOCATION_CATALOG:
         if item['region'] == '未指定':
@@ -436,7 +708,7 @@ def resolve_location_query(
 
     if best_partial is not None:
         matched = best_partial[1]
-        cleaned = re.sub(r'^' + re.escape(matched['region']) + r'[\s·\-]+', '', raw).strip()
+        cleaned = re.sub(r'^' + re.escape(matched['region']) + r'[\s·\-]+', '', cleaned_raw).strip()
         return {
             'region': matched['region'],
             'place': cleaned or matched['place'],
@@ -449,13 +721,13 @@ def resolve_location_query(
     # 5. Fallback for completely unknown custom place names
     inferred_region = fallback_region if fallback_region in REGIONS else '未指定'
     if inferred_region == '未指定':
-        if any(cue in raw for cue in _CN_PLACE_CUES):
+        if any(cue in cleaned_raw for cue in _CN_PLACE_CUES):
             inferred_region = '中国大陆'
         else:
             inferred_region = '其他'
     return {
         'region': inferred_region,
-        'place': raw,
+        'place': cleaned_raw,
         'lat': None,
         'lon': None,
         'country_code': REGION_TO_EBIRD_CODE.get(inferred_region, ''),
@@ -565,10 +837,10 @@ def parse_coordinates(text: str) -> tuple[float | None, float | None]:
     return round(lat, 6), round(lon, 6)
 
 
-def _fetch_json(url: str, timeout: float = 6.0) -> dict[str, Any]:
+def _fetch_json(url: str, timeout: float = 6.0) -> Any:
     req = urllib.request.Request(
         url,
-        headers={'User-Agent': 'BirdCull/2.3 (Desktop Wildlife Photo Culling)'},
+        headers={'User-Agent': 'BirdCull/2.4 (Desktop Wildlife Photo Culling)'},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode('utf-8'))
@@ -606,19 +878,8 @@ def detect_location_by_ip(
             lat_f = round(float(lat), 5) if lat is not None else None
             lon_f = round(float(lon), 5) if lon is not None else None
 
-            region = _COUNTRY_CODE_TO_REGION.get(cc, '')
-            if not region and lat_f is not None and lon_f is not None:
-                region = infer_region_from_coords(lat_f, lon_f)
-            if not region:
-                region = '其他'
-
-            place_parts = [p for p in (region_name, city) if p]
-            # Deduplicate e.g. "Hong Kong Hong Kong"
-            dedup_place: list[str] = []
-            for p in place_parts:
-                if p not in dedup_place:
-                    dedup_place.append(p)
-            place = ' '.join(dedup_place)
+            region = _region_from_country_and_coords(cc, lat_f, lon_f)
+            place = _dedup_join([region_name, city])
             return {
                 'region': region,
                 'place': place,

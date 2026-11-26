@@ -42,9 +42,11 @@ from ..birdid import (
     FOCUS_MODE_SHORT,
     analyze_non_bird_focus,
     normalize_focus_mode,
+    rerank_photo_for_location,
 )
 from ..cache import configured_cache, relocate_cache, save_cache_location
 from ..catalog import Library, trash_photos
+from ..ebird import fetch_ebird_local_species
 from ..exposure import MAX_EV, MIN_EV, clamp_ev
 from ..focus import aggregate_subject_scores, assess_subject_focus
 from ..grouping import group_photos
@@ -58,7 +60,7 @@ from ..runtime import (
     runtime_config_file,
     save_runtime_location,
 )
-from .dialogs import AnalyzeConfirmDialog, Settings
+from .dialogs import AnalyzeConfirmDialog, SetLocationDialog, Settings
 from .filmstrip import FilmStrip
 from .theme import STYLE
 from .viewer import Viewer
@@ -99,6 +101,11 @@ def _format_ev(ev: float) -> str:
     return f'{ev:+.2f} EV'
 
 
+def photo_date_key(photo: Photo) -> str:
+    """Return local calendar capture date string ``YYYY-MM-DD`` for a photo."""
+    return datetime.fromtimestamp(float(photo.timestamp)).strftime('%Y-%m-%d')
+
+
 class Window(QMainWindow):
     def __init__(self, cache=None):
         super().__init__()
@@ -124,6 +131,7 @@ class Window(QMainWindow):
         self.photos: list[Photo] = []
         self.current: Photo | None = None
         self.mode = '@all'
+        self.selected_date = ''
         self.sort_mode = 'score_desc'
         self.jobs: set[Job] = set()
         self.busy = False
@@ -161,6 +169,7 @@ class Window(QMainWindow):
         self.load_preferences()
         self.engine = None
         self._engine_sig: tuple | None = None
+        self._engine_det_sig: tuple | None = None
 
         self._build_ui()
         self._bind_shortcuts()
@@ -175,7 +184,7 @@ class Window(QMainWindow):
         self.statusBar().showMessage(
             f'已恢复 {len(self.photos)} 张本地照片库记录 · 拖放或点击导入（绝不复制原件）'
             if self.photos
-            else '准备就绪 · 支持导入文件夹 / 选择部分照片 / 拖放导入 · 绝不复制原件'
+            else '准备就绪 · 支持导入文件夹 / 选择部分照片 / 一键导入并识别 · 绝不复制原件'
         )
 
     def _build_ui(self) -> None:
@@ -198,20 +207,56 @@ class Window(QMainWindow):
         header.addStretch()
 
         self.import_button = self.button('＋ 导入文件夹', self.import_folder, header, 'primary')
-        self.import_files_button = self.button('＋ 选择部分照片', self.import_files, header)
+        self.import_files_button = self.button('＋ 选照片', self.import_files, header)
+
+        self.import_and_analyze_button = QPushButton('导入并识别 ▾')
+        self.import_and_analyze_button.setObjectName('primary')
+        self.import_and_analyze_button.setToolTip('导入后立即自动衔接识别或极速测焦，无需等待导入完再手动点击')
+        ia_menu = QMenu(self)
+        act_ia_folder = QAction('导入文件夹并自动识别（鸟种 + 合焦）…', self)
+        act_ia_folder.triggered.connect(lambda: self.import_and_analyze_folder(focus_only=False))
+        act_ia_files = QAction('选择部分照片并自动识别（鸟种 + 合焦）…', self)
+        act_ia_files.triggered.connect(lambda: self.import_and_analyze_files(focus_only=False))
+        ia_menu.addAction(act_ia_folder)
+        ia_menu.addAction(act_ia_files)
+        ia_menu.addSeparator()
+        act_ia_folder_fast = QAction('⚡ 导入文件夹并极速测焦（仅测合焦，不辨鸟种）…', self)
+        act_ia_folder_fast.triggered.connect(lambda: self.import_and_analyze_folder(focus_only=True))
+        act_ia_files_fast = QAction('⚡ 选择照片并极速测焦（仅测合焦，不辨鸟种）…', self)
+        act_ia_files_fast.triggered.connect(lambda: self.import_and_analyze_files(focus_only=True))
+        ia_menu.addAction(act_ia_folder_fast)
+        ia_menu.addAction(act_ia_files_fast)
+        self.import_and_analyze_button.setMenu(ia_menu)
+        header.addWidget(self.import_and_analyze_button)
+
         self.ai_button = self.button('识别所选', lambda: self.analyze('selected'), header, 'accent')
 
         self.ai_more_button = QPushButton('更多识别 ▾')
         ai_menu = QMenu(self)
+        ai_menu.aboutToShow.connect(self._refresh_ai_menu_labels)
         act_group = QAction('识别当前组', self)
         act_group.triggered.connect(lambda: self.analyze('group'))
-        act_unanalyzed = QAction('仅识别未分析照片', self)
+        self.act_analyze_same_day = QAction('📅 识别同一天全部照片', self)
+        self.act_analyze_same_day.triggered.connect(lambda: self.analyze('same_day'))
+        act_unanalyzed = QAction('仅识别未分析 / 未辨种照片', self)
         act_unanalyzed.triggered.connect(lambda: self.analyze('unanalyzed'))
         act_visible = QAction('识别当前视图全部', self)
         act_visible.triggered.connect(lambda: self.analyze('visible'))
         ai_menu.addAction(act_group)
+        ai_menu.addAction(self.act_analyze_same_day)
         ai_menu.addAction(act_unanalyzed)
         ai_menu.addAction(act_visible)
+
+        ai_menu.addSeparator()
+        act_focus_sel = QAction('⚡ 极速仅测焦 · 所选（不辨鸟种）', self)
+        act_focus_sel.triggered.connect(lambda: self.analyze('selected', focus_only=True))
+        self.act_focus_only_same_day = QAction('⚡ 极速仅测焦 · 同一天全部（不辨鸟种）', self)
+        self.act_focus_only_same_day.triggered.connect(lambda: self.analyze('same_day', focus_only=True))
+        act_focus_vis = QAction('⚡ 极速仅测焦 · 当前视图全部（不辨鸟种）', self)
+        act_focus_vis.triggered.connect(lambda: self.analyze('visible', focus_only=True))
+        ai_menu.addAction(act_focus_sel)
+        ai_menu.addAction(self.act_focus_only_same_day)
+        ai_menu.addAction(act_focus_vis)
 
         ai_menu.addSeparator()
         focus_submenu = ai_menu.addMenu('默认焦点方式（切换即保存）')
@@ -280,6 +325,13 @@ class Window(QMainWindow):
         self.search.setPlaceholderText('搜索文件名 / 中英文鸟名 / 学名')
         self.search.textChanged.connect(self.refresh_film)
         left_layout.addWidget(self.search)
+
+        self.date_filter = QComboBox()
+        self.date_filter.addItem('全部拍摄日期', '')
+        self.date_filter.setToolTip('按拍摄日期快速筛选，配合识别同一天照片与批量设置当天地点')
+        self.date_filter.currentIndexChanged.connect(self._on_date_filter_changed)
+        left_layout.addWidget(self.date_filter)
+
         self.groups = QListWidget()
         self.groups.currentItemChanged.connect(self.select_group)
         left_layout.addWidget(self.groups, 1)
@@ -497,7 +549,15 @@ class Window(QMainWindow):
         rl.addLayout(file_row)
 
         self.remove_bird_button = self.button('删除所选误检框', self.remove_bird, rl)
-        self.location_button = self.button('将设置地点应用到所选', self.apply_location, rl)
+
+        loc_row = QHBoxLayout()
+        loc_row.setContentsMargins(0, 0, 0, 0)
+        loc_row.setSpacing(6)
+        self.location_button = self.button('修改拍摄地点…', lambda: self.open_set_location_dialog('selected'), loc_row)
+        self.location_button.setToolTip('修改所选/同组/当天照片的拍摄地点，已识别鸟种免重跑模型即时重排')
+        self.same_day_loc_button = self.button('当天同地点…', lambda: self.open_set_location_dialog('same_day'), loc_row)
+        self.same_day_loc_button.setToolTip('将与当前照片同一天拍摄的全部照片一次性设为同一地点，并即时重排已识别鸟种')
+        rl.addLayout(loc_row)
 
         self.auto_advance = QCheckBox('标记后自动下一张')
         self.auto_advance.setChecked(self._pref_auto_advance)
@@ -760,7 +820,9 @@ class Window(QMainWindow):
         batch_widgets = (
             self.remove_bird_button,
             self.location_button,
+            self.same_day_loc_button,
             self.import_files_button,
+            self.import_and_analyze_button,
             self.ai_all_button,
             self.ai_more_button,
             self.import_button,
@@ -772,6 +834,7 @@ class Window(QMainWindow):
             self.recycle_button,
             self.recycle_all_button,
             self.roi_button,
+            self.date_filter,
         )
         for w in batch_widgets:
             w.setEnabled(not locked)
@@ -883,6 +946,13 @@ class Window(QMainWindow):
             json.dumps(payload, ensure_ascii=False, indent=2), 'utf-8'
         )
 
+    def _engine_detector_signature(self) -> tuple:
+        """Detector + cache fingerprint used to reuse YOLO across focus-only and full modes."""
+        return (
+            str(self.detector or '').strip(),
+            str((self.library.cache / 'bioclip').resolve()),
+        )
+
     def _engine_signature(self) -> tuple:
         """Identity fingerprint of the heavy AI weights currently required.
 
@@ -989,11 +1059,42 @@ class Window(QMainWindow):
         menu.addAction(act_copy)
 
         menu.addSeparator()
-        act_analyze = QAction('识别所选照片', menu)
-        act_analyze.setEnabled(not (self.busy or self.analyzing))
+        locked = self.busy or self.analyzing
+        day_str = photo_date_key(photo)
+        day_count = len(self.photos_on_date(day_str))
+
+        act_analyze = QAction('识别所选照片（鸟种 + 合焦）', menu)
+        act_analyze.setEnabled(not locked)
         act_analyze.triggered.connect(lambda: self.analyze('selected'))
         menu.addAction(act_analyze)
 
+        act_focus_only = QAction('⚡ 仅测算合焦精度（所选 · 极速，不辨鸟种）', menu)
+        act_focus_only.setEnabled(not locked)
+        act_focus_only.triggered.connect(lambda: self.analyze('selected', focus_only=True))
+        menu.addAction(act_focus_only)
+
+        act_day_analyze = QAction(f'📅 识别同一天全部照片 ({day_str} · {day_count} 张)', menu)
+        act_day_analyze.setEnabled(not locked and day_count > 0)
+        act_day_analyze.triggered.connect(lambda: self.analyze('same_day', date_str=day_str))
+        menu.addAction(act_day_analyze)
+
+        act_day_focus = QAction(f'⚡ 仅测焦同一天全部照片 ({day_str} · {day_count} 张)', menu)
+        act_day_focus.setEnabled(not locked and day_count > 0)
+        act_day_focus.triggered.connect(lambda: self.analyze('same_day', focus_only=True, date_str=day_str))
+        menu.addAction(act_day_focus)
+
+        menu.addSeparator()
+        act_loc_sel = QAction('📍 修改所选照片拍摄地点…（免重跑模型即时重排）', menu)
+        act_loc_sel.setEnabled(not locked)
+        act_loc_sel.triggered.connect(lambda: self.open_set_location_dialog('selected', anchor_photo=photo))
+        menu.addAction(act_loc_sel)
+
+        act_loc_day = QAction(f'📍 将当天全部照片设为同一地点 ({day_str} · {day_count} 张)…', menu)
+        act_loc_day.setEnabled(not locked and day_count > 0)
+        act_loc_day.triggered.connect(lambda: self.open_set_location_dialog('same_day', anchor_photo=photo))
+        menu.addAction(act_loc_day)
+
+        menu.addSeparator()
         act_pick = QAction('✓ 标记为保留 (P)', menu)
         act_pick.setEnabled(not self.busy)
         act_pick.triggered.connect(lambda: self.mark('pick'))
@@ -1051,6 +1152,7 @@ class Window(QMainWindow):
             self.full_pending = None
             self.engine = None
             self._engine_sig = None
+            self._engine_det_sig = None
             for attr in ('detector', 'classifier'):
                 path = Path(getattr(self, attr))
                 if migrate and path.is_absolute() and path.resolve().is_relative_to(old_root):
@@ -1124,6 +1226,7 @@ class Window(QMainWindow):
                         # Only drop loaded weights when model/detector/cache/API endpoint actually changed!
                         self.engine = None
                         self._engine_sig = None
+                        self._engine_det_sig = None
                     else:
                         self._sync_engine_options()
                 new_cache = dialog.cache_path.text().strip()
@@ -1144,6 +1247,18 @@ class Window(QMainWindow):
             except (OSError, ValueError) as exc:
                 self.error(str(exc))
 
+    @staticmethod
+    def _expand_source_paths(sources) -> list[Path]:
+        raw_list = [sources] if isinstance(sources, (str, Path)) else list(sources)
+        expanded: list[Path] = []
+        for item in raw_list:
+            p = Path(item)
+            if p.is_dir():
+                expanded.extend(discover(p))
+            elif p.is_file() and not p.is_symlink() and p.suffix.lower() in SUPPORTED:
+                expanded.append(p)
+        return list(dict.fromkeys(p.resolve() for p in expanded))
+
     def import_files(self) -> None:
         names, _ = QFileDialog.getOpenFileNames(
             self,
@@ -1159,23 +1274,66 @@ class Window(QMainWindow):
         if folder:
             self.import_path(Path(folder))
 
+    def import_and_analyze_files(self, focus_only: bool = False) -> None:
+        names, _ = QFileDialog.getOpenFileNames(
+            self,
+            '选择照片并导入后立即识别（可多选，不复制原件）',
+            '',
+            '照片 (' + ' '.join('*' + ext for ext in sorted(SUPPORTED)) + ')',
+        )
+        if names:
+            self.import_and_analyze_paths([Path(name) for name in names], focus_only=focus_only)
+
+    def import_and_analyze_folder(self, focus_only: bool = False) -> None:
+        folder = QFileDialog.getExistingDirectory(self, '选择文件夹并导入后立即识别（绝不复制原件）')
+        if folder:
+            self.import_and_analyze_paths(Path(folder), focus_only=focus_only)
+
+    def import_and_analyze_paths(
+        self,
+        sources,
+        *,
+        focus_only: bool = False,
+        plan: dict[str, Any] | None = None,
+    ) -> None:
+        """Import files/folder and automatically start recognition/focus analysis right after import completes."""
+        if self.busy or self.analyzing:
+            return
+        paths = self._expand_source_paths(sources)
+        if not paths:
+            self.statusBar().showMessage('所选路径下未找到可导入的照片文件')
+            return
+
+        if plan is None:
+            dialog = AnalyzeConfirmDialog(
+                self,
+                '待导入的',
+                len(paths),
+                default_focus_only=focus_only,
+                is_import_and_analyze=True,
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            plan = self._extract_analyze_plan(dialog)
+
+        self.import_paths(paths, auto_analyze_plan=plan)
+
     def import_path(self, root: Path) -> None:
         self.import_paths(root)
 
-    def import_paths(self, sources) -> None:
+    def import_paths(self, sources, *, auto_analyze_plan: dict[str, Any] | None = None) -> None:
         existing = {p.path: p.signature for p in self.photos}
         default_loc = dict(self.location)
+        if auto_analyze_plan is not None and not auto_analyze_plan.get('focus_only'):
+            plan_loc = auto_analyze_plan.get('location')
+            if isinstance(plan_loc, dict) and (
+                plan_loc.get('region', '未指定') != '未指定' or plan_loc.get('place')
+            ):
+                default_loc = dict(plan_loc)
 
         def work(progress):
-            raw_list = [sources] if isinstance(sources, (str, Path)) else list(sources)
-            expanded: list[Path] = []
-            for item in raw_list:
-                p = Path(item)
-                if p.is_dir():
-                    expanded.extend(discover(p))
-                elif p.is_file() and not p.is_symlink() and p.suffix.lower() in SUPPORTED:
-                    expanded.append(p)
-            paths = list(dict.fromkeys(p.resolve() for p in expanded))
+            paths = self._expand_source_paths(sources)
+            resolved_strs = [str(p) for p in paths]
             added: list[Photo] = []
             errors: list[str] = []
             for n, path in enumerate(paths):
@@ -1192,10 +1350,10 @@ class Window(QMainWindow):
                 except Exception as exc:
                     errors.append(f'{path.name}: {exc}')
                 progress.emit(n + 1, max(1, len(paths)), f'导入 {n + 1}/{len(paths)} · {path.name}')
-            return added, errors
+            return added, errors, resolved_strs
 
         def done(result):
-            added, errors = result
+            added, errors, resolved_strs = result
             replaced_paths = {p.path for p in added}
             self.photos = [p for p in self.photos if p.path not in replaced_paths] + added
 
@@ -1217,6 +1375,16 @@ class Window(QMainWindow):
             if errors:
                 self.error('\n'.join(errors[:20]))
 
+            # Seamlessly chain into recognition inside done() before finished clears self.jobs
+            if auto_analyze_plan is not None and not self.cancelled:
+                target_set = set(resolved_strs)
+                targets = sorted(
+                    (p for p in self.photos if p.path in target_set),
+                    key=lambda p: (p.timestamp, p.path),
+                )
+                if targets:
+                    self._start_analyze_targets(targets, auto_analyze_plan)
+
         self.run_job(work, done, blocking=True)
 
     def persist(self, photos: list[Photo] | None = None) -> None:
@@ -1224,6 +1392,48 @@ class Window(QMainWindow):
             self.library.save(self.photos if photos is None else photos)
         except Exception as exc:
             self.error(f'保存照片库失败：{exc}')
+
+    def available_dates(self) -> list[tuple[str, int]]:
+        counts: dict[str, int] = {}
+        for p in self.photos:
+            d = photo_date_key(p)
+            counts[d] = counts.get(d, 0) + 1
+        return sorted(counts.items(), key=lambda kv: kv[0], reverse=True)
+
+    def photos_on_date(self, date_str: str) -> list[Photo]:
+        if not date_str:
+            return []
+        return sorted(
+            (p for p in self.photos if photo_date_key(p) == date_str),
+            key=lambda p: (p.timestamp, p.path),
+        )
+
+    def current_date_key(self, anchor_photo: Photo | None = None) -> str:
+        ref = anchor_photo or self.current
+        if ref is not None:
+            return photo_date_key(ref)
+        if self.selected_date:
+            return self.selected_date
+        dates = self.available_dates()
+        return dates[0][0] if dates else ''
+
+    def _refresh_ai_menu_labels(self) -> None:
+        day = self.current_date_key()
+        cnt = len(self.photos_on_date(day)) if day else 0
+        if day and cnt:
+            self.act_analyze_same_day.setText(f'📅 识别同一天全部照片 ({day} · {cnt} 张)')
+            self.act_analyze_same_day.setEnabled(True)
+            self.act_focus_only_same_day.setText(f'⚡ 极速仅测焦 · 同一天全部 ({day} · {cnt} 张)')
+            self.act_focus_only_same_day.setEnabled(True)
+        else:
+            self.act_analyze_same_day.setText('📅 识别同一天全部照片')
+            self.act_analyze_same_day.setEnabled(False)
+            self.act_focus_only_same_day.setText('⚡ 极速仅测焦 · 同一天全部（不辨鸟种）')
+            self.act_focus_only_same_day.setEnabled(False)
+
+    def _on_date_filter_changed(self) -> None:
+        self.selected_date = str(self.date_filter.currentData() or '')
+        self.refresh_film()
 
     def _on_sort_changed(self) -> None:
         self.sort_mode = str(self.sort_combo.currentData() or 'score_desc')
@@ -1235,7 +1445,7 @@ class Window(QMainWindow):
         for p in grp_photos:
             for b in p.birds:
                 sp = str(b.get('species', ''))
-                if sp and '待确认' not in sp:
+                if sp and '待确认' not in sp and '未辨种' not in sp:
                     top_sp = sp.split(' / ')[0].removeprefix('疑似：')
                     break
             if top_sp:
@@ -1244,6 +1454,21 @@ class Window(QMainWindow):
         return f'组 {index:02d}  ({len(grp_photos)} 张){extra}\n{datetime.fromtimestamp(grp_photos[0].timestamp):%m-%d %H:%M}'
 
     def refresh_groups(self) -> None:
+        # Refresh shooting-date dropdown cleanly while preserving active filter when still valid
+        dates = self.available_dates()
+        prev_date = self.selected_date
+        self.date_filter.blockSignals(True)
+        self.date_filter.clear()
+        self.date_filter.addItem(f'全部拍摄日期（{len(self.photos)} 张）', '')
+        chosen_date_idx = 0
+        for idx, (day_str, cnt) in enumerate(dates, 1):
+            self.date_filter.addItem(f'{day_str}  ({cnt} 张)', day_str)
+            if day_str == prev_date:
+                chosen_date_idx = idx
+        self.date_filter.setCurrentIndex(chosen_date_idx)
+        self.selected_date = str(self.date_filter.currentData() or '')
+        self.date_filter.blockSignals(False)
+
         mode = self.mode
         self.groups.blockSignals(True)
         self.groups.clear()
@@ -1305,6 +1530,9 @@ class Window(QMainWindow):
             elif not self.mode.startswith('@') and p.group != self.mode:
                 continue
 
+            if self.selected_date and photo_date_key(p) != self.selected_date:
+                continue
+
             if query:
                 haystack = [Path(p.path).name, p.location.get('place', ''), p.location.get('region', '')]
                 for b in p.birds:
@@ -1329,7 +1557,8 @@ class Window(QMainWindow):
         name = Path(p.path).name
         if p.ai_status != '未分析':
             if p.bird_count:
-                sub = f'{p.score:.1f}分 · {p.bird_count}只鸟'
+                tag = '测焦' if '仅测焦' in p.ai_status else f'{p.bird_count}只鸟'
+                sub = f'{p.score:.1f}分 · {tag}'
             elif p.subject_count:
                 sub = f'{p.score:.1f}分 · 通用主体'
             else:
@@ -1640,17 +1869,127 @@ class Window(QMainWindow):
 
         self.run_job(work, done, blocking=True)
 
+    def set_location_for_targets(
+        self,
+        targets: list[Photo],
+        location: dict[str, Any],
+        *,
+        scope_label: str = '',
+    ) -> dict[str, int]:
+        """Assign location to targets and instantly re-rank already-recognized birds with ZERO model invocation."""
+        if not targets:
+            return {'updated': 0, 'reranked': 0, 'legacy_updated': 0}
+
+        norm_loc = normalize_location(location)
+        local_species: set[str] | None = None
+        ebird_key = str((self.api_config or {}).get('ebird_api_key', '') or '').strip()
+        if ebird_key and self.use_regional_prior:
+            try:
+                local_species = fetch_ebird_local_species(
+                    ebird_key, norm_loc, cache_dir=self.library.cache, timeout=3.5
+                )
+            except Exception:
+                local_species = None
+
+        total_reranked = 0
+        total_legacy = 0
+        affected_groups: set[str] = set()
+        for photo in targets:
+            stats = rerank_photo_for_location(
+                photo,
+                location,
+                use_regional_prior=self.use_regional_prior,
+                local_species=local_species,
+            )
+            total_reranked += stats['reranked']
+            total_legacy += stats['legacy_updated']
+            if photo.group:
+                affected_groups.add(photo.group)
+
+        self.persist(targets)
+        for photo in targets:
+            self._update_film_item_text(photo)
+        for gid in affected_groups:
+            self._update_group_sidebar_label(gid)
+        if self.current is not None and any(p.signature == self.current.signature for p in targets):
+            self.viewer.redraw_overlays()
+        self.update_info()
+
+        loc_text = format_location(norm_loc)
+        prefix = f'已将{scope_label} {len(targets)} 张照片拍摄地点设为「{loc_text}」（未改写原件）'
+        if total_reranked > 0 and total_legacy > 0:
+            msg = f'{prefix} · 已即时重排 {total_reranked} 只鸟种（免重跑模型），另 {total_legacy} 只旧记录已刷新本地标记'
+        elif total_reranked > 0:
+            msg = f'{prefix} · 已即时重排 {total_reranked} 只已识别鸟种（无需重新调用模型）'
+        elif total_legacy > 0:
+            msg = f'{prefix} · 已刷新 {total_legacy} 只旧记录本地标记（旧缓存无原始特征，如需重算候选种可重新识别）'
+        else:
+            msg = prefix
+        self.statusBar().showMessage(msg)
+        return {'updated': len(targets), 'reranked': total_reranked, 'legacy_updated': total_legacy}
+
+    def open_set_location_dialog(
+        self,
+        default_scope: str = 'selected',
+        anchor_photo: Photo | None = None,
+    ) -> None:
+        if self.busy or self.analyzing:
+            return
+        if not self.photos:
+            self.statusBar().showMessage('请先导入照片')
+            return
+
+        anchor = anchor_photo or self.current or (self.selected_photos()[0] if self.selected_photos() else None)
+        selected_targets = self.selected_photos() or ([anchor] if anchor else [])
+        group_targets = (
+            [p for p in self.photos if p.group == anchor.group]
+            if (anchor is not None and anchor.group)
+            else []
+        )
+        day_str = self.current_date_key(anchor)
+        day_targets = self.photos_on_date(day_str) if day_str else []
+        visible_targets = self.visible_photos()
+
+        initial_loc = (
+            anchor.location
+            if (anchor is not None and (anchor.location.get('region', '未指定') != '未指定' or anchor.location.get('place')))
+            else self.location
+        )
+        dialog = SetLocationDialog(
+            self,
+            initial_loc,
+            selected_count=len(selected_targets),
+            group_count=len(group_targets),
+            same_day_date=day_str,
+            same_day_count=len(day_targets),
+            visible_count=len(visible_targets),
+            default_scope=default_scope,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        chosen_loc = dialog.location_payload()
+        scope = dialog.selected_scope()
+        if dialog.should_save_default():
+            self.location = dict(chosen_loc)
+            self.save_preferences()
+
+        if scope == 'same_day':
+            self.set_location_for_targets(day_targets, chosen_loc, scope_label=f'{day_str} 当天全部')
+        elif scope == 'group':
+            self.set_location_for_targets(group_targets, chosen_loc, scope_label='当前组全部')
+        elif scope == 'visible':
+            self.set_location_for_targets(visible_targets, chosen_loc, scope_label='当前视图全部')
+        else:
+            self.set_location_for_targets(selected_targets, chosen_loc, scope_label='所选')
+
     def apply_location(self) -> None:
         if self.busy or self.analyzing:
             return
         targets = self.selected_photos()
         if not targets:
             return
-        for photo in targets:
-            photo.location = dict(self.location)
-        self.persist(targets)
-        self.update_info()
-        self.statusBar().showMessage(f'已更新 {len(targets)} 张照片的拍摄地点（未改写原件）')
+        self.set_location_for_targets(targets, self.location, scope_label='所选')
 
     def remove_bird(self) -> None:
         if self.busy or self.analyzing or not self.current:
@@ -1815,38 +2154,10 @@ class Window(QMainWindow):
 
         self.run_job(work, done, item_done=self._apply_live_photo_result, analyzing=True)
 
-    def analyze(self, scope: str = 'selected') -> None:
-        if not self.photos or self.busy or self.analyzing:
-            return
-        if scope == 'visible':
-            targets = self.visible_photos()
-        elif scope == 'group':
-            if self.current and self.current.group:
-                targets = [p for p in self.photos if p.group == self.current.group]
-            else:
-                targets = self.visible_photos()
-        elif scope == 'unanalyzed':
-            targets = [p for p in self.visible_photos() if p.ai_status == '未分析']
-        else:
-            targets = self.selected_photos()
-
-        if not targets:
-            self.statusBar().showMessage('当前范围内没有需要识别的照片')
-            return
-
-        scope_desc = {
-            'selected': '明确选中的',
-            'group': '当前连拍组内的',
-            'unanalyzed': '尚未分析的',
-            'visible': '当前视图全部',
-        }.get(scope, '选中的')
-
-        dialog = AnalyzeConfirmDialog(self, scope_desc, len(targets))
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
+    def _extract_analyze_plan(self, dialog: AnalyzeConfirmDialog) -> dict[str, Any]:
         chosen_loc = dialog.selected_location()
         chosen_focus_mode = dialog.selected_focus_mode()
+        focus_only = dialog.is_focus_only() if hasattr(dialog, 'is_focus_only') else False
         override_loc = dialog.should_override_photo_location()
         save_def_loc = dialog.should_save_default_location()
         save_def_focus = dialog.should_save_default_focus()
@@ -1858,10 +2169,86 @@ class Window(QMainWindow):
         if save_def_loc or save_def_focus:
             self.save_preferences()
 
-        expected_sig = self._engine_signature()
-        if self.engine is not None and self._engine_sig is not None and self._engine_sig != expected_sig:
-            self.engine = None
-            self._engine_sig = None
+        return {
+            'location': dict(chosen_loc),
+            'focus_mode': chosen_focus_mode,
+            'override_loc': bool(override_loc),
+            'focus_only': bool(focus_only),
+        }
+
+    def analyze(
+        self,
+        scope: str = 'selected',
+        *,
+        focus_only: bool = False,
+        date_str: str | None = None,
+    ) -> None:
+        if not self.photos or self.busy or self.analyzing:
+            return
+        day_label = ''
+        if scope == 'visible':
+            targets = self.visible_photos()
+        elif scope == 'group':
+            if self.current and self.current.group:
+                targets = [p for p in self.photos if p.group == self.current.group]
+            else:
+                targets = self.visible_photos()
+        elif scope == 'same_day':
+            day_label = date_str or self.current_date_key()
+            targets = self.photos_on_date(day_label) if day_label else []
+        elif scope == 'unanalyzed':
+            if focus_only:
+                targets = [p for p in self.visible_photos() if p.ai_status == '未分析']
+            else:
+                targets = [
+                    p for p in self.visible_photos()
+                    if p.ai_status == '未分析' or '仅测焦' in p.ai_status
+                ]
+        else:
+            targets = self.selected_photos()
+
+        if not targets:
+            self.statusBar().showMessage('当前范围内没有需要识别的照片')
+            return
+
+        scope_desc = {
+            'selected': '明确选中的',
+            'group': '当前连拍组内的',
+            'same_day': f' {day_label} 当天全部' if day_label else '同一天全部',
+            'unanalyzed': '尚未分析/未辨种的',
+            'visible': '当前视图全部',
+        }.get(scope, '选中的')
+
+        dialog = AnalyzeConfirmDialog(self, scope_desc, len(targets), default_focus_only=focus_only)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        plan = self._extract_analyze_plan(dialog)
+        self._start_analyze_targets(targets, plan)
+
+    def _start_analyze_targets(self, targets: list[Photo], plan: dict[str, Any]) -> None:
+        if not targets:
+            return
+        chosen_loc = dict(plan.get('location') or self.location)
+        chosen_focus_mode = normalize_focus_mode(plan.get('focus_mode') or self.focus_mode)
+        override_loc = bool(plan.get('override_loc', False))
+        focus_only = bool(plan.get('focus_only', False))
+
+        expected_full_sig = self._engine_signature()
+        expected_det_sig = self._engine_detector_signature()
+        cur_det_sig = getattr(self, '_engine_det_sig', None)
+
+        if self.engine is not None:
+            if focus_only:
+                if cur_det_sig is not None and cur_det_sig != expected_det_sig:
+                    self.engine = None
+                    self._engine_sig = None
+                    self._engine_det_sig = None
+            else:
+                if self._engine_sig is not None and self._engine_sig != expected_full_sig:
+                    self.engine = None
+                    self._engine_sig = None
+                    self._engine_det_sig = None
         if self.engine is not None:
             self._sync_engine_options(focus_mode=chosen_focus_mode)
 
@@ -1870,21 +2257,32 @@ class Window(QMainWindow):
             from ..birdid import BirdAnalysisEngine
 
             need_init = self.engine is None
-            init_weight = 150 if need_init else 0  # 0.0% -> 15.0% for model init, 15.0% -> 100.0% for photos
+            need_upgrade_cls = (
+                (not need_init)
+                and (not focus_only)
+                and (not getattr(self.engine, 'classifier_loaded', True))
+                and hasattr(self.engine, 'ensure_classifier_loaded')
+            )
+            init_weight = 150 if (need_init or need_upgrade_cls) else 0
             photo_span = 1000 - init_weight
 
+            def _init_progress(cur: int, tot: int, msg: str) -> None:
+                frac = float(cur) / float(max(1, tot))
+                val = int(round(10 + frac * max(1, init_weight - 10)))
+                progress.emit(min(init_weight, max(5, val)), 1000, msg)
+
             if need_init:
-                progress.emit(5, 1000, '首次加载检测与鸟种识别模型（加载后将常驻显存/内存）…')
+                init_msg = (
+                    '首次加载目标检测模型（极速测焦模式，跳过 BioCLIP 大模型）…'
+                    if focus_only
+                    else '首次加载检测与鸟种识别模型（加载后将常驻显存/内存）…'
+                )
+                progress.emit(5, 1000, init_msg)
                 detector = self.detector
                 if detector in ('yolo11n.pt', 'yolo11s-seg.pt', 'yolo11m-seg.pt', 'yolo11l-seg.pt'):
                     detector = str(self.library.cache / detector)
 
-                def _init_progress(cur: int, tot: int, msg: str) -> None:
-                    frac = float(cur) / float(max(1, tot))
-                    val = int(round(10 + frac * (init_weight - 10)))
-                    progress.emit(min(init_weight, max(5, val)), 1000, msg)
-
-                self.engine = BirdAnalysisEngine(
+                engine_kwargs = dict(
                     detector=detector,
                     classifier=self.classifier,
                     min_area=self.min_bird_area,
@@ -1896,15 +2294,31 @@ class Window(QMainWindow):
                     api_config=self.api_config,
                     progress=_init_progress,
                 )
-                self._engine_sig = expected_sig
-                progress.emit(init_weight, 1000, f'模型已加载并常驻 ({self.engine.device})，开始逐张识别…')
+                if focus_only:
+                    try:
+                        self.engine = BirdAnalysisEngine(**engine_kwargs, load_classifier=False)
+                    except TypeError:
+                        self.engine = BirdAnalysisEngine(**engine_kwargs)
+                else:
+                    self.engine = BirdAnalysisEngine(**engine_kwargs)
+                self._engine_sig = expected_full_sig
+                self._engine_det_sig = expected_det_sig
+                ready_verb = '开始极速测焦…' if focus_only else '开始逐张识别…'
+                progress.emit(init_weight, 1000, f'模型已加载并常驻 ({self.engine.device})，{ready_verb}')
+            elif need_upgrade_cls:
+                progress.emit(5, 1000, '复用已常驻检测模型，按需补加载鸟种分类模型…')
+                self.engine.ensure_classifier_loaded(progress=_init_progress)
+                self._sync_engine_options(focus_mode=chosen_focus_mode)
+                progress.emit(init_weight, 1000, f'分类模型加载完成 ({self.engine.device})，开始逐张识别…')
             else:
                 self._sync_engine_options(focus_mode=chosen_focus_mode)
-                progress.emit(1, 1000, f'复用已常驻模型 ({self.engine.device})，开始逐张识别…')
+                ready_verb = '极速测焦（跳过鸟种模型）…' if focus_only else '开始逐张识别…'
+                progress.emit(1, 1000, f'复用已常驻模型 ({self.engine.device})，{ready_verb}')
 
             results: list[Photo] = []
             errors: list[str] = []
             total = max(1, len(targets))
+            stage_prefix = '极速测焦' if focus_only else '识别与测焦'
             for n, p in enumerate(targets):
                 if self.cancelled:
                     break
@@ -1913,27 +2327,48 @@ class Window(QMainWindow):
                 slice_start = init_weight + (photo_span * n) / total
                 slice_width = photo_span / total
 
-                def _sub_progress(frac: float, stage: str, _s=slice_start, _w=slice_width, _idx=n, _nm=name) -> None:
+                def _sub_progress(
+                    frac: float,
+                    stage: str,
+                    _s=slice_start,
+                    _w=slice_width,
+                    _idx=n,
+                    _nm=name,
+                    _pfx=stage_prefix,
+                ) -> None:
                     val = int(round(_s + frac * _w))
                     progress.emit(
                         min(1000, max(0, val)),
                         1000,
-                        f'识别与测焦 {_idx + 1}/{total} · {_nm} · {stage}',
+                        f'{_pfx} {_idx + 1}/{total} · {_nm} · {stage}',
                     )
 
                 try:
-                    if override_loc or not copy.location or (
-                        copy.location.get('region', '未指定') == '未指定' and not copy.location.get('place')
+                    if (not focus_only) and (
+                        override_loc
+                        or not copy.location
+                        or (
+                            copy.location.get('region', '未指定') == '未指定'
+                            and not copy.location.get('place')
+                        )
                     ):
                         copy.location = dict(chosen_loc)
                     try:
-                        self.engine.analyze(copy, sub_progress=_sub_progress, focus_mode=chosen_focus_mode)
+                        self.engine.analyze(
+                            copy,
+                            sub_progress=_sub_progress,
+                            focus_mode=chosen_focus_mode,
+                            classify_species=not focus_only,
+                        )
                     except TypeError:
                         try:
-                            self.engine.analyze(copy, sub_progress=_sub_progress)
+                            self.engine.analyze(copy, sub_progress=_sub_progress, focus_mode=chosen_focus_mode)
                         except TypeError:
-                            # Backward compatibility for custom/mocked engines
-                            self.engine.analyze(copy)
+                            try:
+                                self.engine.analyze(copy, sub_progress=_sub_progress)
+                            except TypeError:
+                                # Backward compatibility for custom/mocked engines
+                                self.engine.analyze(copy)
                     results.append(copy)
                     item_done.emit(copy)
                 except Exception as exc:
@@ -1950,7 +2385,8 @@ class Window(QMainWindow):
             results, errors = res
             self.persist()
             self.refresh_groups()
-            self.statusBar().showMessage(f'分析完成 {len(results)} 张，失败 {len(errors)} 张')
+            done_verb = '极速测焦完成' if focus_only else '分析完成'
+            self.statusBar().showMessage(f'{done_verb} {len(results)} 张，失败 {len(errors)} 张')
             if errors:
                 self.error('\n'.join(errors[:20]))
 

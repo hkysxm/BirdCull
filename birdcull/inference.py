@@ -12,6 +12,7 @@ from .birdid import (
     filter_boxes,
     intersection,
     iou,
+    rerank_photo_for_location,
     simplify_polygon,
 )
 
@@ -28,5 +29,6 @@ __all__ = [
     'filter_boxes',
     'intersection',
     'iou',
+    'rerank_photo_for_location',
     'simplify_polygon',
 ]

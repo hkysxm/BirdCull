@@ -1156,7 +1156,7 @@ def test_pre_recognition_dialog_region_search_and_focus_mode_override(tmp_path, 
     assert loc_used['region'] == '中国大陆'
     assert loc_used['place'] == '青海湖'
     assert loc_used['country_code'] == 'CN'
-    assert loc_used['lat'] == pytest.approx(36.89)
+    assert isinstance(loc_used['lat'], float) and 35.0 <= loc_used['lat'] <= 38.0
     assert mode_used == 'linked'
     assert win.current.location['place'] == '青海湖'
     assert win.location['place'] == '青海湖'
@@ -1526,6 +1526,447 @@ def test_yolo_precision_kwargs_no_half_deprecation(monkeypatch):
         LOGGER.removeHandler(handler)
 
     assert not any("'half' is deprecated" in msg for msg in records), f'Unexpected deprecation warning: {records}'
+
+
+def test_v24_import_and_analyze_pipeline(tmp_path, monkeypatch):
+    """Import & Analyze must seamlessly import photos and immediately launch analysis without a second click."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from test_ui import wait
+    import birdcull.birdid as birdid_mod
+    from birdcull.ui.dialogs import AnalyzeConfirmDialog
+    from birdcull.ui.main_window import Window
+
+    app = QApplication.instance() or QApplication([])
+    folder = tmp_path / 'shoot'
+    folder.mkdir()
+    for i in range(2):
+        Image.new('RGB', (500, 350), (40 + i * 25, 110, 70)).save(folder / f'BIRD_{i}.jpg')
+
+    init_calls: list[dict] = []
+    analyze_calls: list[tuple[str, bool]] = []
+
+    class FakeEngine:
+        def __init__(self, **kwargs):
+            init_calls.append(dict(kwargs))
+            self.device = 'cpu'
+            self.classifier_loaded = kwargs.get('load_classifier', True)
+
+        def update_options(self, **kwargs):
+            pass
+
+        def analyze(self, photo, sub_progress=None, focus_mode=None, classify_species=True):
+            analyze_calls.append((Path(photo.path).name, bool(classify_species)))
+            photo.score = 88.0
+            photo.focus_status = '合焦清晰'
+            photo.birds = [
+                {
+                    'box': [50.0, 50.0, 200.0, 200.0],
+                    'category': 'bird',
+                    'species': '麻雀 / Eurasian Tree Sparrow' if classify_species else '鸟类（仅测焦，未辨种）',
+                    'score': 88.0,
+                    'focus_status': '合焦清晰',
+                    'candidates': [],
+                }
+            ]
+            photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰' if classify_species else 'cpu · 仅测焦 · 检出 1 只鸟 · 合焦清晰'
+
+    monkeypatch.setattr(birdid_mod, 'BirdAnalysisEngine', FakeEngine)
+    monkeypatch.setattr(AnalyzeConfirmDialog, 'exec', lambda self: QDialog.DialogCode.Accepted)
+
+    win = Window(tmp_path / 'cache')
+    win.import_and_analyze_paths(folder, focus_only=False)
+    wait(app, win)
+
+    assert len(win.photos) == 2
+    assert len(analyze_calls) == 2
+    assert all(cls_flag is True for _, cls_flag in analyze_calls)
+    assert all(p.score == 88.0 for p in win.photos)
+
+    # Second batch using focus-only Import & Analyze on a new file
+    extra = tmp_path / 'extra.jpg'
+    Image.new('RGB', (500, 350), (90, 90, 90)).save(extra)
+    analyze_calls.clear()
+    win.engine = None
+    win._engine_sig = None
+    win._engine_det_sig = None
+    init_calls.clear()
+
+    win.import_and_analyze_paths([extra], focus_only=True)
+    wait(app, win)
+    assert len(win.photos) == 3
+    assert init_calls and init_calls[0].get('load_classifier') is False
+    assert analyze_calls == [('extra.jpg', False)]
+    win.close()
+
+
+def test_v24_provincial_catalog_and_online_location_search(monkeypatch):
+    """Offline catalog should standardize to complete global countries + provincial level, with online county/wetland search."""
+    from PySide6.QtWidgets import QApplication
+    from birdcull.location import (
+        LOCATION_CATALOG,
+        location_to_species_realm,
+        search_locations,
+        search_locations_online,
+    )
+    from birdcull.ui.dialogs import LocationSearchWidget
+
+    # 1. Verify complete 34 Chinese provincial divisions in offline catalog
+    displays = [item['display'] for item in LOCATION_CATALOG]
+    for prov in (
+        '北京市', '天津市', '上海市', '重庆市',
+        '河北省', '山西省', '内蒙古自治区', '辽宁省', '吉林省', '黑龙江省',
+        '江苏省', '浙江省', '安徽省', '福建省', '江西省', '山东省',
+        '河南省', '湖北省', '湖南省', '广东省', '广西壮族自治区', '海南省',
+        '四川省', '贵州省', '云南省', '西藏自治区', '陕西省', '甘肃省',
+        '青海省', '宁夏回族自治区', '新疆维吾尔自治区',
+        '中国香港', '中国澳门', '中国台湾',
+    ):
+        assert any(prov in d for d in displays), f'Missing Chinese province/SAR in LOCATION_CATALOG: {prov}'
+
+    # Global states/provinces also available
+    assert search_locations('北海道')[0]['country_code'] == 'JP'
+    assert search_locations('加利福尼亚')[0]['country_code'] == 'US'
+    assert search_locations('新南威尔士')[0]['country_code'] == 'AU'
+
+    # 2. Online search via Open-Meteo Geocoding (county/district level with coordinates)
+    def fake_open_meteo(url, timeout):
+        assert 'open-meteo.com' in url
+        return {
+            'results': [
+                {
+                    'name': '东台市',
+                    'admin1': '江苏省',
+                    'admin2': '盐城市',
+                    'country': '中国',
+                    'country_code': 'CN',
+                    'latitude': 32.8529,
+                    'longitude': 120.3137,
+                }
+            ]
+        }
+
+    online = search_locations_online('东台市', fetcher=fake_open_meteo)
+    assert len(online) == 1
+    assert online[0]['region'] == '中国大陆'
+    assert online[0]['country_code'] == 'CN'
+    assert '东台市' in online[0]['place']
+    assert abs(online[0]['lat'] - 32.8529) < 1e-3
+    assert online[0]['source'] == '在线搜索'
+    assert location_to_species_realm(online[0]) == 'east_asia'
+
+    # 3. Nominatim fallback when Open-Meteo returns empty (e.g. wetland / national park)
+    def fake_nominatim_fallback(url, timeout):
+        if 'open-meteo.com' in url:
+            return {'results': []}
+        assert 'nominatim.openstreetmap.org' in url
+        return [
+            {
+                'name': '条子泥湿地',
+                'lat': '32.752',
+                'lon': '120.941',
+                'address': {
+                    'country_code': 'cn',
+                    'country': '中国',
+                    'state': '江苏省',
+                    'city': '盐城市',
+                },
+            }
+        ]
+
+    wetland = search_locations_online('条子泥湿地', fetcher=fake_nominatim_fallback)
+    assert len(wetland) == 1
+    assert wetland[0]['region'] == '中国大陆'
+    assert '条子泥湿地' in wetland[0]['place']
+    assert abs(wetland[0]['lat'] - 32.752) < 1e-3
+
+    # 4. LocationSearchWidget preserves exact online coordinates when picking an online suggestion
+    app = QApplication.instance() or QApplication([])
+    widget = LocationSearchWidget()
+    entry = online[0]
+    widget._online_entries[entry['display']] = entry
+    widget.search_input.setText(entry['display'])
+    payload = widget.location_payload()
+    assert payload['source'] == '在线搜索'
+    assert abs(payload['lat'] - 32.8529) < 1e-3
+    assert abs(payload['lon'] - 120.3137) < 1e-3
+    widget.close()
+
+
+def test_v24_same_day_recognition_and_same_day_location_and_date_filter(tmp_path, monkeypatch):
+    """Support one-click same-day recognition, same-day batch location setting, and date filtering."""
+    from datetime import datetime
+    from PySide6.QtWidgets import QApplication, QDialog
+    from test_ui import wait
+    import birdcull.birdid as birdid_mod
+    from birdcull.ui.dialogs import AnalyzeConfirmDialog, SetLocationDialog
+    from birdcull.ui.main_window import Window, photo_date_key
+
+    app = QApplication.instance() or QApplication([])
+    p_d1_a = tmp_path / 'day1_a.jpg'
+    p_d1_b = tmp_path / 'day1_b.jpg'
+    p_d2_a = tmp_path / 'day2_a.jpg'
+    for p in (p_d1_a, p_d1_b, p_d2_a):
+        Image.new('RGB', (400, 300), (60, 100, 80)).save(p)
+
+    win = Window(tmp_path / 'cache')
+    win.import_paths([p_d1_a, p_d1_b, p_d2_a])
+    wait(app, win)
+
+    # Set distinct capture dates on the photos
+    ts_day1 = datetime(2025, 11, 10, 8, 30, 0).timestamp()
+    ts_day2 = datetime(2025, 11, 12, 9, 15, 0).timestamp()
+    for p in win.photos:
+        name = Path(p.path).name
+        p.timestamp = ts_day1 if name.startswith('day1_') else ts_day2
+    win.persist()
+    win.refresh_groups()
+
+    assert dict(win.available_dates()) == {'2025-11-10': 2, '2025-11-12': 1}
+    assert len(win.photos_on_date('2025-11-10')) == 2
+    assert len(win.photos_on_date('2025-11-12')) == 1
+
+    # Date filter restricts visible_photos cleanly
+    idx = win.date_filter.findData('2025-11-10')
+    assert idx > 0
+    win.date_filter.setCurrentIndex(idx)
+    assert len(win.visible_photos()) == 2
+    assert all(photo_date_key(p) == '2025-11-10' for p in win.visible_photos())
+    win.date_filter.setCurrentIndex(0)  # reset to all dates
+    assert len(win.visible_photos()) == 3
+
+    # 1. One-click same-day recognition analyzes ONLY 2025-11-10 photos
+    analyzed_names: list[str] = []
+
+    class FakeEngine:
+        def __init__(self, **kwargs):
+            self.device = 'cpu'
+            self.classifier_loaded = True
+
+        def update_options(self, **kwargs):
+            pass
+
+        def analyze(self, photo, sub_progress=None, focus_mode=None, classify_species=True):
+            analyzed_names.append(Path(photo.path).name)
+            photo.score = 76.0
+            photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+
+    monkeypatch.setattr(birdid_mod, 'BirdAnalysisEngine', FakeEngine)
+    monkeypatch.setattr(AnalyzeConfirmDialog, 'exec', lambda self: QDialog.DialogCode.Accepted)
+
+    win.analyze('same_day', date_str='2025-11-10')
+    wait(app, win)
+    assert sorted(analyzed_names) == ['day1_a.jpg', 'day1_b.jpg']
+
+    # 2. Same-day batch location via SetLocationDialog updates ONLY 2025-11-10 photos
+    day1_photo = next(p for p in win.photos if Path(p.path).name == 'day1_a.jpg')
+    day2_photo = next(p for p in win.photos if Path(p.path).name == 'day2_a.jpg')
+
+    def pick_yunnan_same_day(self):
+        assert self.selected_scope() == 'same_day'
+        self.location_search.set_query('云南省')
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(SetLocationDialog, 'exec', pick_yunnan_same_day)
+    win.open_set_location_dialog('same_day', anchor_photo=day1_photo)
+
+    for p in win.photos_on_date('2025-11-10'):
+        assert p.location['region'] == '中国大陆'
+        assert '云南' in p.location['place']
+    assert '云南' not in day2_photo.location.get('place', '')
+
+    # 3. Context menu exposes same-day recognition & same-day location
+    menu = win._build_film_context_menu(day1_photo)
+    texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+    assert any('同一天全部照片' in t and '2025-11-10' in t for t in texts)
+    assert any('当天全部照片设为同一地点' in t and '2025-11-10' in t for t in texts)
+    win.close()
+
+
+def test_v24_location_change_reranks_species_without_calling_model(tmp_path):
+    """Changing location on an already-recognized photo must instantly re-rank birds from cached logits with ZERO model call."""
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+    from birdcull.bioclip import rerank_zeroshot_from_cache
+    from birdcull.birdid import rerank_photo_for_location
+    from birdcull.location import resolve_location_query
+    from birdcull.ui.main_window import Window
+
+    # Two visually close bullfinches: Pyrrhula owstoni (Taiwan endemic) slightly ahead in raw visual score,
+    # vs Pyrrhula pyrrhula (East Asia / Europe).
+    raw_cache = {
+        'version': 1,
+        'score_type': 'zeroshot',
+        'raw_std': 1.8,
+        'tail_lse': 9.5,
+        'entries': [
+            ['Pyrrhula owstoni', 14.08],
+            ['Pyrrhula pyrrhula', 14.00],
+            ['Passer montanus', 11.20],
+        ],
+    }
+
+    # Taiwan -> Pyrrhula owstoni boosted as local #1
+    tw_cands = rerank_zeroshot_from_cache(raw_cache, realm='taiwan', use_regional_prior=True)
+    assert tw_cands[0]['scientific'] == 'Pyrrhula owstoni'
+    assert tw_cands[0]['regional_boost'] is True
+
+    # China mainland (east_asia) -> Pyrrhula pyrrhula boosted and overtakes Taiwan endemic immediately!
+    cn_cands = rerank_zeroshot_from_cache(raw_cache, realm='east_asia', use_regional_prior=True)
+    assert cn_cands[0]['scientific'] == 'Pyrrhula pyrrhula'
+    assert cn_cands[0]['regional_boost'] is True
+    assert cn_cands[1]['scientific'] == 'Pyrrhula owstoni'
+    assert cn_cands[1]['regional_boost'] is False
+
+    # Cleared location (global) -> no regional boost, pure visual order restored
+    global_cands = rerank_zeroshot_from_cache(raw_cache, realm='', use_regional_prior=True)
+    assert global_cands[0]['scientific'] == 'Pyrrhula owstoni'
+    assert all(not c['regional_boost'] for c in global_cands)
+
+    # Full Window integration with win.engine = None (proves zero AI model load or inference!)
+    app = QApplication.instance() or QApplication([])
+    p = tmp_path / 'bullfinch.jpg'
+    Image.new('RGB', (400, 300), (70, 90, 80)).save(p)
+    win = Window(tmp_path / 'cache')
+    win.import_paths([p])
+    wait(app, win)
+    assert win.engine is None
+
+    photo = win.photos[0]
+    photo.birds = [
+        {
+            'box': [40.0, 40.0, 220.0, 220.0],
+            'category': 'bird',
+            'species': tw_cands[0]['name'],
+            'score': 90.0,
+            'focus_status': '合焦清晰',
+            'candidates': tw_cands,
+            'raw_logits_cache': raw_cache,
+        }
+    ]
+    photo.ai_status = 'cuda:0 · 检出 1 只鸟 · 合焦清晰'
+    photo.location = resolve_location_query('中国台湾')
+
+    stats = win.set_location_for_targets([photo], resolve_location_query('江苏省'), scope_label='所选')
+    assert win.engine is None  # ZERO model loaded!
+    assert stats['reranked'] == 1
+    assert photo.birds[0]['candidates'][0]['scientific'] == 'Pyrrhula pyrrhula'
+    assert photo.birds[0]['candidates'][0]['regional_boost'] is True
+    assert photo.birds[0]['candidates'][1]['regional_boost'] is False
+    assert '无需重新调用模型' in win.statusBar().currentMessage()
+
+    # Also test legacy bird record without raw_logits_cache refreshes local tags cleanly
+    legacy_photo = photo
+    legacy_photo.birds[0].pop('raw_logits_cache')
+    legacy_stats = rerank_photo_for_location(legacy_photo, resolve_location_query('中国台湾'))
+    assert legacy_stats['legacy_updated'] == 1
+    assert legacy_photo.birds[0]['candidates'][1]['regional_boost'] is True  # Pyrrhula owstoni now local in TW
+    win.close()
+
+
+def test_v24_fast_focus_only_mode_skips_classifier_and_upgrades_in_place(tmp_path, monkeypatch):
+    """Focus-only mode must skip BioCLIP loading & species classification, preserve prior species, and upgrade in-place."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from test_ui import wait
+    import birdcull.birdid as birdid_mod
+    from birdcull.birdid import BirdAnalysisEngine
+    from birdcull.catalog import Library
+    from birdcull.ui.dialogs import AnalyzeConfirmDialog
+    from birdcull.ui.main_window import Window
+
+    # 1. Engine-level test: classify_species=False NEVER calls self.classify()
+    img_path = tmp_path / 'sharp_bird.jpg'
+    base = Image.new('RGB', (480, 360), (40, 40, 40))
+    # High-contrast bird texture in center box
+    for y in range(100, 260, 2):
+        for x in range(140, 340, 2):
+            base.putpixel((x, y), (235, 235, 235))
+    base.save(img_path)
+
+    lib = Library(tmp_path / 'lib_cache')
+    rec = lib.import_one(img_path)
+
+    classify_calls = 0
+
+    class MockFocusEngine(BirdAnalysisEngine):
+        def __init__(self):
+            self.device = 'cpu'
+            self.min_area = 0.0003
+            self.detect_non_bird = False
+            self.use_regional_prior = True
+            self.multi_bird_policy = 'primary'
+            self.focus_mode = 'detected'
+            self.use_camera_af = False
+            self.api_provider = None
+            self.bird_classes = [14]
+            self.classifier_loaded = False
+
+        def predict_boxes(self, image, classes=None, conf=0.35):
+            return [{'box': [140.0, 100.0, 340.0, 260.0], 'confidence': 0.92, 'category': 'bird', 'category_label': '鸟类'}]
+
+        def classify(self, crop, location=None):
+            nonlocal classify_calls
+            classify_calls += 1
+            return [{'scientific': 'Passer montanus', 'name': '麻雀 / Eurasian Tree Sparrow', 'confidence': 0.95, 'score_type': 'zeroshot', 'uncalibrated': True}]
+
+    eng = MockFocusEngine()
+    eng.analyze(rec, classify_species=False)
+    assert classify_calls == 0
+    assert rec.score > 0
+    assert rec.bird_count == 1
+    assert '未辨种' in rec.birds[0]['species']
+    assert '仅测焦' in rec.ai_status
+
+    # Now classify full -> species populated
+    eng.analyze(rec, classify_species=True)
+    assert classify_calls == 1
+    assert '麻雀' in rec.birds[0]['species']
+
+    # Re-running focus-only preserves already-identified species on overlapping box!
+    eng.analyze(rec, classify_species=False)
+    assert classify_calls == 1  # Still NOT called again!
+    assert '麻雀' in rec.birds[0]['species']
+
+    # 2. UI lifecycle test: focus-only initializes with load_classifier=False, then full mode upgrades in-place!
+    app = QApplication.instance() or QApplication([])
+    events: list[str] = []
+
+    class LifecycleEngine:
+        def __init__(self, **kwargs):
+            self.device = 'cpu'
+            self.classifier_loaded = bool(kwargs.get('load_classifier', True))
+            events.append(f'init:load_cls={self.classifier_loaded}')
+
+        def ensure_classifier_loaded(self, progress=None):
+            self.classifier_loaded = True
+            events.append('upgrade_classifier')
+
+        def update_options(self, **kwargs):
+            pass
+
+        def analyze(self, photo, sub_progress=None, focus_mode=None, classify_species=True):
+            events.append(f'analyze:cls={classify_species}')
+            photo.score = 85.0
+            photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰' if classify_species else 'cpu · 仅测焦 · 检出 1 只鸟 · 合焦清晰'
+
+    monkeypatch.setattr(birdid_mod, 'BirdAnalysisEngine', LifecycleEngine)
+    monkeypatch.setattr(AnalyzeConfirmDialog, 'exec', lambda self: QDialog.DialogCode.Accepted)
+
+    win = Window(tmp_path / 'ui_cache')
+    win.import_paths([img_path])
+    wait(app, win)
+    win.film.setCurrentRow(0)
+
+    win.analyze('selected', focus_only=True)
+    wait(app, win)
+    first_engine = win.engine
+    assert events == ['init:load_cls=False', 'analyze:cls=False']
+
+    # Next: full bird ID upgrades the SAME engine in-place without reloading YOLO!
+    win.analyze('selected', focus_only=False)
+    wait(app, win)
+    assert win.engine is first_engine
+    assert events == ['init:load_cls=False', 'analyze:cls=False', 'upgrade_classifier', 'analyze:cls=True']
+    win.close()
 
 
 

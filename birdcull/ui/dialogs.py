@@ -39,6 +39,7 @@ from ..location import (
     realm_display_name,
     resolve_location_query,
     search_locations,
+    search_locations_online,
 )
 from ..models import PRESETS, model_spec
 
@@ -63,15 +64,39 @@ class _IPLocateJob(QRunnable):
             self.signals.finished.emit()
 
 
+class _OnlineSearchSignals(QObject):
+    done = Signal(str, list)
+    error = Signal(str)
+    finished = Signal()
+
+
+class _OnlineSearchJob(QRunnable):
+    def __init__(self, query: str, limit: int = 10):
+        super().__init__()
+        self.query = query
+        self.limit = limit
+        self.signals = _OnlineSearchSignals()
+
+    def run(self) -> None:
+        try:
+            results = search_locations_online(self.query, limit=self.limit)
+            self.signals.done.emit(self.query, results)
+        except Exception as exc:
+            self.signals.error.emit(str(exc))
+        finally:
+            self.signals.finished.emit()
+
+
 class LocationSearchWidget(QWidget):
-    """Unified Region / Country / City / Birding-Hotspot search box (no manual lat/lon inputs)."""
+    """Unified global country/province offline search + free online county/wetland search + IP lookup."""
 
     location_changed = Signal(dict)
 
     def __init__(self, initial_location: dict | None = None, parent=None):
         super().__init__(parent)
-        self._ip_jobs: set[_IPLocateJob] = set()
+        self._ip_jobs: set[QRunnable] = set()
         self._ip_pool = QThreadPool(self)
+        self._online_entries: dict[str, dict] = {}
         self._loc: dict = normalize_location(initial_location)
 
         layout = QVBoxLayout(self)
@@ -83,26 +108,31 @@ class LocationSearchWidget(QWidget):
         row.setSpacing(6)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText('搜索地区 / 国家 / 城市 / 观鸟点（如：盐城、崇明东滩、日本、英国）')
+        self.search_input.setPlaceholderText('离线搜国家/省/州，或点「在线搜索」查全球县市区/湿地')
         self._completer_model = QStringListModel(LOCATION_DISPLAY_LIST, self)
         self._completer = QCompleter(self._completer_model, self)
         self._completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._completer.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
-        self._completer.setMaxVisibleItems(10)
+        self._completer.setMaxVisibleItems(12)
         self.search_input.setCompleter(self._completer)
 
-        self.browse_button = QPushButton('列表 ▾')
-        self.browse_button.setToolTip('展开常见国家、省份与观鸟湿地列表')
+        self.online_button = QPushButton('在线搜索')
+        self.online_button.setToolTip('免费联网搜索全球任意县、市、区、湿地或保护区并自动获取坐标（无需 Key）')
+        self.online_button.clicked.connect(self.search_online)
+
+        self.browse_button = QPushButton('省级列表 ▾')
+        self.browse_button.setToolTip('展开离线内置的全球国家与完整省级/州级列表')
         self.browse_button.clicked.connect(self._show_all_suggestions)
 
         self.clear_button = QPushButton('清空')
         self.clear_button.setToolTip('清空地区设置（使用全球鸟种库，不做地区加权）')
         self.clear_button.clicked.connect(self.clear_location)
 
-        self.ip_button = QPushButton('IP 自动定位')
+        self.ip_button = QPushButton('IP 定位')
         self.ip_button.clicked.connect(self.locate_by_ip)
 
         row.addWidget(self.search_input, 1)
+        row.addWidget(self.online_button)
         row.addWidget(self.browse_button)
         row.addWidget(self.clear_button)
         row.addWidget(self.ip_button)
@@ -139,7 +169,20 @@ class LocationSearchWidget(QWidget):
             self._completer.complete()
 
     def _on_text_changed(self, text: str) -> None:
-        self._loc = resolve_location_query(text, source='手动')
+        online_hit = self._online_entries.get(text)
+        if online_hit is not None:
+            self._loc = normalize_location(
+                {
+                    'region': online_hit.get('region', '未指定'),
+                    'place': online_hit.get('place', ''),
+                    'lat': online_hit.get('lat'),
+                    'lon': online_hit.get('lon'),
+                    'country_code': online_hit.get('country_code', ''),
+                    'source': online_hit.get('source', '在线搜索'),
+                }
+            )
+        else:
+            self._loc = resolve_location_query(text, source='手动')
         self._update_resolved_label()
         self.location_changed.emit(dict(self._loc))
 
@@ -174,6 +217,53 @@ class LocationSearchWidget(QWidget):
     def location_payload(self) -> dict:
         return dict(normalize_location(self._loc))
 
+    def search_online(self) -> None:
+        query = self.search_input.text().strip()
+        if len(query) < 2:
+            self.resolved_label.setText('请输入至少 2 个字的县/市/区/湿地或国外地名后再点击「在线搜索」。')
+            self.search_input.setFocus()
+            return
+        self.online_button.setEnabled(False)
+        self.online_button.setText('搜索中…')
+        self.resolved_label.setText(f'正在联网搜索全球地点「{query}」…')
+        job = _OnlineSearchJob(query, limit=10)
+        self._ip_jobs.add(job)
+
+        def on_done(q: str, results: list):
+            if not results:
+                self.resolved_label.setText(f'未在线找到「{q}」，可缩短关键词重试或直接点击「省级列表 ▾」选择。')
+                return
+            displays: list[str] = []
+            for entry in results:
+                disp = str(entry.get('display') or '').strip()
+                if disp:
+                    self._online_entries[disp] = dict(entry)
+                    displays.append(disp)
+            for m in search_locations(q, limit=4):
+                if m['display'] not in displays:
+                    displays.append(m['display'])
+            self._completer_model.setStringList(displays)
+            if len(results) == 1:
+                self.search_input.setText(results[0]['display'])
+            else:
+                self.resolved_label.setText(f'在线找到 {len(results)} 个地点，请在下拉列表中选择（已含精确坐标）')
+                self.search_input.setFocus()
+                self._completer.complete()
+
+        def on_err(msg: str):
+            self._update_resolved_label()
+            QMessageBox.warning(self, '在线搜索未完成', msg)
+
+        def on_fin():
+            self._ip_jobs.discard(job)
+            self.online_button.setEnabled(True)
+            self.online_button.setText('在线搜索')
+
+        job.signals.done.connect(on_done)
+        job.signals.error.connect(on_err)
+        job.signals.finished.connect(on_fin)
+        self._ip_pool.start(job)
+
     def locate_by_ip(self) -> None:
         self.ip_button.setEnabled(False)
         self.ip_button.setText('定位中…')
@@ -192,7 +282,7 @@ class LocationSearchWidget(QWidget):
         def on_fin():
             self._ip_jobs.discard(job)
             self.ip_button.setEnabled(True)
-            self.ip_button.setText('IP 自动定位')
+            self.ip_button.setText('IP 定位')
 
         job.signals.done.connect(on_done)
         job.signals.error.connect(on_err)
@@ -201,13 +291,26 @@ class LocationSearchWidget(QWidget):
 
 
 class AnalyzeConfirmDialog(QDialog):
-    """Pre-recognition interactive dialog to confirm/search shooting region and select focus mode."""
+    """Pre-recognition dialog to select task mode (full vs fast focus-only), shooting location, and focus mode."""
 
-    def __init__(self, parent, scope_desc: str, count: int):
+    def __init__(
+        self,
+        parent,
+        scope_desc: str,
+        count: int,
+        *,
+        default_focus_only: bool = False,
+        is_import_and_analyze: bool = False,
+    ):
         super().__init__(parent)
-        self.setWindowTitle('开始识别 · 确认拍摄地区与焦点方式')
-        self.resize(630, 520)
-        self.setMinimumSize(580, 480)
+        self._is_import_and_analyze = bool(is_import_and_analyze)
+        self.setWindowTitle(
+            '导入并识别 · 确认任务模式、拍摄地区与焦点'
+            if is_import_and_analyze
+            else '开始识别 · 确认任务模式、拍摄地区与焦点'
+        )
+        self.resize(660, 590)
+        self.setMinimumSize(600, 540)
         self._settings_location = normalize_location(getattr(parent, 'location', None))
 
         root = QVBoxLayout(self)
@@ -216,26 +319,52 @@ class AnalyzeConfirmDialog(QDialog):
         engine = getattr(parent, 'engine', None)
         if engine is not None:
             dev = getattr(engine, 'device', '已就绪')
-            model_state = f'✓ AI 模型已常驻内存/显存（{dev}），本次直接复用，无需重新加载'
+            cls_ok = getattr(engine, 'classifier_loaded', True)
+            if cls_ok:
+                model_state = f'✓ AI 模型已常驻内存/显存（{dev}），本次直接复用，无需重新加载'
+            else:
+                model_state = f'✓ 检测模型已常驻（{dev}）；仅测焦可直接复用，辨鸟种将按需补加载一次分类模型'
         else:
-            model_state = '首次识别将加载一次模型并常驻内存/显存，后续识别无需重复加载'
+            model_state = '首次加载模型后将常驻内存/显存，后续识别直接复用；极速仅测焦不加载 BioCLIP 大模型'
 
+        action_head = (
+            f'将导入{scope_desc} {count} 张照片，导入完成后自动衔接开始分析（无需中途等待手动点击）。'
+            if is_import_and_analyze
+            else f'将分析{scope_desc} {count} 张照片（已完成的照片将实时展示，无需等待整批结束）。'
+        )
         summary = QLabel(
-            f'将分析{scope_desc} {count} 张照片（已完成的照片将实时展示，无需等待整批结束）。\n'
+            f'{action_head}\n'
             f'当前识别模型/接口：{getattr(parent, "classifier", "")}\n'
             f'{model_state}'
         )
         summary.setWordWrap(True)
         root.addWidget(summary)
 
-        # ---- Section 1: Shooting Region (Use settings OR search new region/country/place) ----
-        loc_group = QGroupBox('拍摄地区（用于微调当地鸟种候选排序；不填或清空则使用全球鸟种库）')
-        loc_layout = QVBoxLayout(loc_group)
+        # ---- Section 0: Task Mode (Full BirdID+Focus vs Fast Focus-Only) ----
+        task_group = QGroupBox('识别任务模式')
+        task_layout = QVBoxLayout(task_group)
+        task_layout.setSpacing(5)
+        self.mode_full = QRadioButton('识别鸟种 + 测算合焦精度（完整识别 · 缓存原始特征，后续改地点免重跑模型）')
+        self.mode_focus_only = QRadioButton('仅测算合焦精度（极速模式 · 不辨鸟种，跳过 BioCLIP 大模型，速度明显更快）')
+        self.task_radio_group = QButtonGroup(self)
+        self.task_radio_group.addButton(self.mode_full)
+        self.task_radio_group.addButton(self.mode_focus_only)
+        if default_focus_only:
+            self.mode_focus_only.setChecked(True)
+        else:
+            self.mode_full.setChecked(True)
+        task_layout.addWidget(self.mode_full)
+        task_layout.addWidget(self.mode_focus_only)
+        root.addWidget(task_group)
+
+        # ---- Section 1: Shooting Region (Use settings OR search new region/province/online) ----
+        self.loc_group = QGroupBox('拍摄地区（仅用于微调鸟种候选排序；离线含全球国家/省级，支持联网搜索任意县市区/湿地）')
+        loc_layout = QVBoxLayout(self.loc_group)
         loc_layout.setSpacing(6)
 
         saved_loc_text = format_location(self._settings_location)
         self.use_settings_loc = QRadioButton(f'直接使用设置中的地区：{saved_loc_text}')
-        self.use_manual_loc = QRadioButton('本次搜索 / 指定新地区（国家 / 省份 / 城市 / 观鸟点）')
+        self.use_manual_loc = QRadioButton('本次搜索 / 指定新地区（国家 / 省·州 / 在线搜县市区·湿地）')
         self.loc_radio_group = QButtonGroup(self)
         self.loc_radio_group.addButton(self.use_settings_loc)
         self.loc_radio_group.addButton(self.use_manual_loc)
@@ -260,7 +389,7 @@ class AnalyzeConfirmDialog(QDialog):
         self.override_existing_loc = QCheckBox('覆盖本次待识别照片已登记的地点（含旧默认地点；不改写原件）')
         self.override_existing_loc.setChecked(False)
         loc_layout.addWidget(self.override_existing_loc)
-        root.addWidget(loc_group)
+        root.addWidget(self.loc_group)
 
         # ---- Section 2: Focus Mode (3-way switch, default visual detection) ----
         focus_group = QGroupBox('焦点识别方式（支持三种模式切换，默认为视觉识别焦点）')
@@ -282,7 +411,7 @@ class AnalyzeConfirmDialog(QDialog):
         fform.addRow(self.save_default_focus)
         root.addWidget(focus_group)
 
-        note = QLabel('提示：本地模型全程离线运行；首次构建或升级特征缓存仅执行一次，后续启动与识别均极速复用。')
+        note = QLabel('提示：选择「仅测算合焦精度」可先极速挑出清晰好片，随后再对保留照片单独识别鸟种；识别后修改地点无需重跑模型。')
         note.setWordWrap(True)
         note.setObjectName('muted')
         root.addWidget(note)
@@ -296,9 +425,20 @@ class AnalyzeConfirmDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+        self.mode_full.toggled.connect(self._sync_task_mode)
+        self.mode_focus_only.toggled.connect(self._sync_task_mode)
         self.use_settings_loc.toggled.connect(self._sync_loc_mode)
         self.use_manual_loc.toggled.connect(self._sync_loc_mode)
         self._sync_loc_mode()
+        self._sync_task_mode()
+
+    def _sync_task_mode(self) -> None:
+        focus_only = self.mode_focus_only.isChecked()
+        self.loc_group.setEnabled(not focus_only)
+        if self._is_import_and_analyze:
+            self.ok_button.setText('开始导入并极速测焦' if focus_only else '开始导入并识别')
+        else:
+            self.ok_button.setText('开始极速测焦' if focus_only else '开始识别')
 
     def _sync_loc_mode(self) -> None:
         manual = self.use_manual_loc.isChecked()
@@ -306,6 +446,9 @@ class AnalyzeConfirmDialog(QDialog):
         # When user explicitly chooses to search a new region right before recognition,
         # default to applying it to this batch; when using settings, preserve existing EXIF/custom locations.
         self.override_existing_loc.setChecked(manual)
+
+    def is_focus_only(self) -> bool:
+        return self.mode_focus_only.isChecked()
 
     def selected_location(self) -> dict:
         if self.use_settings_loc.isChecked():
@@ -319,10 +462,109 @@ class AnalyzeConfirmDialog(QDialog):
         return self.override_existing_loc.isChecked()
 
     def should_save_default_location(self) -> bool:
-        return self.use_manual_loc.isChecked() and self.save_as_default_loc.isChecked()
+        return (not self.is_focus_only()) and self.use_manual_loc.isChecked() and self.save_as_default_loc.isChecked()
 
     def should_save_default_focus(self) -> bool:
         return self.save_default_focus.isChecked()
+
+
+class SetLocationDialog(QDialog):
+    """Dialog to assign a shooting location to selected / group / same-day / visible photos with instant reranking."""
+
+    def __init__(
+        self,
+        parent,
+        initial_location: dict | None,
+        *,
+        selected_count: int = 0,
+        group_count: int = 0,
+        same_day_date: str = '',
+        same_day_count: int = 0,
+        visible_count: int = 0,
+        default_scope: str = 'selected',
+    ):
+        super().__init__(parent)
+        self.setWindowTitle('设置拍摄地点 · 即时重排已识别鸟种')
+        self.resize(640, 390)
+        self.setMinimumSize(580, 360)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        loc_group = QGroupBox('选择新拍摄地点（离线全球国家/省级，支持联网搜索任意县市区/湿地或 IP 定位）')
+        lg = QVBoxLayout(loc_group)
+        lg.setSpacing(6)
+        self.location_search = LocationSearchWidget(initial_location, loc_group)
+        lg.addWidget(self.location_search)
+        root.addWidget(loc_group)
+
+        scope_group = QGroupBox('应用范围')
+        sg = QVBoxLayout(scope_group)
+        sg.setSpacing(5)
+        self._scope_buttons: dict[str, QRadioButton] = {}
+        self.scope_radio_group = QButtonGroup(self)
+
+        options = [
+            ('selected', f'当前选中的照片（{selected_count} 张）', selected_count > 0),
+            ('group', f'当前连拍组全部照片（{group_count} 张）', group_count > 0),
+            (
+                'same_day',
+                f'同一天全部照片：{same_day_date}（共 {same_day_count} 张）'
+                if same_day_date
+                else f'同一天全部照片（{same_day_count} 张）',
+                same_day_count > 0,
+            ),
+            ('visible', f'当前视图全部照片（{visible_count} 张）', visible_count > 0),
+        ]
+        chosen_key = None
+        for key, label, enabled in options:
+            rb = QRadioButton(label)
+            rb.setEnabled(enabled)
+            self.scope_radio_group.addButton(rb)
+            sg.addWidget(rb)
+            self._scope_buttons[key] = rb
+            if key == default_scope and enabled:
+                chosen_key = key
+        if chosen_key is None:
+            for key, _, enabled in options:
+                if enabled:
+                    chosen_key = key
+                    break
+        if chosen_key is not None:
+            self._scope_buttons[chosen_key].setChecked(True)
+        root.addWidget(scope_group)
+
+        self.save_as_default = QCheckBox('同时将此地点保存为默认拍摄地点')
+        self.save_as_default.setChecked(False)
+        root.addWidget(self.save_as_default)
+
+        note = QLabel(
+            '⚡ 无需重跑模型：已识别过鸟种的照片将直接使用缓存的原始视觉特征，在毫秒内按新地点重新排序候选鸟种并更新「★本地」标记（绝不改写原文件）。'
+        )
+        note.setWordWrap(True)
+        note.setObjectName('muted')
+        root.addWidget(note)
+
+        buttons = QDialogButtonBox()
+        ok_btn = buttons.addButton('应用地点并即时更新', QDialogButtonBox.ButtonRole.AcceptRole)
+        ok_btn.setObjectName('primary')
+        ok_btn.setDefault(True)
+        buttons.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def selected_scope(self) -> str:
+        for key, rb in self._scope_buttons.items():
+            if rb.isChecked():
+                return key
+        return 'selected'
+
+    def location_payload(self) -> dict:
+        return self.location_search.location_payload()
+
+    def should_save_default(self) -> bool:
+        return self.save_as_default.isChecked()
 
 
 class Settings(QDialog):
@@ -453,7 +695,7 @@ class Settings(QDialog):
         loc_layout = QVBoxLayout(loc_tab)
         loc_layout.setSpacing(10)
 
-        loc_group = QGroupBox('默认拍摄地点（支持搜索国家 / 省份 / 城市 / 观鸟湿地，或一键 IP 定位）')
+        loc_group = QGroupBox('默认拍摄地点（离线全球国家/省级列表 · 支持联网搜索任意县市区/湿地或 IP 定位）')
         lg_layout = QVBoxLayout(loc_group)
         lg_layout.setSpacing(8)
 
@@ -468,10 +710,10 @@ class Settings(QDialog):
         loc_layout.addWidget(loc_group)
 
         loc_note = QLabel(
-            '• 直接在上方搜索框输入关键词（如“盐城”“崇明东滩”“青海湖”“深圳湾”“日本”“英国”等），支持中英文与拼音联想。\n'
+            '• 离线地址库已统一规范至全球国家 + 完整省级/州级（含中国全部 34 个省级行政区及海外主要省/州），支持中英文与拼音联想。\n'
+            '• 如需精确定位到县、市、区、湿地或保护区，点击「在线搜索」即可免费联网查询全世界任意地名并自动写入坐标。\n'
             '• 离线内置 IOC World Bird List v15.2 完整繁殖区 + 越冬迁徙区分布库（11,304 种），精确区分中国大陆、台湾岛及海外物种。\n'
-            '• 若在「识别模型与焦点」中填写了 Cornell eBird API Key，将自动根据所选地点拉取近 30 天当地实测名录并缓存 7 天，无需手动填经纬度。\n'
-            '• 每次点击识别前也可在弹窗中临时搜索或更换当次拍摄地点。'
+            '• 已识别过鸟种的照片在主界面修改地点（支持按所选 / 同组 / 同一天批量修改）时，将直接使用缓存特征即时重排，无需重跑 AI 模型。'
         )
         loc_note.setWordWrap(True)
         loc_note.setObjectName('muted')

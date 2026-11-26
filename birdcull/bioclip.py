@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Callable
 
@@ -177,14 +178,21 @@ class BioCLIPClassifier:
             self._realm_masks[key] = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
         return self._realm_masks[key]
 
-    def classify(
+    def classify_with_cache(
         self,
         image,
         realm: str = '',
         use_regional_prior: bool = True,
         local_species: set[str] | None = None,
         top_k: int = 3,
-    ) -> list[dict[str, Any]]:
+        cache_top_k: int = 48,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Run BioCLIP once and return ``(top_k_candidates, raw_logits_cache)``.
+
+        ``raw_logits_cache`` stores the top-K unboosted visual logits plus the tail
+        log-sum-exp so changing shooting location later re-ranks species in < 1 ms
+        with zero GPU/model re-execution.
+        """
         tensor = self.preprocess(image).unsqueeze(0).to(device=self.device, dtype=self.torch.float32)
         with self.torch.inference_mode():
             img_feat = self.model.encode_image(tensor, normalize=True).float()
@@ -194,6 +202,27 @@ class BioCLIPClassifier:
             logits = raw_logits
 
             raw_std = float(raw_logits.std().item()) if raw_logits.numel() > 1 else 0.0
+
+            # Capture compact location-independent visual logits cache for instant future reranking
+            raw_k = min(int(cache_top_k), len(self.labels))
+            raw_top_vals, raw_top_idx = raw_logits.topk(raw_k)
+            if len(self.labels) > raw_k:
+                tail_mask = self.torch.ones(len(self.labels), dtype=self.torch.bool, device=raw_logits.device)
+                tail_mask[raw_top_idx] = False
+                tail_lse: float | None = round(float(self.torch.logsumexp(raw_logits[tail_mask], dim=0).item()), 5)
+            else:
+                tail_lse = None
+            raw_cache: dict[str, Any] = {
+                'version': 1,
+                'score_type': 'zeroshot',
+                'raw_std': round(raw_std, 6),
+                'tail_lse': tail_lse,
+                'entries': [
+                    [self.labels[int(idx)]['scientific'], round(float(val), 5)]
+                    for val, idx in zip(raw_top_vals.cpu().tolist(), raw_top_idx.cpu().tolist())
+                ],
+            }
+
             boosted_indices: set[int] = set()
             regional_source = ''
             if use_regional_prior:
@@ -235,4 +264,114 @@ class BioCLIPClassifier:
                     'regional_source': regional_source if is_local else '',
                 }
             )
+        return results, raw_cache
+
+    def classify(
+        self,
+        image,
+        realm: str = '',
+        use_regional_prior: bool = True,
+        local_species: set[str] | None = None,
+        top_k: int = 3,
+    ) -> list[dict[str, Any]]:
+        results, _ = self.classify_with_cache(
+            image,
+            realm=realm,
+            use_regional_prior=use_regional_prior,
+            local_species=local_species,
+            top_k=top_k,
+        )
         return results
+
+
+def _logsumexp(values: list[float]) -> float:
+    if not values:
+        return float('-inf')
+    m = max(values)
+    if not math.isfinite(m):
+        return m
+    return m + math.log(sum(math.exp(v - m) for v in values))
+
+
+def rerank_zeroshot_from_cache(
+    raw_cache: dict[str, Any],
+    realm: str = '',
+    use_regional_prior: bool = True,
+    local_species: set[str] | None = None,
+    top_k: int = 3,
+) -> list[dict[str, Any]]:
+    """Instantly re-rank cached BioCLIP raw logits for a new location without invoking the model."""
+    if not isinstance(raw_cache, dict):
+        return []
+    raw_entries = raw_cache.get('entries')
+    if not isinstance(raw_entries, list) or not raw_entries:
+        return []
+
+    try:
+        raw_std = float(raw_cache.get('raw_std', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        raw_std = 0.0
+    tail_raw = raw_cache.get('tail_lse')
+    try:
+        tail_lse = float(tail_raw) if tail_raw is not None else None
+    except (TypeError, ValueError):
+        tail_lse = None
+
+    local_cf = {s.casefold() for s in local_species} if local_species else None
+    boost = 0.0
+    regional_source = ''
+    if use_regional_prior:
+        if local_cf:
+            boost = min(1.15, max(0.20, 0.45 * raw_std)) if raw_std > 0.0 else 0.60
+            regional_source = 'eBird'
+        elif realm:
+            boost = min(0.65, max(0.15, 0.30 * raw_std)) if raw_std > 0.0 else 0.35
+            regional_source = 'IOC'
+
+    scored: list[tuple[float, str, bool]] = []
+    for item in raw_entries:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        sci = str(item[0] or '').strip()
+        if not sci:
+            continue
+        try:
+            raw_logit = float(item[1])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(raw_logit):
+            continue
+        if use_regional_prior and local_cf:
+            is_local = sci.casefold() in local_cf
+        elif use_regional_prior and realm:
+            is_local = is_species_in_realm(sci, realm)
+        else:
+            is_local = False
+        adj_logit = raw_logit + (boost if is_local else 0.0)
+        scored.append((adj_logit, sci, is_local))
+
+    if not scored:
+        return []
+
+    all_for_z = [s[0] for s in scored]
+    if tail_lse is not None and math.isfinite(tail_lse):
+        all_for_z.append(tail_lse)
+    log_z = _logsumexp(all_for_z)
+
+    scored.sort(key=lambda row: row[0], reverse=True)
+    results: list[dict[str, Any]] = []
+    for adj_logit, sci, is_local in scored[: max(1, int(top_k))]:
+        prob = math.exp(adj_logit - log_z) if math.isfinite(log_z) else 0.0
+        info = bilingual(sci)
+        results.append(
+            {
+                **info,
+                'confidence': float(min(1.0, max(0.0, prob))),
+                'score_type': 'zeroshot',
+                'uncalibrated': True,
+                'regional_boost': is_local,
+                'regional_source': regional_source if is_local else '',
+            }
+        )
+    return results
+
