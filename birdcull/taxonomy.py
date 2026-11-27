@@ -180,23 +180,32 @@ _CORRECTIONS = {
 
 # Mapping from location.py realm names to compact codes stored in data/species_ranges.json
 _REALM_NAME_TO_CODE: dict[str, tuple[str, ...]] = {
-    'east_asia': ('ea',),
-    'taiwan': ('ea', 'tw'),
-    'japan': ('ea', 'jp'),
+    'east_asia': ('cn',),       # Strict China Mainland / HK / MO (never leaks Japan/Taiwan/Middle East!)
+    'china': ('cn',),
+    'taiwan': ('tw',),          # Taiwan (endemics + shared mainland & migratory species occurring in Taiwan)
+    'japan': ('jp',),           # Japan (Japan/Ryukyu/Izu endemics + shared species occurring in Japan)
+    'korea': ('kr',),           # Korean Peninsula residents & migrants
+    'east_asia_other': ('cn', 'jp', 'kr'),  # Generic "东亚（日韩等）" when no specific country chosen
     'southeast_asia': ('sea',),
     'south_asia': ('sa',),
+    'middle_east': ('me',),
+    'central_asia': ('ca',),
     'europe': ('eu',),
     'africa': ('af',),
     'north_america': ('na',),
     'south_america': ('sam',),
     'oceania': ('oc',),
     'antarctica': ('an',),
-    # Also accept compact codes directly
-    'ea': ('ea',),
-    'tw': ('ea', 'tw'),
-    'jp': ('ea', 'jp'),
+    # Also accept compact codes directly ('ea' kept as alias for 'cn')
+    'cn': ('cn',),
+    'ea': ('cn',),
+    'tw': ('tw',),
+    'jp': ('jp',),
+    'kr': ('kr',),
     'sea': ('sea',),
     'sa': ('sa',),
+    'me': ('me',),
+    'ca': ('ca',),
     'eu': ('eu',),
     'af': ('af',),
     'na': ('na',),

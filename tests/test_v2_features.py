@@ -1357,7 +1357,7 @@ def test_v23_location_search_catalog_ioc_migratory_ranges_and_square_crop():
     for non_mainland in (
         'Lanius collurio',       # 红背伯劳 (Europe / West Siberia -> Africa)
         'Fregata andrewsi',      # 白腹军舰鸟 (Christmas Island / tropical SE Asia)
-        'Staphida castaniceps',  # 栗耳凤鹛 (Himalayas to NW Thailand)
+        'Staphida everetti',     # 栗顶凤鹛 (Borneo endemic — unlike S. castaniceps ssp. plumbeiceps in SW China)
         'Pyrrhula owstoni',      # 台湾灰头灰雀 (Taiwan island endemic)
     ):
         assert is_species_in_realm(non_mainland, 'east_asia') is False, f'{non_mainland} should NOT pollute east_asia'
@@ -1969,4 +1969,181 @@ def test_v24_fast_focus_only_mode_skips_classifier_and_upgrades_in_place(tmp_pat
     win.close()
 
 
+# ---------------------------------------------------------------------------
+# 16. v2.4.1 Focus Optical Calibration (Crete Re-Blur) & Strict IOC Ranges
+# ---------------------------------------------------------------------------
 
+def _synthetic_bird_crop(
+    size: int = 320,
+    contrast: float = 1.0,
+    blur_r: float = 0.0,
+    iso_sigma: float = 0.0,
+    motion_px: int = 0,
+    soft_body: bool = False,
+    clumpy_nr: bool = False,
+) -> Image.Image:
+    rng = np.random.default_rng(42)
+    base = np.full((size, size), 115.0, dtype=np.float32)
+    yy, xx = np.mgrid[0:size, 0:size]
+    cx, cy = size * 0.5, size * 0.55
+    body = ((xx - cx) / (size * 0.30)) ** 2 + ((yy - cy) / (size * 0.24)) ** 2 <= 1.0
+    feathers = (
+        26.0 * np.sin(xx * 0.45 + 0.15 * yy) * np.cos(yy * 0.35)
+        + 18.0 * np.sin(xx * 1.15 - yy * 0.8)
+    )
+    base[body] = 110.0 + contrast * feathers[body]
+    img = Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), 'L').convert('RGB')
+    if soft_body:
+        img = img.filter(ImageFilter.GaussianBlur(3.0))
+    head = Image.new('RGB', (size, size), (0, 0, 0))
+    hmask = Image.new('L', (size, size), 0)
+    hd = ImageDraw.Draw(head)
+    md = ImageDraw.Draw(hmask)
+    ex, ey = int(size * 0.36), int(size * 0.36)
+    hi = int(115 + 110 * contrast)
+    lo = int(115 - 95 * contrast)
+    md.ellipse((ex - 36, ey - 32, ex + 44, ey + 32), fill=255)
+    hd.ellipse((ex - 36, ey - 32, ex + 44, ey + 32), fill=(int(115 + 25 * contrast),) * 3)
+    for k in range(-28, 28, 4):
+        hd.line([(ex - 30, ey + k), (ex + 36, ey + k + 2)], fill=(hi, hi, hi), width=1)
+    hd.ellipse((ex - 11, ey - 11, ex + 11, ey + 11), fill=(lo, lo, lo), outline=(hi, hi, hi), width=2)
+    hd.ellipse((ex - 4, ey - 5, ex, ey - 1), fill=(min(255, hi + 15),) * 3)
+    img.paste(head, (0, 0), hmask)
+    if blur_r > 0:
+        img = img.filter(ImageFilter.GaussianBlur(blur_r))
+    if motion_px > 0:
+        arr = np.asarray(img, dtype=np.float32)
+        acc = np.zeros_like(arr)
+        for k in range(motion_px):
+            acc += np.roll(arr, k - motion_px // 2, axis=1)
+        img = Image.fromarray(np.clip(acc / motion_px, 0, 255).astype(np.uint8))
+    if iso_sigma > 0:
+        arr = np.asarray(img, dtype=np.float32)
+        noise = rng.normal(0.0, iso_sigma, arr.shape).astype(np.float32)
+        if clumpy_nr:
+            n_img = Image.fromarray(np.clip(noise + 128, 0, 255).astype(np.uint8)).filter(
+                ImageFilter.GaussianBlur(0.85)
+            )
+            noise = (np.asarray(n_img, dtype=np.float32) - 128.0) * 1.65
+        img = Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8))
+    return img
+
+
+def test_v241_crete_focus_engine_noise_contrast_and_bleed_resilience():
+    """Verify v2.4.1 focus precision fixes: high-ISO OOF rejection, low-contrast/RAW fairness, motion penalty, mask bleed."""
+    # 1. Sharp variants (normal, RAW unsharpened, low-contrast overcast, f/2.8 soft body, sharp ISO 6400/12800)
+    tack_sharp = assess_subject_focus(_synthetic_bird_crop(blur_r=0.0))
+    raw_sharp = assess_subject_focus(_synthetic_bird_crop(blur_r=0.5))
+    overcast_low_c = assess_subject_focus(_synthetic_bird_crop(contrast=0.35, blur_r=0.3))
+    shallow_dof_eye = assess_subject_focus(_synthetic_bird_crop(soft_body=True, blur_r=0.0))
+    sharp_iso6400 = assess_subject_focus(_synthetic_bird_crop(blur_r=0.3, iso_sigma=9.0))
+    sharp_iso12800 = assess_subject_focus(_synthetic_bird_crop(blur_r=0.3, iso_sigma=15.0))
+
+    for label, res in (
+        ('tack_sharp', tack_sharp),
+        ('raw_sharp', raw_sharp),
+        ('overcast_low_c', overcast_low_c),
+        ('shallow_dof_eye', shallow_dof_eye),
+        ('sharp_iso6400', sharp_iso6400),
+        ('sharp_iso12800', sharp_iso12800),
+    ):
+        assert res['score'] >= 68.0, f'{label} should be 合焦清晰, got {res}'
+        assert res['focus_status'] == '合焦清晰', f'{label} got {res}'
+
+    # 2. Monotonic blur degradation (including high-contrast blurry subjects!)
+    soft_14 = assess_subject_focus(_synthetic_bird_crop(blur_r=1.4))
+    soft_22 = assess_subject_focus(_synthetic_bird_crop(blur_r=2.2))
+    blur_32_hic = assess_subject_focus(_synthetic_bird_crop(contrast=1.2, blur_r=3.2))
+    assert tack_sharp['score'] > soft_14['score'] > soft_22['score'] > blur_32_hic['score']
+    assert blur_32_hic['score'] < 26.0
+
+    # 3. High-ISO out-of-focus photos & clumpy JPEG NR MUST score severe blur, NEVER 合焦清晰!
+    oof_iso6400 = assess_subject_focus(_synthetic_bird_crop(blur_r=5.0, iso_sigma=9.0))
+    oof_iso12800 = assess_subject_focus(_synthetic_bird_crop(blur_r=7.0, iso_sigma=15.0))
+    oof_clumpy_nr = assess_subject_focus(_synthetic_bird_crop(blur_r=5.0, iso_sigma=9.0, clumpy_nr=True))
+    flat_iso12800 = assess_subject_focus(
+        Image.fromarray(
+            np.clip(120.0 + np.random.default_rng(1).normal(0, 15, (320, 320, 3)), 0, 255).astype(np.uint8)
+        )
+    )
+    for label, res in (
+        ('oof_iso6400', oof_iso6400),
+        ('oof_iso12800', oof_iso12800),
+        ('oof_clumpy_nr', oof_clumpy_nr),
+        ('flat_iso12800', flat_iso12800),
+    ):
+        assert res['score'] < 20.0, f'{label} leaked high-ISO noise as sharpness: {res}'
+        assert res['focus_status'] == '严重虚焦', f'{label} got {res}'
+
+    # 4. Panning motion blur drops cleanly below tack-sharp
+    pan_blur = assess_subject_focus(_synthetic_bird_crop(motion_px=11))
+    assert pan_blur['score'] < tack_sharp['score'] - 25.0
+
+    # 5. Proportional polygon erosion strips over-segmented YOLO mask bleeding onto razor-sharp reeds
+    bleed_img = _synthetic_bird_crop(size=500, blur_r=4.5)
+    bd = ImageDraw.Draw(bleed_img)
+    for x in range(0, 500, 5):
+        if x < 98 or x > 402:
+            bd.line([(x, 0), (x, 500)], fill=(245, 245, 245), width=2)
+    overseg_poly = [(95, 95), (405, 95), (405, 405), (95, 405)]
+    bleed_res = assess_subject_focus(bleed_img, polygon=overseg_poly)
+    assert bleed_res['score'] < 20.0, f'Sharp background reeds leaked through polygon edge: {bleed_res}'
+
+
+def test_v241_strict_ioc_species_ranges_exclude_overseas_intruders():
+    """Verify rebuilt IOC v15.2 species+subspecies ranges reject Arabian/African/European/Taiwan/Japan-only intruders in China Mainland."""
+    from birdcull.location import location_to_species_realm, resolve_location_query
+
+    # 1. Overseas endemics that previously leaked into China Mainland ('east_asia' -> 'cn') MUST be False!
+    overseas_intruders = (
+        # Middle East / Arabia / Socotra
+        'Bubo milesi', 'Merops cyanophrys', 'Oenanthe lugentoides', 'Passer euchlorus',
+        'Rhynchostruthus percivali', 'Argya squamiceps', 'Ammoperdix heyi', 'Incana incana',
+        'Phalacrocorax nigrogularis', 'Strix butleri', 'Strix hadorami', 'Sitta tephronota',
+        'Acrocephalus griseldis', 'Sterna repressa', 'Caprimulgus mahrattensis',
+        # Europe / Corsica / W Palearctic
+        'Sitta whiteheadi', 'Ardeola ralloides', 'Curruca balearica', 'Curruca melanothorax',
+        'Saxicola rubetra', 'Turdus pilaris', 'Strix aluco', 'Erithacus rubecula',
+        # Africa
+        'Anhinga rufa', 'Fringilla spodiogenys', 'Acrocephalus baeticatus',
+        'Streptopelia lugens', 'Streptopelia semitorquata', 'Tyto alba',
+        # Taiwan-only endemics
+        'Pyrrhula owstoni', 'Carpodacus formosanus', 'Brachypteryx goodfellowi',
+        'Urocissa caerulea', 'Lophura swinhoii', 'Syrmaticus mikado', 'Treron formosae',
+        # Japan / Okinawa / Ryukyu / Izu-only endemics
+        'Gallirallus okinawae', 'Dendrocopos noguchii', 'Picus awokera', 'Pericrocotus tegimae',
+        'Turdus celaenops', 'Motacilla grandis', 'Scolopax mira', 'Sittiparus olivaceus',
+        'Sittiparus owstoni', 'Syrmaticus soemmerringii', 'Zoothera major', 'Prunella rubida',
+        # SE Asia / Philippines / Arctic pelagic / Americas / Oceania
+        'Cacatua haematuropygia', 'Fregata andrewsi', 'Hemicircus canente', 'Zosterops meyeni',
+        'Calidris pusilla', 'Somateria fischeri', 'Uria aalge', 'Urile urile',
+        'Xema sabini', 'Stercorarius maccormicki',
+    )
+    for sci in overseas_intruders:
+        assert is_species_in_realm(sci, 'east_asia') is False, f'{sci} falsely marked local in China Mainland!'
+
+    # 2. Taiwan & Japan endemics MUST still be local in their own realms!
+    for tw_sp in ('Pyrrhula owstoni', 'Carpodacus formosanus', 'Urocissa caerulea', 'Lophura swinhoii'):
+        assert is_species_in_realm(tw_sp, 'taiwan') is True, f'{tw_sp} should be local in taiwan'
+    for jp_sp in ('Gallirallus okinawae', 'Picus awokera', 'Turdus celaenops', 'Motacilla grandis'):
+        assert is_species_in_realm(jp_sp, 'japan') is True, f'{jp_sp} should be local in japan'
+    for me_sp in ('Bubo milesi', 'Merops cyanophrys', 'Oenanthe lugentoides', 'Strix butleri'):
+        assert is_species_in_realm(me_sp, 'middle_east') is True, f'{me_sp} should be local in middle_east'
+
+    # 3. Genuine China Mainland residents, migrants, subspecies-recovered birds, and OpenFauna synonyms MUST be True!
+    china_locals = (
+        'Anas platyrhynchos', 'Anser indicus', 'Tadorna ferruginea', 'Cygnus olor', 'Cygnus columbianus',
+        'Ardea intermedia', 'Egretta garzetta', 'Grus japonensis', 'Grus grus',
+        'Aquila chrysaetos', 'Circus cyaneus', 'Gyps himalayensis', 'Asio otus',
+        'Pluvialis squatarola', 'Tringa nebularia', 'Tringa guttifer', 'Saundersilarus saundersi',
+        'Passer montanus', 'Pica serica', 'Pica pica', 'Parus minor', 'Parus major',
+        'Aegithalos caudatus', 'Anthus spinoletta', 'Turdus eunomus', 'Tarsiger cyanurus',
+        'Saxicola stejnegeri', 'Charadrius mongolus', 'Apus salimalii', 'Phylloscopus occisinensis',
+    )
+    for sci in china_locals:
+        assert is_species_in_realm(sci, 'east_asia') is True, f'{sci} missing from China Mainland!'
+
+    # 4. Korea & Middle East location queries resolve to dedicated realms
+    kr = resolve_location_query('韩国')
+    assert location_to_species_realm(kr) == 'korea'
+    assert location_to_species_realm({'region': '其他', 'place': 'Dubai', 'country_code': 'AE'}) == 'middle_east'

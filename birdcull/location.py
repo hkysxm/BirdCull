@@ -46,11 +46,15 @@ REGION_TO_REALM: dict[str, str] = {
 }
 
 REALM_DISPLAY_NAMES: dict[str, str] = {
-    'east_asia': '东亚物种分布库',
-    'taiwan': '东亚 / 中国台湾物种分布库',
-    'japan': '东亚 / 日本物种分布库',
+    'east_asia': '中国大陆 / 港澳物种分布库',
+    'taiwan': '中国台湾物种分布库',
+    'japan': '日本物种分布库',
+    'korea': '韩国 / 朝鲜半岛物种分布库',
+    'east_asia_other': '东亚（中日韩）物种分布库',
     'southeast_asia': '东南亚物种分布库',
     'south_asia': '南亚物种分布库',
+    'middle_east': '中东 / 西亚物种分布库',
+    'central_asia': '中亚物种分布库',
     'europe': '欧洲物种分布库',
     'africa': '非洲物种分布库',
     'north_america': '北美洲物种分布库',
@@ -784,8 +788,12 @@ def location_to_realm(loc: dict[str, Any] | None) -> str:
     return ''
 
 
+_MIDDLE_EAST_CCS = frozenset({'AE', 'SA', 'OM', 'QA', 'BH', 'KW', 'YE', 'IQ', 'IR', 'IL', 'JO', 'LB', 'SY', 'PS'})
+_CENTRAL_ASIA_CCS = frozenset({'KZ', 'UZ', 'TM', 'KG', 'TJ', 'AF'})
+
+
 def location_to_species_realm(loc: dict[str, Any] | None) -> str:
-    """Resolve fine-grained IOC species-range realm (distinguishing Taiwan/Japan island endemics)."""
+    """Resolve fine-grained IOC species-range realm (strictly separating CN/TW/JP/KR/ME/CA)."""
     if not isinstance(loc, dict):
         return ''
     region = str(loc.get('region') or '').strip()
@@ -795,6 +803,14 @@ def location_to_species_realm(loc: dict[str, Any] | None) -> str:
         return 'taiwan'
     if cc == 'JP' or '日本' in place or 'japan' in place:
         return 'japan'
+    if cc in ('KR', 'KP') or '韩国' in place or '朝鲜' in place or 'korea' in place:
+        return 'korea'
+    if cc in _MIDDLE_EAST_CCS:
+        return 'middle_east'
+    if cc in _CENTRAL_ASIA_CCS:
+        return 'central_asia'
+    if region == '东亚（日韩等）' and cc not in ('CN', 'HK', 'MO'):
+        return 'east_asia_other'
     return location_to_realm(loc)
 
 
