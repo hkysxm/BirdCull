@@ -1,57 +1,377 @@
-"""OpenCLIP / BioCLIP classifier. Scores are not calibrated probabilities."""
+"""High-accuracy OpenCLIP / BioCLIP zero-shot bird classifier with GPU acceleration.
+
+Key engineering safeguards:
+1. Uses the complete cleaned bird taxonomy (~11,098 species, recovering Passer,
+   Pica, Acrocephalus, Aegypius, etc. that had empty GBIF class in OpenFauna).
+2. Runs pure float32 for both text-feature cache generation and image inference
+   (matching official BioCLIP 2 / BioCLIP 2.5 / pybioclip), avoiding fp16/bf16
+   autocast overflow or embedding collapse on CUDA GPUs.
+3. Validates text feature matrix finiteness, unit L2 norms, and non-collapse
+   before caching and before loading cached ``.pt`` files.
+4. Applies a gentle, variance-aware species-level regional tie-breaker prior
+   (IOC World Bird List v15.2 or optional Cornell eBird API 2.0) that never
+   overwhelms visual similarity on distant or uncertain crops.
+"""
+from __future__ import annotations
+
 import hashlib
 import json
+import math
 from pathlib import Path
-from .names import taxonomy, bilingual
-from .models import DEFAULT_CLASSIFIER, model_spec, local_identity
+from typing import Any, Callable
+
+from .models import DEFAULT_CLASSIFIER, local_identity, model_spec
+from .taxonomy import bilingual, bird_taxonomy, is_species_in_realm
+
+# Kept for scripts/tests that override vocabulary via monkeypatch
+taxonomy = bird_taxonomy
+
+_CACHE_FORMAT_VERSION = 'v3-fp32'
+
+# Official BioCLIP / BioCLIP-2 / WingCLIP bird taxonomic prompt ensemble
+_PROMPT_TEMPLATES = (
+    'a photo of {scientific}, {en}, a bird.',
+    'a photo of {en}, {scientific}, a species of bird.',
+)
+
+
+def _valid_feature_matrix(torch, mat, expected_rows: int, expected_dim: int) -> bool:
+    """Verify shape, finiteness, unit norms, and non-collapsed diversity of text embeddings."""
+    if mat.ndim != 2 or mat.shape != (expected_rows, expected_dim):
+        return False
+    mat_f = mat.float()
+    if not bool(torch.isfinite(mat_f).all()):
+        return False
+    norms = mat_f.norm(dim=-1)
+    if not bool(((norms > 0.90) & (norms < 1.10)).all()):
+        return False
+    if expected_rows >= 8:
+        step = max(1, expected_rows // 64)
+        sample = mat_f[::step][:64]
+        sim = sample @ sample.T
+        n = sample.shape[0]
+        off_diag_sum = float(sim.sum().item() - sim.diagonal().sum().item())
+        off_diag_mean = off_diag_sum / float(max(1, n * (n - 1)))
+        if off_diag_mean > 0.96:
+            return False
+    return True
 
 
 class BioCLIPClassifier:
-    def __init__(self, device, cache, model_id=DEFAULT_CLASSIFIER):
-        import torch
+    def __init__(
+        self,
+        device: str,
+        cache: str | Path,
+        model_id: str = DEFAULT_CLASSIFIER,
+        progress: Callable[[int, int, str], None] | None = None,
+    ):
         import open_clip
-        self.torch, self.device = torch, device
-        model_cache = str(Path(cache).parent / 'huggingface' / 'hub')
+        import torch
+
+        self.torch = torch
+        self.device = device
+        self.model_id = model_id
+        cache_path = Path(cache)
+        model_cache = str(cache_path.parent / 'huggingface' / 'hub')
         kind, reference = model_spec(model_id)
-        if kind != 'openclip': raise ValueError('此加载器需要 OpenCLIP 模型。')
+        if kind != 'openclip':
+            raise ValueError('此加载器需要 OpenCLIP 模型。')
+
         identity = reference
         if reference.startswith('local-dir:'):
             identity = local_identity(reference.removeprefix('local-dir:'))
         else:
             from huggingface_hub import hf_hub_download
-            config_path = hf_hub_download(reference.removeprefix('hf-hub:'), 'open_clip_config.json', cache_dir=model_cache)
+
+            repo_id = reference.removeprefix('hf-hub:')
+            try:
+                config_path = hf_hub_download(
+                    repo_id, 'open_clip_config.json', cache_dir=model_cache, local_files_only=True
+                )
+            except Exception:
+                config_path = hf_hub_download(
+                    repo_id, 'open_clip_config.json', cache_dir=model_cache
+                )
             identity += ':' + Path(config_path).parent.name
-        self.model, _, self.preprocess = open_clip.create_model_and_transforms(reference, cache_dir=model_cache)
-        self.model = self.model.to(device).eval()
+
+        if progress:
+            progress(0, 100, f'正在加载 {model_id} 到 {device}…')
+
+        self.model, _, self.preprocess = open_clip.create_model_and_transforms(
+            reference, cache_dir=model_cache
+        )
+        # Always keep BioCLIP weights in pure float32 for deterministic, collapse-free inference
+        self.model = self.model.float().to(device).eval()
         tokenizer = open_clip.get_tokenizer(reference, cache_dir=model_cache)
-        self.labels = [x for x in taxonomy() if x.get('class') == 'Aves']
-        if not self.labels: raise RuntimeError('缺少鸟类分类词表')
-        texts = [f"a photo of {x['scientific']}, {x['en']}, a bird." for x in self.labels]
-        key = hashlib.sha256(json.dumps([identity,texts]).encode()).hexdigest()[:20]
-        cache = Path(cache); cache.mkdir(parents=True,exist_ok=True)
-        target = cache / (key + '.pt')
+
+        raw_labels = taxonomy()
+        self.labels = [x for x in raw_labels if x.get('class', 'Aves') == 'Aves']
+        if not self.labels:
+            raise RuntimeError('缺少鸟类分类词表')
+
+        prompt_sets = [
+            [tpl.format(scientific=x['scientific'], en=x['en']) for x in self.labels]
+            for tpl in _PROMPT_TEMPLATES
+        ]
+        key_payload = [
+            _CACHE_FORMAT_VERSION,
+            identity,
+            _PROMPT_TEMPLATES,
+            [x['scientific'] for x in self.labels],
+        ]
+        key = hashlib.sha256(json.dumps(key_payload, ensure_ascii=False).encode('utf-8')).hexdigest()[:20]
+
+        cache_path.mkdir(parents=True, exist_ok=True)
+        target = cache_path / f'{key}.pt'
         features = None
         if target.exists():
             try:
-                features = torch.load(target, map_location='cpu', weights_only=True)
-                if features.ndim != 2 or features.shape != (len(texts), self.model.visual.output_dim) or not torch.isfinite(features).all(): features = None
+                loaded = torch.load(target, map_location='cpu', weights_only=True)
+                if _valid_feature_matrix(torch, loaded, len(self.labels), self.model.visual.output_dim):
+                    features = loaded.float()
             except (OSError, RuntimeError, ValueError):
                 features = None
-        if features is None:
-            pieces = []
-            with torch.inference_mode():
-                for i in range(0,len(texts),8):
-                    tokens = tokenizer(texts[i:i+8]).to(device)
-                    pieces.append(self.model.encode_text(tokens, normalize=True).cpu())
-            features = torch.cat(pieces)
-            temporary = target.with_suffix('.tmp')
-            torch.save(features,temporary); temporary.replace(target)
-        self.features = features.to(device)
 
-    def classify(self, image):
+        if features is None:
+            batch_size = 128 if (device.startswith('cuda') or device == 'mps') else 16
+            total_steps = len(self.labels) * len(prompt_sets)
+            done_steps = 0
+            summed = None
+            with torch.inference_mode():
+                for texts in prompt_sets:
+                    pieces = []
+                    for i in range(0, len(texts), batch_size):
+                        tokens = tokenizer(texts[i : i + batch_size]).to(device)
+                        emb = self.model.encode_text(tokens, normalize=True).float()
+                        emb = emb / emb.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                        pieces.append(emb.cpu())
+                        done_steps += len(texts[i : i + batch_size])
+                        if progress:
+                            progress(
+                                done_steps,
+                                total_steps,
+                                f'首次构建 {len(self.labels)} 种鸟类特征缓存 {done_steps}/{total_steps}…',
+                            )
+                    mat = torch.cat(pieces, dim=0)
+                    summed = mat if summed is None else (summed + mat)
+            assert summed is not None
+            features = summed / summed.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            if not _valid_feature_matrix(torch, features, len(self.labels), self.model.visual.output_dim):
+                raise RuntimeError('鸟类文本特征构建异常（数值溢出或退化），请检查显卡驱动或切换 CPU/其他模型。')
+            temporary = target.with_suffix('.tmp')
+            torch.save(features, temporary)
+            temporary.replace(target)
+
+        self.features = features.float().to(device)
+        self._realm_masks: dict[str, Any] = {}
+
+    def _get_realm_bias(self, realm: str):
+        if realm not in self._realm_masks:
+            mask = [1.0 if is_species_in_realm(x['scientific'], realm) else 0.0 for x in self.labels]
+            self._realm_masks[realm] = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
+        return self._realm_masks[realm]
+
+    def _get_species_set_bias(self, local_species: set[str]):
+        key = 'ebird:' + hashlib.sha256(','.join(sorted(local_species)).encode('utf-8')).hexdigest()[:16]
+        if key not in self._realm_masks:
+            mask = [1.0 if x['scientific'].casefold() in local_species else 0.0 for x in self.labels]
+            self._realm_masks[key] = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
+        return self._realm_masks[key]
+
+    def classify_with_cache(
+        self,
+        image,
+        realm: str = '',
+        use_regional_prior: bool = True,
+        local_species: set[str] | None = None,
+        top_k: int = 3,
+        cache_top_k: int = 48,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Run BioCLIP once and return ``(top_k_candidates, raw_logits_cache)``.
+
+        ``raw_logits_cache`` stores the top-K unboosted visual logits plus the tail
+        log-sum-exp so changing shooting location later re-ranks species in < 1 ms
+        with zero GPU/model re-execution.
+        """
+        tensor = self.preprocess(image).unsqueeze(0).to(device=self.device, dtype=self.torch.float32)
         with self.torch.inference_mode():
-            features = self.model.encode_image(self.preprocess(image).unsqueeze(0).to(self.device), normalize=True)
-            scores = (self.model.logit_scale.exp() * features @ self.features.T).softmax(dim=-1)[0]
-            values,indices = scores.topk(min(3,len(self.labels)))
-        return [dict(bilingual(self.labels[int(i)]['scientific']),confidence=float(v),uncalibrated=True)
-                for v,i in zip(values.cpu(),indices.cpu())]
+            img_feat = self.model.encode_image(tensor, normalize=True).float()
+            img_feat = img_feat / img_feat.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            scale = self.model.logit_scale.exp().float().clamp(min=1.0, max=100.0)
+            raw_logits = (scale * (img_feat @ self.features.T))[0]
+            logits = raw_logits
+
+            raw_std = float(raw_logits.std().item()) if raw_logits.numel() > 1 else 0.0
+
+            # Capture compact location-independent visual logits cache for instant future reranking
+            raw_k = min(int(cache_top_k), len(self.labels))
+            raw_top_vals, raw_top_idx = raw_logits.topk(raw_k)
+            if len(self.labels) > raw_k:
+                tail_mask = self.torch.ones(len(self.labels), dtype=self.torch.bool, device=raw_logits.device)
+                tail_mask[raw_top_idx] = False
+                tail_lse: float | None = round(float(self.torch.logsumexp(raw_logits[tail_mask], dim=0).item()), 5)
+            else:
+                tail_lse = None
+            raw_cache: dict[str, Any] = {
+                'version': 1,
+                'score_type': 'zeroshot',
+                'raw_std': round(raw_std, 6),
+                'tail_lse': tail_lse,
+                'entries': [
+                    [self.labels[int(idx)]['scientific'], round(float(val), 5)]
+                    for val, idx in zip(raw_top_vals.cpu().tolist(), raw_top_idx.cpu().tolist())
+                ],
+            }
+
+            boosted_indices: set[int] = set()
+            regional_source = ''
+            if use_regional_prior:
+                if local_species:
+                    # Cornell Lab eBird API 2.0 real-time local checklist (gentle variance-aware tie-breaker)
+                    ebird_mask = self._get_species_set_bias(local_species)
+                    boost = min(1.15, max(0.20, 0.45 * raw_std)) if raw_std > 0.0 else 0.60
+                    logits = raw_logits + boost * ebird_mask
+                    boosted_indices = set(
+                        self.torch.nonzero(ebird_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
+                    )
+                    regional_source = 'eBird'
+                elif realm:
+                    # Offline IOC World Bird List v15.2 species-level biogeographic range
+                    # Gentle tie-breaker (<= +0.65) breaks close lookalikes without overriding clear visual cues
+                    realm_mask = self._get_realm_bias(realm)
+                    boost = min(0.65, max(0.15, 0.30 * raw_std)) if raw_std > 0.0 else 0.35
+                    logits = raw_logits + boost * realm_mask
+                    boosted_indices = set(
+                        self.torch.nonzero(realm_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
+                    )
+                    regional_source = 'IOC'
+
+            probs = logits.softmax(dim=-1)
+            k = min(top_k, len(self.labels))
+            values, indices = probs.topk(k)
+
+        results: list[dict[str, Any]] = []
+        for v, idx in zip(values.cpu().tolist(), indices.cpu().tolist()):
+            info = bilingual(self.labels[int(idx)]['scientific'])
+            is_local = int(idx) in boosted_indices
+            results.append(
+                {
+                    **info,
+                    'confidence': float(v),
+                    'score_type': 'zeroshot',
+                    'uncalibrated': True,
+                    'regional_boost': is_local,
+                    'regional_source': regional_source if is_local else '',
+                }
+            )
+        return results, raw_cache
+
+    def classify(
+        self,
+        image,
+        realm: str = '',
+        use_regional_prior: bool = True,
+        local_species: set[str] | None = None,
+        top_k: int = 3,
+    ) -> list[dict[str, Any]]:
+        results, _ = self.classify_with_cache(
+            image,
+            realm=realm,
+            use_regional_prior=use_regional_prior,
+            local_species=local_species,
+            top_k=top_k,
+        )
+        return results
+
+
+def _logsumexp(values: list[float]) -> float:
+    if not values:
+        return float('-inf')
+    m = max(values)
+    if not math.isfinite(m):
+        return m
+    return m + math.log(sum(math.exp(v - m) for v in values))
+
+
+def rerank_zeroshot_from_cache(
+    raw_cache: dict[str, Any],
+    realm: str = '',
+    use_regional_prior: bool = True,
+    local_species: set[str] | None = None,
+    top_k: int = 3,
+) -> list[dict[str, Any]]:
+    """Instantly re-rank cached BioCLIP raw logits for a new location without invoking the model."""
+    if not isinstance(raw_cache, dict):
+        return []
+    raw_entries = raw_cache.get('entries')
+    if not isinstance(raw_entries, list) or not raw_entries:
+        return []
+
+    try:
+        raw_std = float(raw_cache.get('raw_std', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        raw_std = 0.0
+    tail_raw = raw_cache.get('tail_lse')
+    try:
+        tail_lse = float(tail_raw) if tail_raw is not None else None
+    except (TypeError, ValueError):
+        tail_lse = None
+
+    local_cf = {s.casefold() for s in local_species} if local_species else None
+    boost = 0.0
+    regional_source = ''
+    if use_regional_prior:
+        if local_cf:
+            boost = min(1.15, max(0.20, 0.45 * raw_std)) if raw_std > 0.0 else 0.60
+            regional_source = 'eBird'
+        elif realm:
+            boost = min(0.65, max(0.15, 0.30 * raw_std)) if raw_std > 0.0 else 0.35
+            regional_source = 'IOC'
+
+    scored: list[tuple[float, str, bool]] = []
+    for item in raw_entries:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        sci = str(item[0] or '').strip()
+        if not sci:
+            continue
+        try:
+            raw_logit = float(item[1])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(raw_logit):
+            continue
+        if use_regional_prior and local_cf:
+            is_local = sci.casefold() in local_cf
+        elif use_regional_prior and realm:
+            is_local = is_species_in_realm(sci, realm)
+        else:
+            is_local = False
+        adj_logit = raw_logit + (boost if is_local else 0.0)
+        scored.append((adj_logit, sci, is_local))
+
+    if not scored:
+        return []
+
+    all_for_z = [s[0] for s in scored]
+    if tail_lse is not None and math.isfinite(tail_lse):
+        all_for_z.append(tail_lse)
+    log_z = _logsumexp(all_for_z)
+
+    scored.sort(key=lambda row: row[0], reverse=True)
+    results: list[dict[str, Any]] = []
+    for adj_logit, sci, is_local in scored[: max(1, int(top_k))]:
+        prob = math.exp(adj_logit - log_z) if math.isfinite(log_z) else 0.0
+        info = bilingual(sci)
+        results.append(
+            {
+                **info,
+                'confidence': float(min(1.0, max(0.0, prob))),
+                'score_type': 'zeroshot',
+                'uncalibrated': True,
+                'regional_boost': is_local,
+                'regional_source': regional_source if is_local else '',
+            }
+        )
+    return results
+

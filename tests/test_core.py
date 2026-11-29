@@ -99,7 +99,10 @@ def test_selected_import_never_copies_original(tmp_path):
     assert photo.path == str(path.resolve())
     assert hashlib.sha256(path.read_bytes()).hexdigest() == before
     assert photo.score == 0 and '待识别' in photo.score_source
-    assert {p.name for p in cache.iterdir()} == {'catalog.sqlite3', photo.signature+'.jpg'}
+    cache_entries = {p.name for p in cache.iterdir() if not p.name.startswith('catalog.sqlite3-')}
+    assert cache_entries == {'catalog.sqlite3', 'thumbs', photo.signature + '.jpg'}
+    assert (cache / 'thumbs' / (photo.signature + '.jpg')).is_file()
+    assert not any(p.name == 'bird.jpg' for p in cache.rglob('*'))
 
 
 def test_subject_focus_ignores_sharp_background():

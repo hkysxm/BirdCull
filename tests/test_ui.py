@@ -64,7 +64,8 @@ def test_reimport_changed_file_and_extend_manual_group(tmp_path):
 
 
 def test_import_some_files_and_analyze_exactly_one(tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QDialog
+    from birdcull.ui.dialogs import AnalyzeConfirmDialog
     app=QApplication.instance() or QApplication([])
     paths=[]
     for n in range(3):
@@ -77,7 +78,7 @@ def test_import_some_files_and_analyze_exactly_one(tmp_path, monkeypatch):
         device='fake'
         def analyze(self, photo): called.append(photo.path)
     window.engine=Engine()
-    monkeypatch.setattr(QMessageBox,'question',lambda *a:QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(AnalyzeConfirmDialog,'exec',lambda self:QDialog.DialogCode.Accepted)
     window.film.setCurrentRow(0)
     selected=window.current.path
     window.analyze();wait(app,window)
