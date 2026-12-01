@@ -175,21 +175,35 @@ def filter_boxes(
     return deduplicate(valid)
 
 
-def _decide_species_label(candidates: list[dict[str, Any]]) -> str:
+def _decide_species_label(
+    candidates: list[dict[str, Any]],
+    *,
+    has_location: bool = False,
+) -> str:
     """Format clear species title for both calibrated supervised and zero-shot models.
 
-    Fixes v0.x's bug where BioCLIP's ``uncalibrated=True`` forced 100% of birds
-    to display ``'待确认 / Uncertain'`` even at >95% match confidence.
+    When a shooting location is active (``has_location=True``) and the top prediction
+    is NOT a local species (``regional_boost`` is False), it is ALWAYS flagged as
+    ``疑似：...（非本地）`` so overseas lookalikes never masquerade as confident local IDs.
+    Manually selected species (``manual_selected=True``) are displayed cleanly as chosen.
     """
     if not candidates:
         return '待确认 / Uncertain'
     top = candidates[0]
+    if top.get('manual_selected'):
+        return str(top.get('name') or '未知 / Unknown')
+
     conf = float(top.get('confidence', 0.0))
     second_conf = float(candidates[1].get('confidence', 0.0)) if len(candidates) > 1 else 0.0
     margin = conf - second_conf
     has_sci = bool(top.get('scientific'))
+    is_non_local = bool(has_location and not top.get('regional_boost'))
 
     if top.get('score_type') == 'zeroshot' or top.get('uncalibrated'):
+        if is_non_local:
+            if conf >= 0.18 and (has_sci or top.get('name_zh')):
+                return f'疑似：{top["name"]}（非本地）'
+            return '待确认 / Uncertain'
         # Zero-shot BioCLIP over ~11,170 global bird species: a 40%+ softmax peak
         # with clear margin over #2 is a strong visual match.
         if conf >= 0.42 and margin >= 0.14 and has_sci:
@@ -198,7 +212,11 @@ def _decide_species_label(candidates: list[dict[str, Any]]) -> str:
             return f'疑似：{top["name"]}'
         return '待确认 / Uncertain'
 
-    # Supervised / API providers with calibrated probabilities
+    # Supervised / BirdTrace / API providers
+    if is_non_local:
+        if conf >= 0.25 and (has_sci or top.get('name_zh')):
+            return f'疑似：{top["name"]}（非本地）'
+        return '待确认 / Uncertain'
     if conf >= 0.60 and margin >= 0.15 and (has_sci or top.get('name_zh')):
         return top['name']
     if conf >= 0.30 and (has_sci or top.get('name_zh')):
@@ -544,9 +562,9 @@ def _rerank_supervised_candidates(
     location: dict[str, Any] | None,
     use_regional_prior: bool,
     local_species: set[str] | None = None,
-    top_k: int = 3,
+    top_k: int = 5,
 ) -> list[dict[str, Any]]:
-    """Apply soft species-level regional prior (eBird or IOC v15.2) to supervised model candidates."""
+    """Apply strong local-first species-level regional prior (eBird or IOC v15.2) to supervised candidates."""
     if not candidates:
         return []
     realm = location_to_species_realm(location)
@@ -555,7 +573,10 @@ def _rerank_supervised_candidates(
 
     boosted: list[dict[str, Any]] = []
     source = 'eBird' if local_species else 'IOC'
-    factor = 1.45 if local_species else 1.25
+    factor = 4.5 if local_species else 3.2
+    raw_sum = sum(max(0.0, float(c.get('confidence', 0.0))) for c in candidates)
+    residual = max(0.0, 1.0 - raw_sum)
+    weighted_sum = residual
     for c in candidates:
         sci = str(c.get('scientific') or '').strip()
         is_local = (
@@ -563,14 +584,18 @@ def _rerank_supervised_candidates(
             if local_species
             else is_species_in_realm(sci, realm)
         )
-        raw_conf = float(c.get('confidence', 0.0))
+        raw_conf = max(0.0, float(c.get('confidence', 0.0)))
         weighted = raw_conf * (factor if is_local else 1.0)
+        weighted_sum += weighted
         boosted.append({
             **c,
             '_weighted': weighted,
             'regional_boost': bool(is_local),
             'regional_source': source if is_local else '',
         })
+    denom = max(1e-6, weighted_sum)
+    for item in boosted:
+        item['confidence'] = float(min(1.0, max(0.0, item['_weighted'] / denom)))
     boosted.sort(key=lambda item: item['_weighted'], reverse=True)
     top = boosted[:top_k]
     for item in top:
@@ -578,30 +603,65 @@ def _rerank_supervised_candidates(
     return top
 
 
+def _refresh_candidate_local_flags(
+    cands: list[dict[str, Any]],
+    *,
+    realm: str,
+    local_cf: set[str] | None,
+    use_regional_prior: bool,
+) -> None:
+    source = 'eBird' if (use_regional_prior and local_cf) else ('IOC' if (use_regional_prior and realm) else '')
+    for c in cands:
+        if not isinstance(c, dict):
+            continue
+        sci = str(c.get('scientific') or '').strip()
+        if use_regional_prior and local_cf:
+            is_local = sci.casefold() in local_cf
+        elif use_regional_prior and realm:
+            is_local = is_species_in_realm(sci, realm)
+        else:
+            is_local = False
+        c['regional_boost'] = bool(is_local)
+        c['regional_source'] = source if is_local else ''
+
+
 def rerank_photo_for_location(
     photo: Photo,
     location: dict[str, Any] | None,
     use_regional_prior: bool = True,
     local_species: set[str] | None = None,
-    top_k: int = 3,
+    top_k: int = 5,
 ) -> dict[str, int]:
     """Update ``photo.location`` and instantaneously re-rank already-recognized birds without running AI models.
 
-    - Birds with ``raw_logits_cache`` (BioCLIP) or ``raw_candidates`` (supervised) are re-ranked
-      with full regional prior math in < 1 ms on CPU.
-    - Legacy/API birds that only have top-3 ``candidates`` have their ``regional_boost`` /
-      ``regional_source`` tags refreshed immediately so stale local badges never remain.
+    - Birds with ``raw_logits_cache`` (BioCLIP / BirdTrace) or ``raw_candidates`` (supervised) are
+      re-ranked with strong local-first regional prior math in < 1 ms on CPU.
+    - Non-local top predictions are ALWAYS flagged as ``疑似：...（非本地）`` when location is set.
+    - User-confirmed manual species overrides (``manual_species=True``) are preserved while still
+      refreshing local ``★本地`` badges.
+    - Legacy/API birds that only have top-K ``candidates`` have their ``regional_boost`` /
+      ``regional_source`` tags and non-local ``疑似`` label refreshed immediately.
     """
     norm_loc = normalize_location(location)
     photo.location = dict(location) if isinstance(location, dict) else norm_loc
     realm = location_to_species_realm(norm_loc)
     local_cf = {s.casefold() for s in local_species} if local_species else None
+    has_location = bool(use_regional_prior and (realm or local_cf))
 
     reranked = 0
     legacy_updated = 0
     for subj in photo.birds:
         if not isinstance(subj, dict) or subj.get('category', 'bird') != 'bird':
             continue
+        # Respect user's manual species choice; only update local/non-local badges!
+        if subj.get('manual_species'):
+            cands = subj.get('candidates')
+            if isinstance(cands, list) and cands:
+                _refresh_candidate_local_flags(
+                    cands, realm=realm, local_cf=local_cf, use_regional_prior=use_regional_prior
+                )
+            continue
+
         raw_logits = subj.get('raw_logits_cache')
         if isinstance(raw_logits, dict) and raw_logits.get('entries'):
             new_cands = rerank_zeroshot_from_cache(
@@ -613,7 +673,7 @@ def rerank_photo_for_location(
             )
             if new_cands:
                 subj['candidates'] = new_cands
-                subj['species'] = _decide_species_label(new_cands)
+                subj['species'] = _decide_species_label(new_cands, has_location=has_location)
                 reranked += 1
                 continue
 
@@ -634,25 +694,16 @@ def rerank_photo_for_location(
             )
             if new_cands:
                 subj['candidates'] = new_cands
-                subj['species'] = _decide_species_label(new_cands)
+                subj['species'] = _decide_species_label(new_cands, has_location=has_location)
                 reranked += 1
                 continue
 
         cands = subj.get('candidates')
         if isinstance(cands, list) and cands:
-            source = 'eBird' if (use_regional_prior and local_cf) else ('IOC' if (use_regional_prior and realm) else '')
-            for c in cands:
-                if not isinstance(c, dict):
-                    continue
-                sci = str(c.get('scientific') or '').strip()
-                if use_regional_prior and local_cf:
-                    is_local = sci.casefold() in local_cf
-                elif use_regional_prior and realm:
-                    is_local = is_species_in_realm(sci, realm)
-                else:
-                    is_local = False
-                c['regional_boost'] = bool(is_local)
-                c['regional_source'] = source if is_local else ''
+            _refresh_candidate_local_flags(
+                cands, realm=realm, local_cf=local_cf, use_regional_prior=use_regional_prior
+            )
+            subj['species'] = _decide_species_label(cands, has_location=has_location)
             legacy_updated += 1
 
     return {'reranked': reranked, 'legacy_updated': legacy_updated}
@@ -772,6 +823,7 @@ class BirdAnalysisEngine:
         self.api_config = api_config or {}
         self.detector = YOLO(detector)
         self.bioclip = None
+        self.birdtrace = None
         self.timm_model = None
         self.api_provider = None
         self.processor = None
@@ -810,6 +862,13 @@ class BirdAnalysisEngine:
 
             self.bioclip = BioCLIPClassifier(
                 self.device, cache_dir, model_id=self.classifier_id, progress=progress
+            )
+        elif kind == 'birdtrace':
+            from .birdtrace import BirdTraceClassifier
+
+            model_cache = cache_dir.parent / 'huggingface' / 'hub'
+            self.birdtrace = BirdTraceClassifier(
+                self.device, cache_dir=model_cache, model_id=reference, progress=progress
             )
         elif kind == 'timm':
             self.timm_model = TimmClassifier(self.device, reference)
@@ -987,7 +1046,7 @@ class BirdAnalysisEngine:
         if not getattr(self, 'classifier_loaded', True) and hasattr(self, 'ensure_classifier_loaded'):
             self.ensure_classifier_loaded()
         local_species = self._resolve_ebird_species(location)
-        if self.bioclip is not None:
+        if getattr(self, 'bioclip', None) is not None:
             realm = location_to_species_realm(location)
             if hasattr(self.bioclip, 'classify_with_cache'):
                 cands, raw_cache = self.bioclip.classify_with_cache(
@@ -995,6 +1054,7 @@ class BirdAnalysisEngine:
                     realm=realm,
                     use_regional_prior=self.use_regional_prior,
                     local_species=local_species,
+                    top_k=5,
                 )
                 return cands, raw_cache, None
             cands = self.bioclip.classify(
@@ -1002,22 +1062,39 @@ class BirdAnalysisEngine:
                 realm=realm,
                 use_regional_prior=self.use_regional_prior,
                 local_species=local_species,
+                top_k=5,
             )
             return cands, None, None
-        if self.timm_model is not None:
-            raw = self.timm_model.classify(crop, top_k=16)
+        if getattr(self, 'birdtrace', None) is not None:
+            realm = location_to_species_realm(location)
+            cands, raw_cache = self.birdtrace.classify_with_cache(
+                crop,
+                realm=realm,
+                use_regional_prior=self.use_regional_prior,
+                local_species=local_species,
+                top_k=5,
+            )
+            return cands, raw_cache, None
+        if getattr(self, 'timm_model', None) is not None:
+            raw = self.timm_model.classify(crop, top_k=24)
             cands = _rerank_supervised_candidates(
-                raw, location, self.use_regional_prior, local_species=local_species, top_k=3
+                raw, location, self.use_regional_prior, local_species=local_species, top_k=5
             )
             return cands, None, raw
-        if self.api_provider is not None:
-            return self.api_provider.classify(crop, location=location), None, None
+        if getattr(self, 'api_provider', None) is not None:
+            cands = self.api_provider.classify(crop, location=location)
+            realm = location_to_species_realm(location)
+            local_cf = {s.casefold() for s in local_species} if local_species else None
+            _refresh_candidate_local_flags(
+                cands, realm=realm, local_cf=local_cf, use_regional_prior=self.use_regional_prior
+            )
+            return cands, None, None
 
         assert self.processor is not None and self.classifier_model is not None
         inputs = self.processor(images=crop, return_tensors='pt').to(self.device)
         with self.torch.inference_mode():
             probs = self.classifier_model(**inputs).logits.softmax(dim=-1)[0]
-        values, indices = probs.topk(min(16, probs.shape[0]))
+        values, indices = probs.topk(min(24, probs.shape[0]))
         raw = [
             {
                 **bilingual(self.classifier_model.config.id2label[int(i)]),
@@ -1027,7 +1104,7 @@ class BirdAnalysisEngine:
             for v, i in zip(values.cpu().tolist(), indices.cpu().tolist())
         ]
         cands = _rerank_supervised_candidates(
-            raw, location, self.use_regional_prior, local_species=local_species, top_k=3
+            raw, location, self.use_regional_prior, local_species=local_species, top_k=5
         )
         return cands, None, raw
 
@@ -1141,6 +1218,11 @@ class BirdAnalysisEngine:
                 type(self).classify is not BirdAnalysisEngine.classify
                 or (hasattr(self, '__dict__') and 'classify' in self.__dict__)
             )
+            photo_realm = location_to_species_realm(photo.location)
+            has_location = bool(
+                getattr(self, 'use_regional_prior', True)
+                and (photo_realm or bool(self._resolve_ebird_species(photo.location)))
+            )
             try:
                 sx = full.width / float(image.width)
                 sy = full.height / float(image.height)
@@ -1229,7 +1311,8 @@ class BirdAnalysisEngine:
                             finally:
                                 cls_crop.close()
                             subj['candidates'] = candidates
-                            subj['species'] = _decide_species_label(candidates)
+                            subj['species'] = _decide_species_label(candidates, has_location=has_location)
+                            subj.pop('manual_species', None)
                             if raw_logits_cache is not None:
                                 subj['raw_logits_cache'] = raw_logits_cache
                             if raw_sup is not None:
@@ -1240,12 +1323,17 @@ class BirdAnalysisEngine:
                             best_iou = 0.45
                             for old in prev_birds:
                                 ov = iou(subj['box'], old['box'])
-                                if ov >= best_iou and old.get('candidates'):
+                                if ov >= best_iou and (old.get('candidates') or old.get('manual_species')):
                                     best_iou = ov
                                     matched_old = old
                             if matched_old is not None:
                                 subj['candidates'] = list(matched_old.get('candidates', []))
-                                subj['species'] = str(matched_old.get('species') or _decide_species_label(subj['candidates']))
+                                subj['species'] = str(
+                                    matched_old.get('species')
+                                    or _decide_species_label(subj['candidates'], has_location=has_location)
+                                )
+                                if matched_old.get('manual_species'):
+                                    subj['manual_species'] = True
                                 if matched_old.get('raw_logits_cache'):
                                     subj['raw_logits_cache'] = matched_old['raw_logits_cache']
                                 if matched_old.get('raw_candidates'):

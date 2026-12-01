@@ -124,6 +124,9 @@ _ALIASES = {
     'treesparrow': 'Passer montanus',
     'rockdove': 'Columba livia',
     'rockpigeon': 'Columba livia',
+    'westernbarnowl': 'Tyto alba',
+    'imperialcormorant': 'Leucocarbo atriceps',
+    'easternwarblingvireo': 'Vireo gilvus',
 }
 
 _CORRECTIONS = {
@@ -387,3 +390,64 @@ def is_species_in_realm(scientific: str, realm: str) -> bool:
         return False
     sp_realms = species_realms(scientific)
     return any(code in sp_realms for code in codes)
+
+
+def search_bird_taxonomy(
+    query: str,
+    *,
+    realm: str = '',
+    limit: int = 80,
+) -> list[dict[str, Any]]:
+    """Search the complete ~11,150-species bilingual bird taxonomy by Chinese, English, or scientific name.
+
+    Local species occurring in ``realm`` are prioritized when ranking matches.
+    """
+    q = str(query or '').strip()
+    q_cf = q.casefold()
+    q_norm = normalize(q)
+    tokens = [t for t in q_cf.split() if t]
+    scored: list[tuple[int, int, str, dict[str, Any]]] = []
+
+    for item in bird_taxonomy():
+        zh = item.get('zh', '')
+        en = item.get('en', '')
+        sci = item.get('scientific', '')
+        is_local = is_species_in_realm(sci, realm) if realm else False
+
+        if not q_cf:
+            if realm and not is_local:
+                continue
+            rank = 2
+        else:
+            zh_cf = zh.casefold()
+            en_cf = en.casefold()
+            sci_cf = sci.casefold()
+            if q_cf == zh_cf or q_cf == en_cf or q_cf == sci_cf:
+                rank = 0
+            elif zh_cf.startswith(q_cf) or en_cf.startswith(q_cf) or sci_cf.startswith(q_cf):
+                rank = 1
+            elif q_cf in zh_cf or q_cf in en_cf or q_cf in sci_cf:
+                rank = 2
+            elif q_norm and (q_norm in normalize(en) or q_norm in normalize(sci)):
+                rank = 3
+            elif len(tokens) > 1 and all(t in f'{zh_cf} {en_cf} {sci_cf}' for t in tokens):
+                rank = 3
+            else:
+                continue
+
+        scored.append((
+            rank,
+            0 if is_local else 1,
+            zh or en or sci,
+            {
+                'name': f'{zh or "中文名待补充"} / {en or sci}',
+                'name_zh': zh,
+                'name_en': en or sci,
+                'scientific': sci,
+                'regional_boost': is_local,
+                'regional_source': 'IOC' if is_local else '',
+            },
+        ))
+
+    scored.sort(key=lambda row: (row[0], row[1], row[2]))
+    return [row[3] for row in scored[: max(1, int(limit))]]

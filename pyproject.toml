@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "birdcull"
-version = "2.4.0"
+version = "2.5.0"
 description = "Local RAW bird & general photography culling tool for Windows (RTX) and macOS (Apple Silicon)"
 requires-python = ">=3.10"
 dependencies = [
@@ -25,6 +25,7 @@ ai = [
     "safetensors>=0.4",
     "open_clip_torch>=3.3,<4",
     "timm>=1.0",
+    "onnxruntime>=1.18",
 ]
 dev = ["pytest>=8", "pyinstaller>=6"]
 

@@ -203,7 +203,7 @@ def _score_python_reuse(executable: str) -> int:
     """Fast find_spec probe counting how many BirdCull components are already installed."""
     code = (
         'import importlib.util as u; '
-        'w={"torch":4,"PySide6":3,"rawpy":2,"ultralytics":2,"transformers":2,"open_clip":2,"timm":2,'
+        'w={"torch":4,"PySide6":3,"rawpy":2,"ultralytics":2,"transformers":2,"open_clip":2,"timm":2,"onnxruntime":1,'
         '"torchvision":1,"PIL":1,"numpy":1,"exifread":1,"send2trash":1}; '
         'print(sum(v for k,v in w.items() if u.find_spec(k) is not None))'
     )
@@ -432,7 +432,7 @@ def probe_environment_components(python, base_only: bool, selected: str) -> dict
     """Inspect which BirdCull components are already importable (including system site-packages)."""
     modules = ['PySide6', 'PIL', 'numpy', 'rawpy', 'exifread', 'send2trash']
     if not base_only:
-        modules += ['torch', 'torchvision', 'ultralytics', 'transformers', 'open_clip', 'timm']
+        modules += ['torch', 'torchvision', 'ultralytics', 'transformers', 'open_clip', 'timm', 'onnxruntime']
     probe_code = (
         'import importlib, json; '
         f'mods={modules!r}; sel={selected!r}; base_only={base_only!r}; '
@@ -492,7 +492,7 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
     imports = 'import PySide6, PIL, numpy, rawpy, exifread, send2trash'
     if not base_only:
         imports += (
-            '; import torch, torchvision, ultralytics, open_clip, timm'
+            '; import torch, torchvision, ultralytics, open_clip, timm, onnxruntime'
             '; from transformers import AutoImageProcessor, AutoModelForImageClassification'
         )
     if selected.startswith('cuda'):
