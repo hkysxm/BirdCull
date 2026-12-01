@@ -58,9 +58,9 @@ assert engine.features.dtype == torch.float32
 logit_scale_val = float(engine.model.logit_scale.exp().item())
 assert logit_scale_val >= 1.0, f'Unexpected logit_scale.exp(): {logit_scale_val}'
 first = engine.classify(image, realm='east_asia', use_regional_prior=False)
-assert len(first) == 3 and all(0 <= x['confidence'] <= 1 for x in first)
+assert len(first) == 5 and all(0 <= x['confidence'] <= 1 for x in first)
 regional, raw_cache = engine.classify_with_cache(image, realm='east_asia', use_regional_prior=True)
-assert len(regional) == 3 and all(0 <= x['confidence'] <= 1 for x in regional)
+assert len(regional) == 5 and all(0 <= x['confidence'] <= 1 for x in regional)
 reranked_ea = bioclip.rerank_zeroshot_from_cache(raw_cache, realm='east_asia', use_regional_prior=True)
 assert [x['scientific'] for x in regional] == [x['scientific'] for x in reranked_ea]
 assert all(abs(a['confidence'] - b['confidence']) < 1e-4 for a, b in zip(regional, reranked_ea))
@@ -68,7 +68,7 @@ reranked_global = bioclip.rerank_zeroshot_from_cache(raw_cache, realm='', use_re
 assert [x['scientific'] for x in first] == [x['scientific'] for x in reranked_global]
 print(
     'REMOTE_LOAD_AND_INFERENCE_OK',
-    json.dumps({'logit_scale': round(logit_scale_val, 3), 'top3': first}, ensure_ascii=True),
+    json.dumps({'logit_scale': round(logit_scale_val, 3), 'top5': first}, ensure_ascii=True),
     'seconds',
     round(time.time() - started, 2),
     flush=True,
