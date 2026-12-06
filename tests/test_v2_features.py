@@ -1810,12 +1810,15 @@ def test_v24_location_change_reranks_species_without_calling_model(tmp_path):
     assert tw_cands[0]['scientific'] == 'Pyrrhula owstoni'
     assert tw_cands[0]['regional_boost'] is True
 
-    # China mainland (east_asia) -> Pyrrhula pyrrhula boosted and overtakes Taiwan endemic immediately!
+    # China mainland (east_asia) -> Pyrrhula pyrrhula & Passer montanus (both local >= 1%) come BEFORE non-local Taiwan endemic!
     cn_cands = rerank_zeroshot_from_cache(raw_cache, realm='east_asia', use_regional_prior=True)
     assert cn_cands[0]['scientific'] == 'Pyrrhula pyrrhula'
     assert cn_cands[0]['regional_boost'] is True
-    assert cn_cands[1]['scientific'] == 'Pyrrhula owstoni'
-    assert cn_cands[1]['regional_boost'] is False
+    assert cn_cands[1]['scientific'] == 'Passer montanus'
+    assert cn_cands[1]['regional_boost'] is True
+    assert cn_cands[2]['scientific'] == 'Pyrrhula owstoni'
+    assert cn_cands[2]['regional_boost'] is False
+    assert cn_cands[2]['non_local_suspect'] is True
 
     # Cleared location (global) -> no regional boost, pure visual order restored
     global_cands = rerank_zeroshot_from_cache(raw_cache, realm='', use_regional_prior=True)
@@ -1851,15 +1854,24 @@ def test_v24_location_change_reranks_species_without_calling_model(tmp_path):
     assert stats['reranked'] == 1
     assert photo.birds[0]['candidates'][0]['scientific'] == 'Pyrrhula pyrrhula'
     assert photo.birds[0]['candidates'][0]['regional_boost'] is True
-    assert photo.birds[0]['candidates'][1]['regional_boost'] is False
+    assert photo.birds[0]['candidates'][1]['scientific'] == 'Passer montanus'
+    assert photo.birds[0]['candidates'][1]['regional_boost'] is True
+    assert photo.birds[0]['candidates'][2]['scientific'] == 'Pyrrhula owstoni'
+    assert photo.birds[0]['candidates'][2]['regional_boost'] is False
     assert '无需重新调用模型' in win.statusBar().currentMessage()
 
-    # Also test legacy bird record without raw_logits_cache refreshes local tags cleanly
+    # Also test legacy bird record without raw_logits_cache refreshes local tags & local-first order cleanly
     legacy_photo = photo
     legacy_photo.birds[0].pop('raw_logits_cache')
     legacy_stats = rerank_photo_for_location(legacy_photo, resolve_location_query('中国台湾'))
     assert legacy_stats['legacy_updated'] == 1
-    assert legacy_photo.birds[0]['candidates'][1]['regional_boost'] is True  # Pyrrhula owstoni now local in TW
+    assert legacy_photo.birds[0]['candidates'][0]['regional_boost'] is True
+    assert any(
+        c['scientific'] == 'Pyrrhula owstoni' and c['regional_boost'] is True
+        for c in legacy_photo.birds[0]['candidates'][:2]
+    )
+    assert legacy_photo.birds[0]['candidates'][-1]['scientific'] == 'Pyrrhula pyrrhula'
+    assert legacy_photo.birds[0]['candidates'][-1]['regional_boost'] is False
     win.close()
 
 
@@ -2636,4 +2648,367 @@ def test_v25_species_search_and_species_filter_display_matching_photos(tmp_path)
     assert win.current is not None and Path(win.current.path).name == 'img_eg.jpg'
     assert win.viewer.pixmap is not None
     win.close()
+
+
+def test_v26_right_pane_prioritizes_bird_list_under_compact_resolution_and_dpi(tmp_path):
+    """Right sidebar must prioritize vertical space for bird_list even at 1280x720 (1080p@150% DPI) and allow collapsing photo info."""
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+    from birdcull.taxonomy import bilingual
+    from birdcull.ui.main_window import Window
+
+    app = QApplication.instance() or QApplication([])
+    img = tmp_path / 'tight_dpi_bird.jpg'
+    Image.new('RGB', (600, 400), (45, 75, 55)).save(img)
+
+    win = Window(tmp_path / 'cache')
+    win.resize(1280, 720)
+    win.show()
+    win.import_paths([img])
+    wait(app, win)
+
+    photo = win.photos[0]
+    photo.exif = {
+        'body': 'SONY ILCE-7RM6',
+        'lens': 'FE 200-600mm F5.6-6.3 G OSS + 1.4x Teleconverter',
+        'aperture': 'f/9.0',
+        'shutter': '1/2000',
+        'iso': 1600,
+        'focal_mm': 840.0,
+        'af_point': {'u': 0.52, 'v': 0.48, 'source': 'Sony AF'},
+    }
+    photo.exposure_ev = 0.5
+    photo.score_source = '原图 1:1 智能联动焦点（主鸟优先 · 联动峰值修正 · 超长说明文本测试换行）'
+    photo.birds = [
+        {
+            'box': [40, 40, 200, 200],
+            'category': 'bird',
+            'species': '普通翠鸟 / Common Kingfisher',
+            'score': 92.0,
+            'focus_status': '合焦清晰',
+            'candidates': [{**bilingual('Alcedo atthis'), 'confidence': 0.91, 'regional_boost': True}],
+        },
+        {
+            'box': [220, 40, 380, 200],
+            'category': 'bird',
+            'species': '白鹭 / Little Egret',
+            'score': 86.0,
+            'focus_status': '合焦清晰',
+            'candidates': [{**bilingual('Egretta garzetta'), 'confidence': 0.88, 'regional_boost': True}],
+        },
+    ]
+    win.update_info()
+    win._stabilize_layout()
+    app.processEvents()
+
+    # At 1280x720 (1080p @ 150% Windows DPI), bird_list MUST dominate right sidebar height
+    assert win.bird_list.height() >= 180
+    assert win.bird_list.height() > win.info_scroll.height() * 1.4
+
+    # Even on a cramped 1024x640 window, bird_list stays large and usable
+    win.resize(1024, 640)
+    win._stabilize_layout()
+    app.processEvents()
+    assert win.bird_list.height() >= 180
+    assert win.bird_list.height() > win.info_scroll.height()
+
+    # Collapsing photo info gives even more vertical space to bird_list
+    before_h = win.bird_list.height()
+    win.toggle_info_button.click()
+    win._stabilize_layout()
+    app.processEvents()
+    assert not win.info_scroll.isVisible()
+    assert win.bird_list.height() > before_h
+
+    # Re-expanding restores compact scrollable photo info cleanly
+    win.toggle_info_button.click()
+    win._stabilize_layout()
+    app.processEvents()
+    assert win.info_scroll.isVisible()
+    assert win.bird_list.height() > win.info_scroll.height()
+    win.close()
+
+
+def test_v26_layout_remains_stable_across_view_switches_long_titles_resizes_and_fullscreen(tmp_path):
+    """Switching filters/views, long titles, rapid window resizes, and fullscreen toggles must never corrupt pane sizes or overflow."""
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+    from birdcull.taxonomy import bilingual
+    from birdcull.ui.main_window import Window
+
+    app = QApplication.instance() or QApplication([])
+    p1 = tmp_path / 'very_long_wildlife_photograph_filename_for_layout_overflow_check_001.jpg'
+    p2 = tmp_path / 'very_long_wildlife_photograph_filename_for_layout_overflow_check_002.jpg'
+    Image.new('RGB', (600, 400), (60, 100, 90)).save(p1)
+    Image.new('RGB', (600, 400), (90, 80, 60)).save(p2)
+
+    win = Window(tmp_path / 'cache')
+    win.resize(1400, 860)
+    win.show()
+    win.import_paths([p1, p2])
+    wait(app, win)
+
+    win.photos[0].birds = [{
+        'box': [50, 50, 220, 220],
+        'category': 'bird',
+        'species': '超长鸟种名称测试验证横向不撑爆左侧栏 / Super Long Bird Species Display Name For Stress Test',
+        'score': 90.0,
+        'focus_status': '合焦清晰',
+        'candidates': [{**bilingual('Alcedo atthis'), 'confidence': 0.92, 'regional_boost': True}],
+    }]
+    win.photos[0].ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+    win.refresh_groups()
+
+    # Apply combined date + species + long search query so toolbar title becomes very long
+    win.search.setText('very_long_wildlife_photograph_filename')
+    win._stabilize_layout()
+    app.processEvents()
+
+    for w, h in ((1400, 860), (1024, 640), (1560, 900), (1180, 700)):
+        win.resize(w, h)
+        win._stabilize_layout()
+        app.processEvents()
+        left_w, mid_w, right_w = win.main_splitter.sizes()
+        assert 180 <= left_w <= 300
+        assert mid_w >= 340
+        assert 250 <= right_w <= 400
+        assert win.header_subtitle.isVisible() == (w >= 1260)
+        assert win.film.verticalScrollBar().value() == 0
+
+    # Fullscreen toggle round-trip must restore healthy 3-pane layout without collapsing panes
+    win.toggle_fullscreen(True)
+    app.processEvents()
+    assert win.is_fullscreen is True
+    win.toggle_fullscreen(False)
+    app.processEvents()
+    win._restore_after_fullscreen()
+    app.processEvents()
+    left_w, mid_w, right_w = win.main_splitter.sizes()
+    assert left_w >= 180 and mid_w >= 340 and right_w >= 250
+    win.close()
+
+
+def test_v26_suspect_species_never_first_or_on_image_unless_local_below_1_percent(tmp_path):
+    """Non-local suspect birds must rank AFTER local birds (never #1) and never appear on image overlay unless ALL local < 1%."""
+    from PySide6.QtWidgets import QApplication, QGraphicsSimpleTextItem
+    from test_ui import wait
+    from birdcull.bioclip import apply_local_first_ordering, rerank_zeroshot_from_cache
+    from birdcull.birdid import _decide_species_label
+    from birdcull.location import resolve_location_query
+    from birdcull.taxonomy import bilingual
+    from birdcull.ui.main_window import Window
+
+    # Case 1: Local bird has 5% (>= 1%) while non-local has 80% -> local MUST be #1, non-local AFTER local!
+    mixed = [
+        {**bilingual('Cardinalis cardinalis'), 'confidence': 0.80, 'regional_boost': False, 'score_type': 'zeroshot'},
+        {**bilingual('Alcedo atthis'), 'confidence': 0.05, 'regional_boost': True, 'score_type': 'zeroshot'},
+        {**bilingual('Passer montanus'), 'confidence': 0.03, 'regional_boost': True, 'score_type': 'zeroshot'},
+        {**bilingual('Turdus migratorius'), 'confidence': 0.12, 'regional_boost': False, 'score_type': 'zeroshot'},
+    ]
+    ordered = apply_local_first_ordering(mixed, has_location=True, top_k=5)
+    assert ordered[0]['scientific'] == 'Alcedo atthis' and ordered[0]['regional_boost'] is True
+    assert ordered[1]['scientific'] == 'Passer montanus' and ordered[1]['regional_boost'] is True
+    assert ordered[2]['scientific'] == 'Cardinalis cardinalis' and ordered[2]['non_local_suspect'] is True
+    assert ordered[3]['scientific'] == 'Turdus migratorius' and ordered[3]['non_local_suspect'] is True
+
+    # Case 2: Exception — ALL local candidates < 1% -> non-local takes #1, still flagged 疑似（非本地）!
+    sub_one_pct = [
+        {**bilingual('Cardinalis cardinalis'), 'confidence': 0.94, 'regional_boost': False, 'score_type': 'zeroshot'},
+        {**bilingual('Alcedo atthis'), 'confidence': 0.004, 'regional_boost': True, 'score_type': 'zeroshot'},
+    ]
+    exc_ordered = apply_local_first_ordering(sub_one_pct, has_location=True, top_k=5)
+    assert exc_ordered[0]['scientific'] == 'Cardinalis cardinalis'
+    assert exc_ordered[0]['non_local_suspect'] is True
+    exc_label = _decide_species_label(exc_ordered, has_location=True)
+    assert exc_label.startswith('疑似：') and '（非本地）' in exc_label
+
+    # Case 3: Cached BioCLIP rerank also obeys the exact 1% threshold!
+    raw_cache_extreme = {
+        'version': 1,
+        'score_type': 'zeroshot',
+        'raw_std': 1.2,
+        'tail_lse': 2.0,
+        'entries': [
+            ['Cardinalis cardinalis', 18.0],  # North America non-local
+            ['Alcedo atthis', 10.0],          # East Asia local -> < 0.5% even after boost!
+        ],
+    }
+    cn_extreme = rerank_zeroshot_from_cache(raw_cache_extreme, realm='east_asia', use_regional_prior=True)
+    assert cn_extreme[0]['scientific'] == 'Cardinalis cardinalis'
+    assert cn_extreme[0]['non_local_suspect'] is True
+
+    # Case 4: Viewer image overlay NEVER stamps suspect/non-local/uncertain species onto the photo,
+    # whereas confirmed local & manually chosen species DO show on the image pill; suspect stays in bird_list!
+    app = QApplication.instance() or QApplication([])
+    img = tmp_path / 'suspect_overlay.jpg'
+    Image.new('RGB', (500, 360), (50, 70, 50)).save(img)
+    win = Window(tmp_path / 'cache')
+    win.show()
+    win.import_paths([img])
+    wait(app, win)
+
+    photo = win.photos[0]
+    photo.location = resolve_location_query('浙江省')
+    photo.birds = [
+        {
+            'box': [40, 40, 200, 220],
+            'category': 'bird',
+            'species': exc_label,  # 疑似：...（非本地）
+            'score': 88.0,
+            'focus_status': '合焦清晰',
+            'candidates': ordered,
+        },
+        {
+            'box': [250, 40, 440, 220],
+            'category': 'bird',
+            'species': '普通翠鸟 / Common Kingfisher',
+            'score': 91.0,
+            'focus_status': '合焦清晰',
+            'candidates': [{**bilingual('Alcedo atthis'), 'confidence': 0.92, 'regional_boost': True}],
+        },
+    ]
+    win.viewer.redraw_overlays()
+    win.update_info()
+    app.processEvents()
+
+    pill_texts = [
+        it.text() for it in win.viewer.scene().items()
+        if isinstance(it, QGraphicsSimpleTextItem)
+    ]
+    # Subject #1 (suspect) must display ONLY "#1 · 88分" on image, NEVER suspect bird name!
+    assert any(t == '#1 · 88分' for t in pill_texts), f'unexpected pills: {pill_texts}'
+    assert not any('疑似' in t or '非本地' in t or '红雀' in t for t in pill_texts)
+    # Subject #2 (confirmed local) DOES show species on image pill
+    assert any('#2 普通翠鸟 · 91分' in t for t in pill_texts)
+
+    # Meanwhile right-hand bird_list shows local candidates first and non-local suspect candidates after them
+    item0_text = win.bird_list.item(0).text()
+    assert '★本地' in item0_text and '[疑似·非本地]' in item0_text
+    assert item0_text.index('★本地') < item0_text.index('[疑似·非本地]')
+    win.close()
+
+
+def test_v26_nonblocking_worker_sqlite_save_cooperative_cancel_and_responsive_close(tmp_path, monkeypatch):
+    """Recognition must persist off the GUI thread, cancel cooperatively, and closeEvent must never hang."""
+    import threading
+    import time as _time
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+    import birdcull.birdid as birdid_mod
+    from birdcull.location import empty_location
+    from birdcull.ui.main_window import Window
+
+    app = QApplication.instance() or QApplication([])
+    p1 = tmp_path / 'resp_01.jpg'
+    p2 = tmp_path / 'resp_02.jpg'
+    Image.new('RGB', (400, 300), (60, 80, 90)).save(p1)
+    Image.new('RGB', (400, 300), (80, 60, 90)).save(p2)
+
+    win = Window(tmp_path / 'cache')
+    win.show()
+    win.import_paths([p1, p2])
+    wait(app, win)
+
+    # 1. Idle closeEvent must NOT rewrite unchanged catalog via Library.save()
+    save_calls: list[int] = []
+    orig_save = win.library.save
+
+    def _spy_save(photos):
+        save_calls.append(len(list(photos)))
+        return orig_save(photos)
+
+    monkeypatch.setattr(win.library, 'save', _spy_save)
+    idle_ev = QCloseEvent()
+    win.closeEvent(idle_ev)
+    assert idle_ev.isAccepted() is True
+    assert save_calls == []  # ZERO unnecessary disk writes when nothing changed!
+
+    # 2. Active non-blocking bg_decode (load_full) must NEVER block closeEvent!
+    bg_gate = threading.Event()
+    win._bg_jobs.add(object())
+    ev_bg = QCloseEvent()
+    win.closeEvent(ev_bg)
+    assert ev_bg.isAccepted() is True
+    win._bg_jobs.clear()
+    win.cancelled = False
+    win._close_after_cancel = False
+
+    # 3. Worker thread persists analysis fields via save_analysis_fields (ZERO GUI Library.save during streaming)
+    #    AND preserves live user mark edits!
+    win.auto_advance.setChecked(False)
+    first_photo = win.photos[0]
+    first_photo.mark = 'pick'
+    win.persist([first_photo])
+    save_calls.clear()
+
+    started = threading.Event()
+    allow_finish = threading.Event()
+
+    class _CoopCancelEngine:
+        device = 'cpu'
+        classifier_loaded = True
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def update_options(self, **kwargs):
+            pass
+
+        def analyze(self, photo, sub_progress=None, focus_mode='detected', classify_species=True, is_cancelled=None):
+            if Path(photo.path).name == 'resp_01.jpg':
+                photo.score = 87.5
+                photo.focus_status = '合焦清晰'
+                photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+                photo.birds = [{'box': [10, 10, 100, 100], 'category': 'bird', 'species': '普通翠鸟 / Common Kingfisher', 'score': 87.5, 'focus_status': '合焦清晰', 'candidates': []}]
+                return
+            # Second photo waits cooperatively so we can test responsive close-while-recognizing!
+            started.set()
+            for _ in range(100):
+                if is_cancelled and is_cancelled():
+                    raise InterruptedError('任务已取消')
+                if allow_finish.is_set():
+                    break
+                _time.sleep(0.01)
+
+    monkeypatch.setattr(birdid_mod, 'BirdAnalysisEngine', _CoopCancelEngine)
+    plan = {'location': empty_location(), 'focus_mode': 'detected', 'override_loc': False, 'focus_only': False}
+    win._start_analyze_targets(list(win.photos), plan)
+
+    deadline = _time.monotonic() + 5.0
+    while not started.is_set() and _time.monotonic() < deadline:
+        app.processEvents()
+        _time.sleep(0.01)
+    assert started.is_set()
+
+    # Photo 1 was already persisted off the GUI thread while preserving user's mark='pick'!
+    assert save_calls == []  # GUI thread did ZERO Library.save() during streaming!
+    rec1 = win.library.records[first_photo.signature]
+    assert rec1['score'] == 87.5
+    assert rec1['mark'] == 'pick'
+
+    # First close request while task is running -> triggers cooperative cancel & auto-close once stopped!
+    ev1 = QCloseEvent()
+    win.closeEvent(ev1)
+    assert ev1.isAccepted() is False
+    assert win.cancelled is True
+    assert win._close_after_cancel is True
+
+    # Worker cancels promptly via is_cancelled, draining _task_jobs and auto-closing the window cleanly!
+    deadline = _time.monotonic() + 5.0
+    while (win._task_jobs or win.isVisible()) and _time.monotonic() < deadline:
+        app.processEvents()
+        _time.sleep(0.01)
+    assert not win._task_jobs
+    assert not win.isVisible()
+
+    # Second close click while _close_after_cancel is already True forces immediate acceptance
+    win._task_jobs.add(object())
+    win._close_after_cancel = True
+    ev2 = QCloseEvent()
+    win.closeEvent(ev2)
+    assert ev2.isAccepted() is True
+    win._task_jobs.clear()
+    bg_gate.set()
+
 

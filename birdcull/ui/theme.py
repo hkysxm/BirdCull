@@ -204,7 +204,29 @@ QSlider::handle:horizontal {
 }
 QSplitter::handle {
     background: #232b30;
-    width: 2px;
+    width: 3px;
+    height: 4px;
+}
+QSplitter::handle:hover {
+    background: #476152;
+}
+QScrollArea#infoScroll {
+    background: #14191d;
+    border: 1px solid #222b31;
+    border-radius: 6px;
+}
+QScrollArea#infoScroll > QWidget > QWidget {
+    background: #14191d;
+}
+QLabel#metaInfo {
+    background: transparent;
+    color: #ccd6dc;
+    font-size: 12px;
+}
+QPushButton#compactBtn {
+    padding: 3px 8px;
+    font-size: 12px;
+    border-radius: 5px;
 }
 QStatusBar {
     color: #94a3aa;

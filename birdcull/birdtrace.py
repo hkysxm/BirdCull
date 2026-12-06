@@ -14,13 +14,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 from PIL import Image
 
-from .bioclip import compute_regional_logit_boost
+from .bioclip import apply_local_first_ordering, compute_regional_logit_boost
 from .taxonomy import bilingual, is_species_in_realm
 
 BIRDTRACE_DEFAULT_REPO = 'warden123/BirdTrace-FastViT-MA36-10K'
@@ -169,6 +170,13 @@ class BirdTraceClassifier:
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # Leave 1-2 CPU cores free so Qt GUI remains responsive during background inference
+        cpu_budget = max(1, (os.cpu_count() or 4) - 2)
+        try:
+            sess_opts.intra_op_num_threads = cpu_budget
+            sess_opts.inter_op_num_threads = 1
+        except Exception:
+            pass
         providers = _select_onnx_providers(self.device, available=ort.get_available_providers())
         try:
             self.session = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=providers)
@@ -211,7 +219,7 @@ class BirdTraceClassifier:
         use_regional_prior: bool = True,
         local_species: set[str] | None = None,
         top_k: int = 5,
-        cache_top_k: int = 48,
+        cache_top_k: int = 64,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Run BirdTrace ONNX once and return ``(top_k_candidates, raw_logits_cache)``."""
         inp = preprocess_birdtrace_image(image, size=self.input_size)
@@ -275,22 +283,40 @@ class BirdTraceClassifier:
         exps = np.exp(logits - max_l)
         probs = exps / float(np.sum(exps))
 
-        k = min(max(1, int(top_k)), n_cls)
-        if k < n_cls:
-            top_part = np.argpartition(probs, -k)[-k:]
-            top_indices = top_part[np.argsort(probs[top_part])[::-1]]
+        pool_k = min(max(int(top_k) * 8, 48), n_cls)
+        if pool_k < n_cls:
+            top_part = np.argpartition(probs, -pool_k)[-pool_k:]
+            top_indices = [int(i) for i in top_part[np.argsort(probs[top_part])[::-1]]]
         else:
-            top_indices = np.argsort(probs)[::-1]
+            top_indices = [int(i) for i in np.argsort(probs)[::-1]]
 
-        results: list[dict[str, Any]] = []
-        for idx in top_indices:
-            i = int(idx)
+        # Guarantee top local species are included in candidate pool even if outside top-48 overall
+        if local_mask is not None:
+            loc_probs = probs * local_mask
+            loc_nz = np.flatnonzero(local_mask > 0.5)
+            if loc_nz.size > 0:
+                lk = min(int(top_k), int(loc_nz.size))
+                sub = loc_probs[loc_nz]
+                if lk < loc_nz.size:
+                    lp = np.argpartition(sub, -lk)[-lk:]
+                    best_loc_idx = loc_nz[lp[np.argsort(sub[lp])[::-1]]]
+                else:
+                    best_loc_idx = loc_nz[np.argsort(sub)[::-1]]
+                seen_i = set(top_indices)
+                for idx in best_loc_idx:
+                    ii = int(idx)
+                    if ii not in seen_i:
+                        seen_i.add(ii)
+                        top_indices.append(ii)
+
+        pool: list[dict[str, Any]] = []
+        for i in top_indices:
             info = self.labels[i]
             is_local = bool(local_mask is not None and local_mask[i] > 0.5)
             prob = float(probs[i])
             if not math.isfinite(prob):
                 prob = 0.0
-            results.append({
+            pool.append({
                 'name': info['name'],
                 'name_en': info['name_en'],
                 'name_zh': info['name_zh'],
@@ -301,6 +327,8 @@ class BirdTraceClassifier:
                 'regional_boost': is_local,
                 'regional_source': regional_source if is_local else '',
             })
+        has_loc = bool(use_regional_prior and (local_species or realm))
+        results = apply_local_first_ordering(pool, has_location=has_loc, top_k=top_k)
         return results, raw_cache
 
     def classify(

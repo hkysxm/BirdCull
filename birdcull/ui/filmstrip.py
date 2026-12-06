@@ -32,6 +32,16 @@ class FilmStrip(QListWidget):
         if vbar.value() != 0:
             vbar.setValue(0)
 
+    def relayout_strip(self) -> None:
+        """Re-synchronize horizontal icon layout cleanly after window resize or view switches."""
+        self.scheduleDelayedItemsLayout()
+        self.updateGeometries()
+        self._lock_vertical()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._lock_vertical()
+
     def wheelEvent(self, event) -> None:
         hbar = self.horizontalScrollBar()
         pixel = event.pixelDelta()

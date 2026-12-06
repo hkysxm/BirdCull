@@ -320,8 +320,19 @@ class Viewer(QGraphicsView):
                 l1.setZValue(3)
                 l2.setZValue(3)
 
-            # Compact high-contrast non-scaling pill badge at top-left of box
-            species_short = str(subj.get('species', '')).split(' / ')[0]
+            # Compact high-contrast non-scaling pill badge at top-left of box.
+            # Never stamp suspect (疑似 / 非本地 / 待确认) species names onto the photo itself;
+            # keep them strictly in the right-hand candidate list unless manually confirmed.
+            raw_species = str(subj.get('species', '')).strip()
+            is_suspect_label = (
+                (not subj.get('manual_species'))
+                and (
+                    raw_species.startswith('疑似：')
+                    or '非本地' in raw_species
+                    or '待确认' in raw_species
+                )
+            )
+            species_short = '' if is_suspect_label else raw_species.split(' / ')[0]
             if len(species_short) > 16:
                 species_short = species_short[:15] + '…'
             af_prefix = '◎ ' if subj.get('is_camera_af_target') else ''

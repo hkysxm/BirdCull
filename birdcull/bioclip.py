@@ -64,6 +64,7 @@ class BioCLIPClassifier:
         cache: str | Path,
         model_id: str = DEFAULT_CLASSIFIER,
         progress: Callable[[int, int, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ):
         import open_clip
         import torch
@@ -96,6 +97,8 @@ class BioCLIPClassifier:
 
         if progress:
             progress(0, 100, f'正在加载 {model_id} 到 {device}…')
+        if is_cancelled and is_cancelled():
+            raise InterruptedError('已取消模型加载')
 
         self.model, _, self.preprocess = open_clip.create_model_and_transforms(
             reference, cache_dir=model_cache
@@ -141,6 +144,8 @@ class BioCLIPClassifier:
                 for texts in prompt_sets:
                     pieces = []
                     for i in range(0, len(texts), batch_size):
+                        if is_cancelled and is_cancelled():
+                            raise InterruptedError('已取消鸟类特征缓存构建')
                         tokens = tokenizer(texts[i : i + batch_size]).to(device)
                         emb = self.model.encode_text(tokens, normalize=True).float()
                         emb = emb / emb.norm(dim=-1, keepdim=True).clamp_min(1e-6)
@@ -185,7 +190,7 @@ class BioCLIPClassifier:
         use_regional_prior: bool = True,
         local_species: set[str] | None = None,
         top_k: int = 5,
-        cache_top_k: int = 48,
+        cache_top_k: int = 64,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Run BioCLIP once and return ``(top_k_candidates, raw_logits_cache)``.
 
@@ -225,6 +230,7 @@ class BioCLIPClassifier:
 
             boosted_indices: set[int] = set()
             regional_source = ''
+            active_mask = None
             if use_regional_prior:
                 boost, regional_source = compute_regional_logit_boost(
                     raw_std,
@@ -232,29 +238,42 @@ class BioCLIPClassifier:
                     has_realm=bool(realm),
                 )
                 if local_species and boost > 0.0:
-                    # Cornell Lab eBird API 2.0 real-time local checklist (strong local-first prior)
-                    ebird_mask = self._get_species_set_bias(local_species)
-                    logits = raw_logits + boost * ebird_mask
+                    active_mask = self._get_species_set_bias(local_species)
+                    logits = raw_logits + boost * active_mask
                     boosted_indices = set(
-                        self.torch.nonzero(ebird_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
+                        self.torch.nonzero(active_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
                     )
                 elif realm and boost > 0.0:
-                    # Offline IOC World Bird List v15.2 species-level biogeographic range (strong local-first prior)
-                    realm_mask = self._get_realm_bias(realm)
-                    logits = raw_logits + boost * realm_mask
+                    active_mask = self._get_realm_bias(realm)
+                    logits = raw_logits + boost * active_mask
                     boosted_indices = set(
-                        self.torch.nonzero(realm_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
+                        self.torch.nonzero(active_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
                     )
 
             probs = logits.softmax(dim=-1)
-            k = min(top_k, len(self.labels))
-            values, indices = probs.topk(k)
+            pool_k = min(max(int(top_k) * 8, 48), len(self.labels))
+            values, indices = probs.topk(pool_k)
+            cand_indices = indices.cpu().tolist()
+            cand_values = values.cpu().tolist()
 
-        results: list[dict[str, Any]] = []
-        for v, idx in zip(values.cpu().tolist(), indices.cpu().tolist()):
+            # Also ensure top local species from the full vocabulary are considered even if outside top-48 overall
+            if active_mask is not None and boosted_indices:
+                local_probs = probs * active_mask
+                loc_k = min(int(top_k), len(boosted_indices))
+                if loc_k > 0:
+                    lv, li = local_probs.topk(loc_k)
+                    seen_i = set(cand_indices)
+                    for val_l, idx_l in zip(lv.cpu().tolist(), li.cpu().tolist()):
+                        if idx_l not in seen_i and idx_l in boosted_indices:
+                            seen_i.add(idx_l)
+                            cand_indices.append(idx_l)
+                            cand_values.append(val_l)
+
+        pool: list[dict[str, Any]] = []
+        for v, idx in zip(cand_values, cand_indices):
             info = bilingual(self.labels[int(idx)]['scientific'])
             is_local = int(idx) in boosted_indices
-            results.append(
+            pool.append(
                 {
                     **info,
                     'confidence': float(v),
@@ -264,6 +283,8 @@ class BioCLIPClassifier:
                     'regional_source': regional_source if is_local else '',
                 }
             )
+        has_loc = bool(use_regional_prior and (local_species or realm))
+        results = apply_local_first_ordering(pool, has_location=has_loc, top_k=top_k)
         return results, raw_cache
 
     def classify(
@@ -282,6 +303,74 @@ class BioCLIPClassifier:
             top_k=top_k,
         )
         return results
+
+
+LOCAL_MIN_CONF = 0.01  # Local species >= 1% always rank ahead of non-local (疑似) candidates
+
+
+def apply_local_first_ordering(
+    candidates: list[dict[str, Any]],
+    *,
+    has_location: bool,
+    top_k: int = 5,
+    local_min_conf: float = LOCAL_MIN_CONF,
+) -> list[dict[str, Any]]:
+    """Order candidate birds so non-local (疑似) birds NEVER become #1 and always appear AFTER
+    local birds, EXCEPT when ALL local candidates have confidence < ``local_min_conf`` (1%).
+    """
+    k = max(1, int(top_k))
+    if not candidates:
+        return []
+    if not has_location:
+        ordered = sorted(candidates, key=lambda c: float(c.get('confidence', 0.0)), reverse=True)
+        return [{**c, 'non_local_suspect': False} for c in ordered[:k]]
+
+    locals_all = sorted(
+        (c for c in candidates if c.get('regional_boost')),
+        key=lambda c: float(c.get('confidence', 0.0)),
+        reverse=True,
+    )
+    non_locals_all = sorted(
+        (c for c in candidates if not c.get('regional_boost')),
+        key=lambda c: float(c.get('confidence', 0.0)),
+        reverse=True,
+    )
+
+    best_local_conf = float(locals_all[0].get('confidence', 0.0)) if locals_all else 0.0
+    if best_local_conf < float(local_min_conf):
+        # Exception: all local candidates < 1% -> preserve pure confidence ranking (with non-local flagged 疑似)
+        ordered = sorted(candidates, key=lambda c: float(c.get('confidence', 0.0)), reverse=True)
+        return [
+            {**c, 'non_local_suspect': not bool(c.get('regional_boost'))}
+            for c in ordered[:k]
+        ]
+
+    # Local >= 1%: strictly place qualifying local species FIRST, followed by non-local (疑似) species
+    qualifying_locals = [
+        {**c, 'non_local_suspect': False}
+        for c in locals_all
+        if float(c.get('confidence', 0.0)) >= float(local_min_conf)
+    ]
+    if not qualifying_locals and locals_all:
+        qualifying_locals = [{**locals_all[0], 'non_local_suspect': False}]
+
+    non_local_tagged = [{**c, 'non_local_suspect': True} for c in non_locals_all]
+    if non_local_tagged and k > 1:
+        max_local_slots = max(1, k - min(2, len(non_local_tagged)))
+        chosen_locals = qualifying_locals[:max_local_slots]
+    else:
+        chosen_locals = qualifying_locals[:k]
+
+    rem = k - len(chosen_locals)
+    chosen_non_locals = non_local_tagged[: max(0, rem)]
+    result = chosen_locals + chosen_non_locals
+
+    # If still fewer than top_k slots filled, pad with remaining lower-confidence local candidates (before non-locals!)
+    if len(result) < k:
+        used_locals = len(chosen_locals)
+        extra_locals = [{**c, 'non_local_suspect': False} for c in locals_all[used_locals : used_locals + (k - len(result))]]
+        result = chosen_locals + extra_locals + chosen_non_locals
+    return result[:k]
 
 
 def compute_regional_logit_boost(
@@ -382,11 +471,10 @@ def rerank_zeroshot_from_cache(
         all_for_z.append(tail_lse)
     log_z = _logsumexp(all_for_z)
 
-    scored.sort(key=lambda row: row[0], reverse=True)
-    results: list[dict[str, Any]] = []
-    for adj_logit, _label_key, info, is_local in scored[: max(1, int(top_k))]:
+    pool: list[dict[str, Any]] = []
+    for adj_logit, _label_key, info, is_local in scored:
         prob = math.exp(adj_logit - log_z) if math.isfinite(log_z) else 0.0
-        results.append(
+        pool.append(
             {
                 **info,
                 'confidence': float(min(1.0, max(0.0, prob))),
@@ -396,5 +484,6 @@ def rerank_zeroshot_from_cache(
                 'regional_source': regional_source if is_local else '',
             }
         )
-    return results
+    has_loc = bool(use_regional_prior and (local_cf or realm))
+    return apply_local_first_ordering(pool, has_location=has_loc, top_k=top_k)
 

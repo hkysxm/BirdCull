@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..bioclip import rerank_zeroshot_from_cache
+from ..bioclip import apply_local_first_ordering, rerank_zeroshot_from_cache
 from ..birdid import DEFAULT_FOCUS_MODE, FOCUS_MODES, normalize_focus_mode
 from ..location import (
     LOCATION_DISPLAY_LIST,
@@ -968,6 +968,8 @@ class SpeciesPickerDialog(QDialog):
                     'uncalibrated': bool(c.get('uncalibrated', False)),
                     'regional_boost': is_local,
                     'regional_source': str(c.get('regional_source') or ('IOC' if is_local else '')),
+                    'manual_selected': bool(c.get('manual_selected', False)),
+                    'non_local_suspect': bool(c.get('non_local_suspect', False)),
                 })
 
         _add_list(self._subject.get('candidates') or [])
@@ -983,6 +985,11 @@ class SpeciesPickerDialog(QDialog):
         raw_sup = self._subject.get('raw_candidates')
         if isinstance(raw_sup, list) and raw_sup:
             _add_list(raw_sup[:15])
+        if self._realm and merged:
+            manual = [c for c in merged if c.get('manual_selected')]
+            rest = [c for c in merged if not c.get('manual_selected')]
+            ordered_rest = apply_local_first_ordering(rest, has_location=True, top_k=max(15, len(rest)))
+            return manual + ordered_rest
         return merged
 
     def _populate_ai_candidates(self) -> None:
@@ -1002,8 +1009,8 @@ class SpeciesPickerDialog(QDialog):
                 loc_tag = '  ★eBird本地'
             elif c.get('regional_boost'):
                 loc_tag = '  ★本地'
-            elif self._realm:
-                loc_tag = '  [非本地]'
+            elif self._realm or c.get('non_local_suspect'):
+                loc_tag = '  [疑似·非本地]'
             else:
                 loc_tag = ''
             item = QListWidgetItem(f'{idx}. {c["name"]}{sci}   {conf_str}{loc_tag}')
@@ -1015,7 +1022,7 @@ class SpeciesPickerDialog(QDialog):
         matches = search_bird_taxonomy(text, realm=self._realm, limit=60)
         for m in matches:
             sci = f' ({m["scientific"]})' if m.get('scientific') else ''
-            loc_tag = '  ★本地' if m.get('regional_boost') else ('  [非本地]' if self._realm else '')
+            loc_tag = '  ★本地' if m.get('regional_boost') else ('  [疑似·非本地]' if self._realm else '')
             item = QListWidgetItem(f'{m["name"]}{sci}{loc_tag}')
             item.setData(Qt.ItemDataRole.UserRole, m)
             self.search_list.addItem(item)

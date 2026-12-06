@@ -5,6 +5,7 @@ import importlib
 import io
 import json
 import math
+import os
 import time
 import urllib.error
 import urllib.parse
@@ -14,7 +15,7 @@ from typing import Any, Callable
 
 from PIL import Image
 
-from .bioclip import rerank_zeroshot_from_cache
+from .bioclip import apply_local_first_ordering, rerank_zeroshot_from_cache
 from .ebird import fetch_ebird_local_species
 from .focus import aggregate_subject_scores, assess_subject_focus, detect_salient_subject_region
 from .location import location_to_dongniao_area, location_to_realm, location_to_species_realm, normalize_location
@@ -194,7 +195,12 @@ def _decide_species_label(
         return str(top.get('name') or '未知 / Unknown')
 
     conf = float(top.get('confidence', 0.0))
-    second_conf = float(candidates[1].get('confidence', 0.0)) if len(candidates) > 1 else 0.0
+    if has_location and top.get('regional_boost'):
+        # Compare local #1 against the next LOCAL candidate (not demoted non-local suspect entries)
+        other_locals = [float(c.get('confidence', 0.0)) for c in candidates[1:] if c.get('regional_boost')]
+        second_conf = other_locals[0] if other_locals else 0.0
+    else:
+        second_conf = float(candidates[1].get('confidence', 0.0)) if len(candidates) > 1 else 0.0
     margin = conf - second_conf
     has_sci = bool(top.get('scientific'))
     is_non_local = bool(has_location and not top.get('regional_boost'))
@@ -596,11 +602,8 @@ def _rerank_supervised_candidates(
     denom = max(1e-6, weighted_sum)
     for item in boosted:
         item['confidence'] = float(min(1.0, max(0.0, item['_weighted'] / denom)))
-    boosted.sort(key=lambda item: item['_weighted'], reverse=True)
-    top = boosted[:top_k]
-    for item in top:
         item.pop('_weighted', None)
-    return top
+    return apply_local_first_ordering(boosted, has_location=True, top_k=top_k)
 
 
 def _refresh_candidate_local_flags(
@@ -636,11 +639,12 @@ def rerank_photo_for_location(
 
     - Birds with ``raw_logits_cache`` (BioCLIP / BirdTrace) or ``raw_candidates`` (supervised) are
       re-ranked with strong local-first regional prior math in < 1 ms on CPU.
-    - Non-local top predictions are ALWAYS flagged as ``疑似：...（非本地）`` when location is set.
+    - Non-local (疑似) species are NEVER ranked #1 and appear AFTER local species unless ALL local
+      candidates are < 1%.
     - User-confirmed manual species overrides (``manual_species=True``) are preserved while still
       refreshing local ``★本地`` badges.
     - Legacy/API birds that only have top-K ``candidates`` have their ``regional_boost`` /
-      ``regional_source`` tags and non-local ``疑似`` label refreshed immediately.
+      ``regional_source`` tags, ordering, and non-local ``疑似`` label refreshed immediately.
     """
     norm_loc = normalize_location(location)
     photo.location = dict(location) if isinstance(location, dict) else norm_loc
@@ -703,7 +707,11 @@ def rerank_photo_for_location(
             _refresh_candidate_local_flags(
                 cands, realm=realm, local_cf=local_cf, use_regional_prior=use_regional_prior
             )
-            subj['species'] = _decide_species_label(cands, has_location=has_location)
+            reordered = apply_local_first_ordering(
+                cands, has_location=has_location, top_k=max(top_k, len(cands))
+            )
+            subj['candidates'] = reordered
+            subj['species'] = _decide_species_label(reordered, has_location=has_location)
             legacy_updated += 1
 
     return {'reranked': reranked, 'legacy_updated': legacy_updated}
@@ -808,9 +816,17 @@ class BirdAnalysisEngine:
         api_config: dict[str, Any] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
         load_classifier: bool = True,
+        is_cancelled: Callable[[], bool] | None = None,
     ):
         import torch
         from ultralytics import YOLO
+
+        # Leave CPU headroom for the Qt GUI thread so recognition never triggers OS "Not Responding"
+        try:
+            cpu_n = os.cpu_count() or 4
+            torch.set_num_threads(max(1, cpu_n - 2))
+        except Exception:
+            pass
 
         self.torch = torch
         self.device = choose_device(torch)
@@ -821,6 +837,8 @@ class BirdAnalysisEngine:
         self.focus_mode = normalize_focus_mode(focus_mode, legacy_use_camera_af=use_camera_af)
         self.use_camera_af = self.focus_mode in ('linked', 'camera_af')
         self.api_config = api_config or {}
+        if is_cancelled and is_cancelled():
+            raise InterruptedError('已取消模型加载')
         self.detector = YOLO(detector)
         self.bioclip = None
         self.birdtrace = None
@@ -839,7 +857,7 @@ class BirdAnalysisEngine:
         self.classifier_loaded = False
 
         if load_classifier:
-            self.ensure_classifier_loaded(progress=progress)
+            self.ensure_classifier_loaded(progress=progress, is_cancelled=is_cancelled)
 
         self.class_names = {int(k): str(v) for k, v in self.detector.names.items()}
         self.bird_classes = [k for k, v in self.class_names.items() if v.lower() == 'bird']
@@ -849,10 +867,13 @@ class BirdAnalysisEngine:
     def ensure_classifier_loaded(
         self,
         progress: Callable[[int, int, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> None:
         """Load the configured species classifier once (in-place upgrade from focus-only mode)."""
         if self.classifier_loaded:
             return
+        if is_cancelled and is_cancelled():
+            raise InterruptedError('已取消模型加载')
         kind = self.classifier_kind
         reference = self.classifier_reference
         cache_dir = self.cache_dir
@@ -861,7 +882,11 @@ class BirdAnalysisEngine:
             from .bioclip import BioCLIPClassifier
 
             self.bioclip = BioCLIPClassifier(
-                self.device, cache_dir, model_id=self.classifier_id, progress=progress
+                self.device,
+                cache_dir,
+                model_id=self.classifier_id,
+                progress=progress,
+                is_cancelled=is_cancelled,
             )
         elif kind == 'birdtrace':
             from .birdtrace import BirdTraceClassifier
@@ -1088,6 +1113,8 @@ class BirdAnalysisEngine:
             _refresh_candidate_local_flags(
                 cands, realm=realm, local_cf=local_cf, use_regional_prior=self.use_regional_prior
             )
+            has_loc = bool(self.use_regional_prior and (realm or local_cf))
+            cands = apply_local_first_ordering(cands, has_location=has_loc, top_k=max(5, len(cands)))
             return cands, None, None
 
         assert self.processor is not None and self.classifier_model is not None
@@ -1118,11 +1145,18 @@ class BirdAnalysisEngine:
         sub_progress: Callable[[float, str], None] | None = None,
         focus_mode: str | None = None,
         classify_species: bool = True,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> None:
+        def _check_cancel() -> None:
+            if is_cancelled is not None and is_cancelled():
+                raise InterruptedError('任务已取消')
+
         def _tick(frac: float, stage: str) -> None:
+            _check_cancel()
             if sub_progress is not None:
                 sub_progress(max(0.0, min(1.0, frac)), stage)
 
+        _check_cancel()
         mode = self._effective_focus_mode(focus_mode)
         use_af_inside = mode in ('linked', 'camera_af')
         allow_af_fallback = mode in ('linked', 'camera_af')
@@ -1146,6 +1180,7 @@ class BirdAnalysisEngine:
             else:
                 boxes = self.predict_boxes(image)
             mode_label = '鸟类'
+            _check_cancel()
 
             # 2. If no bird found & non-bird mode enabled, detect general foreground subjects!
             if not boxes and getattr(self, 'detect_non_bird', False):
@@ -1231,6 +1266,7 @@ class BirdAnalysisEngine:
 
                 total_boxes = max(1, len(boxes))
                 for idx, subj in enumerate(boxes):
+                    _check_cancel()
                     stage_verb = '测焦与识别主体' if classify_species else '极速测焦主体'
                     _tick(0.35 + 0.58 * (idx / total_boxes), f'{stage_verb} {idx + 1}/{total_boxes}…')
                     a, b, c, d = subj['box']
@@ -1299,6 +1335,7 @@ class BirdAnalysisEngine:
                     # Species classification only for bird subjects when classify_species=True
                     if subj.get('category', 'bird') == 'bird':
                         if classify_species:
+                            _check_cancel()
                             cls_crop = _prepare_classifier_crop(full, bounds, pad_ratio=0.18)
                             try:
                                 if custom_classify_override:

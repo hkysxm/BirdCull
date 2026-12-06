@@ -27,17 +27,18 @@ class Library:
         self.catalog = self.cache / 'catalog.sqlite3'
         self._lock = threading.RLock()
         self.records: dict[str, dict] = {}
-        with self._lock, closing(self._connect()) as db, db:
+        with self._lock, closing(self._connect(init_wal=True)) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS photos (signature TEXT PRIMARY KEY, data TEXT NOT NULL)')
             self.records = {
                 sig: json.loads(data)
                 for sig, data in db.execute('SELECT signature, data FROM photos')
             }
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, init_wal: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(self.catalog, timeout=30.0)
         try:
-            conn.execute('PRAGMA journal_mode=WAL')
+            if init_wal:
+                conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=NORMAL')
         except sqlite3.DatabaseError:
             pass
@@ -54,6 +55,38 @@ class Library:
                     [(sig, json.dumps(data, ensure_ascii=False)) for sig, data in updated.items()],
                 )
             self.records.update(updated)
+
+    def save_analysis_fields(self, photo: Photo) -> None:
+        """Persist only recognition/focus fields for ``photo`` safely from a worker thread.
+
+        Preserves any live user ``mark``, ``group``, or ``exposure_ev`` edits already
+        recorded in ``self.records`` so background streaming never clobbers live culling
+        and never blocks the Qt GUI thread with SQLite disk I/O.
+        """
+        incoming = photo.to_dict()
+        analysis_keys = (
+            'birds',
+            'ai_status',
+            'location',
+            'decode_source',
+            'width',
+            'height',
+            'sharpness',
+            'exposure',
+            'score',
+            'focus_status',
+            'score_source',
+        )
+        with self._lock:
+            merged = dict(self.records.get(photo.signature) or incoming)
+            for k in analysis_keys:
+                merged[k] = incoming[k]
+            with closing(self._connect()) as db, db:
+                db.execute(
+                    'INSERT OR REPLACE INTO photos VALUES (?, ?)',
+                    (photo.signature, json.dumps(merged, ensure_ascii=False)),
+                )
+            self.records[photo.signature] = merged
 
     def forget(self, signatures, remove_cache_files: bool = True) -> None:
         sig_list = list(signatures)
