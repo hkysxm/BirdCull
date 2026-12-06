@@ -29,6 +29,7 @@ class Viewer(QGraphicsView):
     zoom_changed = Signal(str)
     needs_full = Signal(float)
     roi_selected = Signal(float, float, float, float)  # x1, y1, x2, y2 in preview coordinates
+    subject_clicked = Signal(int)  # 0-based index into photo.birds when user clicks a box/pill
 
     def __init__(self):
         super().__init__()
@@ -64,10 +65,11 @@ class Viewer(QGraphicsView):
         self._true_zoom = 0.0
         self._full_requested = False
 
-        # Interactive custom focus ROI drawing state
+        # Interactive custom focus ROI drawing & subject box click-to-jump state
         self._roi_mode = False
         self._roi_origin: QPointF | None = None
         self._roi_item: QGraphicsRectItem | None = None
+        self._press_viewport_pos: QPoint | None = None
 
     def _set_base_image(self, image: Image.Image) -> Image.Image:
         old = self._base_image
@@ -338,8 +340,10 @@ class Viewer(QGraphicsView):
             pill.setFlag(pill.GraphicsItemFlag.ItemIgnoresTransformations, True)
             pill.setPos(a * sx, max(0.0, b * sy))
             pill.setZValue(4)
+            pill.setData(Qt.ItemDataRole.UserRole, n)
             text_item.setParentItem(pill)
             text_item.setPos(5, 2)
+            text_item.setData(Qt.ItemDataRole.UserRole, n)
             self.scene().addItem(pill)
 
         # Draw camera's real shooting AF point reticle when enabled (linked/camera_af mode)
@@ -592,8 +596,55 @@ class Viewer(QGraphicsView):
             self.fit()
         event.accept()
 
+    def hit_test_subject(self, viewport_pos: QPoint) -> int:
+        """Return 0-based index of the bird/subject box or label pill clicked at ``viewport_pos``, or ``-1``.
+
+        Checks non-scaling label pills first (exact device-pixel hit), then bounding boxes in preview
+        coordinates (picking the smallest-area box when multiple boxes overlap).
+        """
+        if not self.pixmap or not self.photo or not self.show_overlays or not self.photo.birds:
+            return -1
+
+        # 1. Exact check on label pills (ItemIgnoresTransformations -> QGraphicsView.items handles screen coords)
+        for item in self.items(viewport_pos):
+            idx = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(idx, int) and 0 <= idx < len(self.photo.birds):
+                return idx
+
+        # 2. Bounding-box hit-test in preview coordinates (with small 4px viewport border tolerance)
+        pw, ph = self._preview_dims()
+        pix_w = float(self.pixmap.pixmap().width())
+        pix_h = float(self.pixmap.pixmap().height())
+        if pw <= 0 or ph <= 0 or pix_w <= 0 or pix_h <= 0:
+            return -1
+
+        scene_pt = self.mapToScene(viewport_pos)
+        inv_sx = pw / pix_w
+        inv_sy = ph / pix_h
+        px = scene_pt.x() * inv_sx
+        py = scene_pt.y() * inv_sy
+
+        scene_scale = max(1e-6, float(self.transform().m11()))
+        tol_x = (4.0 / scene_scale) * inv_sx
+        tol_y = (4.0 / scene_scale) * inv_sy
+
+        best_idx = -1
+        best_area = float('inf')
+        for idx, subj in enumerate(self.photo.birds):
+            box = subj.get('box')
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            a, b, c, d = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+            if (a - tol_x) <= px <= (c + tol_x) and (b - tol_y) <= py <= (d + tol_y):
+                box_area = max(1.0, (c - a) * (d - b))
+                if box_area < best_area:
+                    best_area = box_area
+                    best_idx = idx
+        return best_idx
+
     def mousePressEvent(self, event) -> None:
         if self._roi_mode and self.pixmap and event.button() == Qt.MouseButton.LeftButton:
+            self._press_viewport_pos = None
             self._roi_origin = self.mapToScene(event.position().toPoint())
             if self._roi_item is not None:
                 self.scene().removeItem(self._roi_item)
@@ -603,6 +654,10 @@ class Viewer(QGraphicsView):
             self._roi_item.setZValue(10)
             event.accept()
             return
+        if not self._roi_mode and self.pixmap and event.button() == Qt.MouseButton.LeftButton:
+            self._press_viewport_pos = event.position().toPoint()
+        else:
+            self._press_viewport_pos = None
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
@@ -630,7 +685,22 @@ class Viewer(QGraphicsView):
                 )
             event.accept()
             return
+
+        press_pos = self._press_viewport_pos
+        self._press_viewport_pos = None
         super().mouseReleaseEvent(event)
+
+        if (
+            press_pos is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.pixmap
+        ):
+            release_pos = event.position().toPoint()
+            if (release_pos - press_pos).manhattanLength() <= 5:
+                hit_idx = self.hit_test_subject(release_pos)
+                if hit_idx >= 0:
+                    self.subject_clicked.emit(hit_idx)
+
         # Keep manual pan drag gently clamped so the photo can never be lost off-screen
         if self.pixmap and not self.fitted:
             scene_scale = self.transform().m11()

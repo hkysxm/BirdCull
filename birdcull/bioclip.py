@@ -184,7 +184,7 @@ class BioCLIPClassifier:
         realm: str = '',
         use_regional_prior: bool = True,
         local_species: set[str] | None = None,
-        top_k: int = 3,
+        top_k: int = 5,
         cache_top_k: int = 48,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Run BioCLIP once and return ``(top_k_candidates, raw_logits_cache)``.
@@ -226,25 +226,25 @@ class BioCLIPClassifier:
             boosted_indices: set[int] = set()
             regional_source = ''
             if use_regional_prior:
-                if local_species:
-                    # Cornell Lab eBird API 2.0 real-time local checklist (gentle variance-aware tie-breaker)
+                boost, regional_source = compute_regional_logit_boost(
+                    raw_std,
+                    has_ebird=bool(local_species),
+                    has_realm=bool(realm),
+                )
+                if local_species and boost > 0.0:
+                    # Cornell Lab eBird API 2.0 real-time local checklist (strong local-first prior)
                     ebird_mask = self._get_species_set_bias(local_species)
-                    boost = min(1.15, max(0.20, 0.45 * raw_std)) if raw_std > 0.0 else 0.60
                     logits = raw_logits + boost * ebird_mask
                     boosted_indices = set(
                         self.torch.nonzero(ebird_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
                     )
-                    regional_source = 'eBird'
-                elif realm:
-                    # Offline IOC World Bird List v15.2 species-level biogeographic range
-                    # Gentle tie-breaker (<= +0.65) breaks close lookalikes without overriding clear visual cues
+                elif realm and boost > 0.0:
+                    # Offline IOC World Bird List v15.2 species-level biogeographic range (strong local-first prior)
                     realm_mask = self._get_realm_bias(realm)
-                    boost = min(0.65, max(0.15, 0.30 * raw_std)) if raw_std > 0.0 else 0.35
                     logits = raw_logits + boost * realm_mask
                     boosted_indices = set(
                         self.torch.nonzero(realm_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
                     )
-                    regional_source = 'IOC'
 
             probs = logits.softmax(dim=-1)
             k = min(top_k, len(self.labels))
@@ -272,7 +272,7 @@ class BioCLIPClassifier:
         realm: str = '',
         use_regional_prior: bool = True,
         local_species: set[str] | None = None,
-        top_k: int = 3,
+        top_k: int = 5,
     ) -> list[dict[str, Any]]:
         results, _ = self.classify_with_cache(
             image,
@@ -282,6 +282,27 @@ class BioCLIPClassifier:
             top_k=top_k,
         )
         return results
+
+
+def compute_regional_logit_boost(
+    raw_std: float,
+    *,
+    has_ebird: bool,
+    has_realm: bool,
+) -> tuple[float, str]:
+    """Compute a strong local-first additive logit prior for eBird or IOC v15.2.
+
+    Strongly prefers local species over visually similar overseas relatives while
+    still letting an unmistakable non-local captive/vagrant species (large visual
+    logit gap) surface as ``疑似：...（非本地）`` for manual review.
+    """
+    if has_ebird:
+        boost = min(2.60, max(1.15, 0.95 * raw_std)) if raw_std > 0.0 else 1.45
+        return float(boost), 'eBird'
+    if has_realm:
+        boost = min(2.10, max(0.85, 0.78 * raw_std)) if raw_std > 0.0 else 1.10
+        return float(boost), 'IOC'
+    return 0.0, ''
 
 
 def _logsumexp(values: list[float]) -> float:
@@ -298,15 +319,17 @@ def rerank_zeroshot_from_cache(
     realm: str = '',
     use_regional_prior: bool = True,
     local_species: set[str] | None = None,
-    top_k: int = 3,
+    top_k: int = 5,
 ) -> list[dict[str, Any]]:
-    """Instantly re-rank cached BioCLIP raw logits for a new location without invoking the model."""
+    """Instantly re-rank cached BioCLIP / BirdTrace raw logits for a new location without invoking the model."""
     if not isinstance(raw_cache, dict):
         return []
     raw_entries = raw_cache.get('entries')
     if not isinstance(raw_entries, list) or not raw_entries:
         return []
 
+    score_type = str(raw_cache.get('score_type') or 'zeroshot')
+    is_uncalibrated = bool(raw_cache.get('uncalibrated', score_type == 'zeroshot'))
     try:
         raw_std = float(raw_cache.get('raw_std', 0.0) or 0.0)
     except (TypeError, ValueError):
@@ -321,19 +344,18 @@ def rerank_zeroshot_from_cache(
     boost = 0.0
     regional_source = ''
     if use_regional_prior:
-        if local_cf:
-            boost = min(1.15, max(0.20, 0.45 * raw_std)) if raw_std > 0.0 else 0.60
-            regional_source = 'eBird'
-        elif realm:
-            boost = min(0.65, max(0.15, 0.30 * raw_std)) if raw_std > 0.0 else 0.35
-            regional_source = 'IOC'
+        boost, regional_source = compute_regional_logit_boost(
+            raw_std,
+            has_ebird=bool(local_cf),
+            has_realm=bool(realm),
+        )
 
-    scored: list[tuple[float, str, bool]] = []
+    scored: list[tuple[float, str, dict[str, str], bool]] = []
     for item in raw_entries:
         if not isinstance(item, (list, tuple)) or len(item) < 2:
             continue
-        sci = str(item[0] or '').strip()
-        if not sci:
+        label_key = str(item[0] or '').strip()
+        if not label_key:
             continue
         try:
             raw_logit = float(item[1])
@@ -341,6 +363,8 @@ def rerank_zeroshot_from_cache(
             continue
         if not math.isfinite(raw_logit):
             continue
+        info = bilingual(label_key)
+        sci = str(info.get('scientific') or label_key).strip()
         if use_regional_prior and local_cf:
             is_local = sci.casefold() in local_cf
         elif use_regional_prior and realm:
@@ -348,7 +372,7 @@ def rerank_zeroshot_from_cache(
         else:
             is_local = False
         adj_logit = raw_logit + (boost if is_local else 0.0)
-        scored.append((adj_logit, sci, is_local))
+        scored.append((adj_logit, label_key, info, is_local))
 
     if not scored:
         return []
@@ -360,15 +384,14 @@ def rerank_zeroshot_from_cache(
 
     scored.sort(key=lambda row: row[0], reverse=True)
     results: list[dict[str, Any]] = []
-    for adj_logit, sci, is_local in scored[: max(1, int(top_k))]:
+    for adj_logit, _label_key, info, is_local in scored[: max(1, int(top_k))]:
         prob = math.exp(adj_logit - log_z) if math.isfinite(log_z) else 0.0
-        info = bilingual(sci)
         results.append(
             {
                 **info,
                 'confidence': float(min(1.0, max(0.0, prob))),
-                'score_type': 'zeroshot',
-                'uncalibrated': True,
+                'score_type': score_type,
+                'uncalibrated': is_uncalibrated,
                 'regional_boost': is_local,
                 'regional_source': regional_source if is_local else '',
             }

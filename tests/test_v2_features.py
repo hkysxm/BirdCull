@@ -2147,3 +2147,493 @@ def test_v241_strict_ioc_species_ranges_exclude_overseas_intruders():
     kr = resolve_location_query('韩国')
     assert location_to_species_realm(kr) == 'korea'
     assert location_to_species_realm({'region': '其他', 'place': 'Dubai', 'country_code': 'AE'}) == 'middle_east'
+
+
+# ---------------------------------------------------------------------------
+# 17. v2.5.0 Features: Local-First & Mandatory Non-Local 疑似 + Manual Species Picker,
+#     Click Bird Box -> Jump List, Date Filter Sidebar Fix, BirdTrace ONNX, Species Search
+# ---------------------------------------------------------------------------
+
+def test_v25_local_first_priority_non_local_suspect_and_manual_species_picker(tmp_path, monkeypatch):
+    """Strongly prefer local species, always mark non-local top predictions 疑似, and support manual species picking."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from test_ui import wait
+    from birdcull.bioclip import rerank_zeroshot_from_cache
+    from birdcull.birdid import _decide_species_label, rerank_photo_for_location
+    from birdcull.location import resolve_location_query
+    from birdcull.ui.dialogs import SpeciesPickerDialog
+    from birdcull.ui.main_window import Window
+
+    # 1. Strong local-first prior: local Passer montanus overcomes a +1.0 visual logit lead by Arabian Passer euchlorus
+    close_cache = {
+        'version': 1,
+        'score_type': 'zeroshot',
+        'raw_std': 1.8,
+        'tail_lse': 9.0,
+        'entries': [
+            ['Passer euchlorus', 15.0],  # Middle East only
+            ['Passer montanus', 14.0],   # China Mainland local
+            ['Alcedo atthis', 10.5],
+        ],
+    }
+    cn_cands = rerank_zeroshot_from_cache(close_cache, realm='east_asia', use_regional_prior=True)
+    assert cn_cands[0]['scientific'] == 'Passer montanus'
+    assert cn_cands[0]['regional_boost'] is True
+    assert not _decide_species_label(cn_cands, has_location=True).startswith('疑似：')
+
+    # 2. Unmistakable non-local bird (South American Toco Toucan in Jiangsu) stays #1 visually
+    #    AND MUST ALWAYS be flagged as 疑似：...（非本地） when location is active!
+    toucan_cache = {
+        'version': 1,
+        'score_type': 'zeroshot',
+        'raw_std': 1.6,
+        'tail_lse': 8.0,
+        'entries': [
+            ['Ramphastos toco', 20.5],   # South America only (+6.5 visual lead)
+            ['Passer montanus', 14.0],
+        ],
+    }
+    toucan_cands = rerank_zeroshot_from_cache(toucan_cache, realm='east_asia', use_regional_prior=True)
+    assert toucan_cands[0]['scientific'] == 'Ramphastos toco'
+    assert toucan_cands[0]['regional_boost'] is False
+    nl_label = _decide_species_label(toucan_cands, has_location=True)
+    assert nl_label.startswith('疑似：') and '非本地' in nl_label
+    # Without location set, confident match stays clean
+    assert not _decide_species_label(toucan_cands, has_location=False).startswith('疑似：')
+
+    # Same mandatory 疑似 rule for high-confidence supervised models!
+    sup_non_local = [
+        {**bilingual('Ramphastos toco'), 'confidence': 0.96, 'score_type': 'supervised', 'regional_boost': False},
+        {**bilingual('Passer montanus'), 'confidence': 0.02, 'score_type': 'supervised', 'regional_boost': True},
+    ]
+    sup_label = _decide_species_label(sup_non_local, has_location=True)
+    assert sup_label.startswith('疑似：') and '非本地' in sup_label
+
+    # 3. Manual species selection via SpeciesPickerDialog, context menu, persistence, location-rerank protection, and restore
+    app = QApplication.instance() or QApplication([])
+    p = tmp_path / 'toucan_or_sparrow.jpg'
+    Image.new('RGB', (480, 320), (50, 95, 70)).save(p)
+    win = Window(tmp_path / 'cache')
+    win.import_paths([p])
+    wait(app, win)
+
+    photo = win.photos[0]
+    photo.location = resolve_location_query('江苏省')
+    photo.birds = [
+        {
+            'box': [60.0, 50.0, 260.0, 240.0],
+            'category': 'bird',
+            'species': nl_label,
+            'score': 86.0,
+            'focus_status': '合焦清晰',
+            'candidates': toucan_cands,
+            'raw_logits_cache': toucan_cache,
+        }
+    ]
+    photo.ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+    win.persist([photo])
+    win.refresh_groups()
+
+    # Inspect SpeciesPickerDialog directly: shows AI alternatives & searches full bilingual taxonomy
+    dlg = SpeciesPickerDialog(win, photo.birds[0], subject_index=0, location=photo.location)
+    assert dlg.cand_list.count() >= 2
+    dlg.search_input.setText('普通翠鸟')
+    assert dlg.search_list.count() >= 1
+    first_match = dlg.search_list.item(0).data(256)  # Qt.ItemDataRole.UserRole == 256
+    assert first_match['scientific'] == 'Alcedo atthis'
+    assert first_match['regional_boost'] is True
+    dlg.close()
+
+    # Apply manual selection via Window.open_species_picker (mocking dialog to pick Alcedo atthis)
+    def pick_kingfisher(self):
+        self._chosen = {**bilingual('Alcedo atthis'), 'regional_boost': True, 'regional_source': 'IOC'}
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(SpeciesPickerDialog, 'exec', pick_kingfisher)
+    win.open_species_picker(0)
+    assert photo.birds[0]['manual_species'] is True
+    assert '普通翠鸟' in photo.birds[0]['species']
+    assert '疑似' not in photo.birds[0]['species']
+    assert '✓人工指定' in win.bird_list.item(0).text()
+
+    # Changing location later MUST NOT overwrite the user's manual species choice!
+    rerank_photo_for_location(photo, resolve_location_query('巴西'))
+    assert photo.birds[0]['manual_species'] is True
+    assert '普通翠鸟' in photo.birds[0]['species']
+    assert photo.birds[0]['candidates'][0]['regional_boost'] is False  # Badge refreshed for Brazil (South America)!
+
+    # Right-click context menu on bird_list exposes quick candidate switching & restore auto
+    ctx_menu = win._build_bird_list_context_menu(photo, 0)
+    menu_texts = [a.text() for a in ctx_menu.actions() if not a.isSeparator()]
+    assert any('选为：' in t for t in menu_texts)
+    assert any('恢复 AI 自动鸟种判定' in t for t in menu_texts)
+
+    # Restore AI auto decision switches back to location-ranked AI result (with 疑似 in Jiangsu!)
+    photo.location = resolve_location_query('江苏省')
+    win.restore_auto_species(photo, 0)
+    assert not photo.birds[0].get('manual_species')
+    assert photo.birds[0]['species'].startswith('疑似：') and '非本地' in photo.birds[0]['species']
+    win.close()
+
+
+def test_v25_click_bird_box_on_viewer_jumps_bird_list_to_matching_row(tmp_path):
+    """Clicking a bird box on the image must select & highlight the matching item in bird_list without dragging false hits."""
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+    from birdcull.ui.main_window import Window
+
+    app = QApplication.instance() or QApplication([])
+    p = tmp_path / 'three_birds.jpg'
+    Image.new('RGB', (800, 600), (45, 75, 55)).save(p)
+
+    win = Window(tmp_path / 'cache')
+    win.resize(1280, 820)
+    win.show()
+    win.import_paths([p])
+    wait(app, win)
+
+    photo = win.photos[0]
+    pw, ph = photo.preview_width, photo.preview_height
+    photo.birds = [
+        {
+            'box': [pw * 0.05, ph * 0.10, pw * 0.55, ph * 0.85],  # Larger outer box #0
+            'category': 'bird',
+            'species': '大白鹭 / Great Egret',
+            'score': 78.0,
+            'focus_status': '合焦清晰',
+            'candidates': [{**bilingual('Ardea alba'), 'confidence': 0.91}],
+        },
+        {
+            'box': [pw * 0.18, ph * 0.30, pw * 0.36, ph * 0.55],  # Smaller foreground bird #1 inside #0
+            'category': 'bird',
+            'species': '普通翠鸟 / Common Kingfisher',
+            'score': 92.0,
+            'focus_status': '合焦清晰',
+            'candidates': [{**bilingual('Alcedo atthis'), 'confidence': 0.95}],
+        },
+        {
+            'box': [pw * 0.68, ph * 0.25, pw * 0.92, ph * 0.65],  # Separate bird #2 on right
+            'category': 'bird',
+            'species': '麻雀 / Eurasian Tree Sparrow',
+            'score': 84.0,
+            'focus_status': '合焦清晰',
+            'candidates': [{**bilingual('Passer montanus'), 'confidence': 0.89}],
+        },
+    ]
+    photo.ai_status = 'cpu · 检出 3 只鸟 · 合焦清晰'
+    win.viewer.redraw_overlays()
+    win.update_info()
+    app.processEvents()
+
+    viewer = win.viewer
+    pix_w = float(viewer.pixmap.pixmap().width())
+    pix_h = float(viewer.pixmap.pixmap().height())
+
+    def _vp_point_for_preview_frac(fx: float, fy: float) -> QPoint:
+        return viewer.mapFromScene(QPointF(fx * pix_w, fy * pix_h))
+
+    def _simulate_click(vp_pos: QPoint, drag_dx: int = 0) -> None:
+        end_pos = QPoint(vp_pos.x() + drag_dx, vp_pos.y())
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(vp_pos),
+            QPointF(viewer.viewport().mapToGlobal(vp_pos)),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        release = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            QPointF(end_pos),
+            QPointF(viewer.viewport().mapToGlobal(end_pos)),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        viewer.mousePressEvent(press)
+        viewer.mouseReleaseEvent(release)
+        app.processEvents()
+
+    # 1. Click inside overlapping region of #0 and smaller #1 -> smallest-area box #1 wins!
+    _simulate_click(_vp_point_for_preview_frac(0.27, 0.42))
+    assert win.bird_list.currentRow() == 1
+    assert viewer.highlighted_subject == 1
+    assert '普通翠鸟' in win.statusBar().currentMessage()
+
+    # 2. Click inside right bird #2 -> jumps bird_list directly to row 2!
+    _simulate_click(_vp_point_for_preview_frac(0.80, 0.45))
+    assert win.bird_list.currentRow() == 2
+    assert viewer.highlighted_subject == 2
+
+    # 3. Click outer-only region of #0 -> jumps bird_list to row 0!
+    _simulate_click(_vp_point_for_preview_frac(0.10, 0.18))
+    assert win.bird_list.currentRow() == 0
+    assert viewer.highlighted_subject == 0
+
+    # 4. Pan drag (> 5px movement) starting inside #2 must NOT hijack selection away from row 0!
+    _simulate_click(_vp_point_for_preview_frac(0.80, 0.45), drag_dx=30)
+    assert win.bird_list.currentRow() == 0
+    win.close()
+
+
+def test_v25_date_filter_updates_group_sidebar_and_never_turns_black(tmp_path):
+    """Selecting a capture date must update left group sidebar counts/groups and switch away from stale groups (no black screen)."""
+    from datetime import datetime
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+    from birdcull.ui.main_window import Window, photo_date_key
+
+    app = QApplication.instance() or QApplication([])
+    p_d1_a = tmp_path / 'd1_a.jpg'
+    p_d1_b = tmp_path / 'd1_b.jpg'
+    p_d2_a = tmp_path / 'd2_a.jpg'
+    for p, color in ((p_d1_a, (30, 110, 60)), (p_d1_b, (40, 120, 70)), (p_d2_a, (110, 60, 40))):
+        Image.new('RGB', (400, 300), color).save(p)
+
+    win = Window(tmp_path / 'cache')
+    win.show()
+    win.import_paths([p_d1_a, p_d1_b, p_d2_a])
+    wait(app, win)
+
+    ts_d1 = datetime(2025, 11, 10, 8, 0, 0).timestamp()
+    ts_d2 = datetime(2025, 11, 12, 9, 0, 0).timestamp()
+    for p in win.photos:
+        if Path(p.path).name.startswith('d1_'):
+            p.timestamp = ts_d1
+            p.group = 'grp-day1'
+        else:
+            p.timestamp = ts_d2
+            p.group = 'grp-day2'
+    win.persist()
+    win.refresh_groups()
+
+    # Explicitly select the Day 2 burst group in the left sidebar first!
+    day2_row = next(
+        r for r in range(win.groups.count())
+        if win.groups.item(r).data(Qt.ItemDataRole.UserRole) == 'grp-day2'
+    )
+    win.groups.setCurrentRow(day2_row)
+    app.processEvents()
+    assert win.mode == 'grp-day2'
+    assert len(win.visible_photos()) == 1
+
+    # Now filter by Day 1 (2025-11-10) -> sidebar MUST drop grp-day2, update counts to 2, and show Day 1 photo (NO black screen!)
+    idx_d1 = win.date_filter.findData('2025-11-10')
+    assert idx_d1 > 0
+    win.date_filter.setCurrentIndex(idx_d1)
+    app.processEvents()
+
+    sidebar_ids = [win.groups.item(r).data(Qt.ItemDataRole.UserRole) for r in range(win.groups.count())]
+    assert 'grp-day1' in sidebar_ids
+    assert 'grp-day2' not in sidebar_ids
+    assert '2' in win.groups.item(0).text()
+    assert win.mode == '@all'
+    assert len(win.visible_photos()) == 2
+    assert all(photo_date_key(p) == '2025-11-10' for p in win.visible_photos())
+    assert win.current is not None and photo_date_key(win.current) == '2025-11-10'
+    assert win.viewer.pixmap is not None  # Never cleared to black screen!
+
+    # Marking a Day 1 photo updates sidebar count strictly within the Day 1 subset
+    win.auto_advance.setChecked(False)
+    win.mark('pick')
+    assert '1' in win.groups.item(1).text()
+
+    # Switching back to All Dates restores both groups
+    win.date_filter.setCurrentIndex(0)
+    app.processEvents()
+    all_ids = [win.groups.item(r).data(Qt.ItemDataRole.UserRole) for r in range(win.groups.count())]
+    assert 'grp-day1' in all_ids and 'grp-day2' in all_ids
+    assert '3' in win.groups.item(0).text()
+    win.close()
+
+
+def test_v25_birdtrace_model_spec_onnx_inference_and_cached_location_rerank(tmp_path, monkeypatch):
+    """BirdTrace FastViT-MA36 must be registered as a preset, run cleanly via ONNX, and rerank via cached logits."""
+    import sys
+    from birdcull.bioclip import rerank_zeroshot_from_cache
+    from birdcull.birdtrace import BirdTraceClassifier, preprocess_birdtrace_image
+    from birdcull.models import PRESETS
+
+    # 1. Preset & model_spec recognition (HF repo, birdtrace: prefix, and local ONNX directory)
+    assert any(val == 'warden123/BirdTrace-FastViT-MA36-10K' for _, val in PRESETS)
+    assert model_spec('warden123/BirdTrace-FastViT-MA36-10K') == ('birdtrace', 'warden123/BirdTrace-FastViT-MA36-10K')
+    assert model_spec('birdtrace:warden123/BirdTrace-FastViT-MA36-10K') == ('birdtrace', 'warden123/BirdTrace-FastViT-MA36-10K')
+
+    local_dir = tmp_path / 'BirdTrace-local'
+    local_dir.mkdir()
+    (local_dir / 'model.onnx').write_bytes(b'dummy-onnx')
+    (local_dir / 'classes.json').write_text(
+        json.dumps([
+            {'index': 0, 'species_id': '0', 'species_name': 'Taiwan_Blue_Magpie'},
+            {'index': 1, 'species_id': '1', 'species_name': 'Eurasian_Tree_Sparrow'},
+            {'index': 2, 'species_id': '2', 'species_name': 'Western_Barn_Owl'},
+            {'index': 3, 'species_id': '3', 'species_name': 'Common_Kingfisher'},
+        ]),
+        encoding='utf-8',
+    )
+    # Even when config.json + preprocessor_config.json coexist (as in HF download), model.onnx picks 'birdtrace'!
+    (local_dir / 'config.json').write_text(json.dumps({'input_size': [3, 384, 384]}), encoding='utf-8')
+    (local_dir / 'preprocessor_config.json').write_text(json.dumps({'do_rescale': True}), encoding='utf-8')
+    assert model_spec(str(local_dir)) == ('birdtrace', str(local_dir.resolve()))
+
+    # 2. Preprocessing preserves exact [1, 3, 384, 384] float32 RGB in [0, 1] without double mean/std normalization
+    sample_img = Image.new('RGB', (200, 150), (255, 128, 0))
+    arr = preprocess_birdtrace_image(sample_img)
+    assert arr.shape == (1, 3, 384, 384)
+    assert arr.dtype == np.float32
+    assert arr[0, 0].mean() == pytest.approx(1.0, abs=1e-4)
+    assert arr[0, 1].mean() == pytest.approx(128.0 / 255.0, abs=1e-2)
+    assert arr[0, 2].mean() == pytest.approx(0.0, abs=1e-4)
+
+    # 3. Mocked ONNX Runtime inference verifies bilingual taxonomy, local-first boosting, and cached logit reranking
+    class _FakeNode:
+        def __init__(self, name):
+            self.name = name
+
+    class _FakeSession:
+        def __init__(self, path, sess_options=None, providers=None):
+            self.path = path
+            self.providers = providers or ['CPUExecutionProvider']
+
+        def get_inputs(self):
+            return [_FakeNode('image')]
+
+        def get_outputs(self):
+            return [_FakeNode('visual_logits')]
+
+        def get_providers(self):
+            return self.providers
+
+        def run(self, outputs, feeds):
+            assert 'image' in feeds and feeds['image'].shape == (1, 3, 384, 384)
+            # Taiwan Blue Magpie (0) leads slightly over Eurasian Tree Sparrow (1) in raw visual logits
+            return [np.array([[11.2, 10.6, 5.0, 4.2]], dtype=np.float32)]
+
+    fake_ort = SimpleNamespace(
+        SessionOptions=lambda: SimpleNamespace(graph_optimization_level=None),
+        GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL=99),
+        get_available_providers=lambda: ['CPUExecutionProvider'],
+        InferenceSession=_FakeSession,
+    )
+    monkeypatch.setitem(sys.modules, 'onnxruntime', fake_ort)
+
+    clf = BirdTraceClassifier(device='cpu', model_id=str(local_dir))
+    assert clf.labels[2]['scientific'] == 'Tyto alba'
+    assert clf.labels[2]['name_zh'] == '西方仓鸮'
+
+    # In China Mainland ('east_asia'), local Eurasian Tree Sparrow overtakes Taiwan endemic!
+    cands_cn, raw_cache = clf.classify_with_cache(sample_img, realm='east_asia', use_regional_prior=True)
+    assert cands_cn[0]['scientific'] == 'Passer montanus'
+    assert cands_cn[0]['name_zh'] == '麻雀'
+    assert cands_cn[0]['regional_boost'] is True
+    assert cands_cn[0]['score_type'] == 'supervised'
+    assert raw_cache['score_type'] == 'supervised'
+
+    # Instant location change to Taiwan via cached logits (zero ONNX call!) boosts Taiwan Blue Magpie to #1
+    cands_tw = rerank_zeroshot_from_cache(raw_cache, realm='taiwan', use_regional_prior=True)
+    assert cands_tw[0]['scientific'] == 'Urocissa caerulea'
+    assert cands_tw[0]['regional_boost'] is True
+    assert cands_tw[0]['score_type'] == 'supervised'
+
+
+def test_v25_species_search_and_species_filter_display_matching_photos(tmp_path):
+    """Bird species search (Chinese/English/scientific) and species dropdown must filter groups and display matching photos."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+    from birdcull.ui.main_window import Window
+
+    app = QApplication.instance() or QApplication([])
+    p_kf = tmp_path / 'img_kf.jpg'
+    p_sp = tmp_path / 'img_sp.jpg'
+    p_eg = tmp_path / 'img_eg.jpg'
+    for p, c in ((p_kf, (20, 120, 140)), (p_sp, (110, 90, 60)), (p_eg, (220, 220, 220))):
+        Image.new('RGB', (400, 300), c).save(p)
+
+    win = Window(tmp_path / 'cache')
+    win.show()
+    win.import_paths([p_kf, p_sp, p_eg])
+    wait(app, win)
+
+    by_name = {Path(p.path).name: p for p in win.photos}
+    by_name['img_kf.jpg'].group = 'grp-wetland'
+    by_name['img_kf.jpg'].birds = [{
+        'box': [50, 50, 200, 200],
+        'category': 'bird',
+        'species': '普通翠鸟 / Common Kingfisher',
+        'score': 90.0,
+        'focus_status': '合焦清晰',
+        'candidates': [{**bilingual('Alcedo atthis'), 'confidence': 0.94}],
+    }]
+    by_name['img_kf.jpg'].ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+
+    by_name['img_sp.jpg'].group = 'grp-wetland'
+    by_name['img_sp.jpg'].birds = [{
+        'box': [50, 50, 200, 200],
+        'category': 'bird',
+        'species': '麻雀 / Eurasian Tree Sparrow',
+        'score': 82.0,
+        'focus_status': '合焦清晰',
+        'candidates': [{**bilingual('Passer montanus'), 'confidence': 0.92}],
+    }]
+    by_name['img_sp.jpg'].ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+
+    by_name['img_eg.jpg'].group = 'grp-shore'
+    by_name['img_eg.jpg'].birds = [{
+        'box': [50, 50, 200, 200],
+        'category': 'bird',
+        'species': '大白鹭 / Great Egret',
+        'score': 88.0,
+        'focus_status': '合焦清晰',
+        'candidates': [{**bilingual('Ardea alba'), 'confidence': 0.95}],
+    }]
+    by_name['img_eg.jpg'].ai_status = 'cpu · 检出 1 只鸟 · 合焦清晰'
+
+    win.persist()
+    win.refresh_groups()
+
+    # Autocomplete suggestions include Chinese, English, and scientific bird names
+    sug = win._species_completer_model.stringList()
+    assert '普通翠鸟' in sug and 'Alcedo atthis' in sug and '大白鹭' in sug
+
+    # First lock sidebar onto grp-shore (Great Egret ONLY) to confirm searching another species never causes black screen!
+    shore_row = next(
+        r for r in range(win.groups.count())
+        if win.groups.item(r).data(Qt.ItemDataRole.UserRole) == 'grp-shore'
+    )
+    win.groups.setCurrentRow(shore_row)
+    app.processEvents()
+    assert win.mode == 'grp-shore'
+
+    # 1. Search by Chinese bird name "翠鸟" -> jumps cleanly to matching photo!
+    win.search.setText('翠鸟')
+    app.processEvents()
+    assert [Path(p.path).name for p in win.visible_photos()] == ['img_kf.jpg']
+    assert win.current is not None and Path(win.current.path).name == 'img_kf.jpg'
+    assert win.viewer.pixmap is not None
+
+    # 2. Search by Latin scientific name "Alcedo atthis" -> matches same photo!
+    win.search.setText('Alcedo atthis')
+    app.processEvents()
+    assert [Path(p.path).name for p in win.visible_photos()] == ['img_kf.jpg']
+
+    # 3. Search by English bird name "Kingfisher" -> matches same photo!
+    win.search.setText('Kingfisher')
+    app.processEvents()
+    assert [Path(p.path).name for p in win.visible_photos()] == ['img_kf.jpg']
+
+    # 4. Clear text search and pick "大白鹭" from species_filter dropdown -> shows ONLY Great Egret photo!
+    win.search.clear()
+    app.processEvents()
+    egret_idx = win.species_filter.findData('sci:ardea alba')
+    assert egret_idx > 0
+    win.species_filter.setCurrentIndex(egret_idx)
+    app.processEvents()
+    assert [Path(p.path).name for p in win.visible_photos()] == ['img_eg.jpg']
+    assert win.current is not None and Path(win.current.path).name == 'img_eg.jpg'
+    assert win.viewer.pixmap is not None
+    win.close()
+

@@ -14,6 +14,7 @@ DEFAULT_DETECTOR = 'yolo11s-seg.pt'
 PRESETS: list[tuple[str, str]] = [
     ('BioCLIP 2.5 Huge（默认 · 高精度零样本，约 3.94GB）', DEFAULT_CLASSIFIER),
     ('BioCLIP 2（均衡推荐 · ViT-L/14，约 1.7GB）', 'imageomics/bioclip-2'),
+    ('BirdTrace FastViT-MA36（轻量高精监督 · 10,480 鸟种 · ONNX 384px，约 220MB，非商用）', 'warden123/BirdTrace-FastViT-MA36-10K'),
     ('EVA-02 Large iNat21（高精监督模型 · 10K 物种，约 1.2GB）', 'timm:eva02_large_patch14_clip_336.merged2b_ft_inat21'),
     ('BioCLIP 1（轻量零样本 · ViT-B/16，约 600MB）', 'imageomics/bioclip'),
     ('快速：526 类鸟种模型（约 350MB）', 'dima806/bird_species_image_detection'),
@@ -25,6 +26,10 @@ OPENCLIP_PRESETS = {
     'imageomics/bioclip-2.5-vith14',
     'imageomics/bioclip-2',
     'imageomics/bioclip',
+}
+
+BIRDTRACE_PRESETS = {
+    'warden123/BirdTrace-FastViT-MA36-10K',
 }
 
 
@@ -95,7 +100,7 @@ def model_spec(value: str) -> tuple[str, str]:
     """Validate and classify a bird classification model or BirdID API specification.
 
     Returns ``(kind, reference)`` where ``kind`` is one of:
-    ``'openclip'``, ``'timm'``, ``'transformers'``, ``'api'``.
+    ``'openclip'``, ``'birdtrace'``, ``'timm'``, ``'transformers'``, ``'api'``.
     """
     value = str(value).strip()
     if not value:
@@ -106,6 +111,24 @@ def model_spec(value: str) -> tuple[str, str]:
         if provider not in ('dongniao', 'custom'):
             raise ValueError('支持的 BirdID 接口标识为 api:dongniao 或 api:custom。')
         return 'api', provider
+
+    if value.startswith('birdtrace:'):
+        ref = value.removeprefix('birdtrace:').strip()
+        if not ref:
+            raise ValueError('birdtrace: 后需指定 Hugging Face 仓库 ID 或本地 ONNX 模型目录。')
+        p = Path(ref).expanduser()
+        if p.exists() or p.is_absolute() or ref.startswith(('.', '~')) or '\\' in ref:
+            if not p.is_dir():
+                raise ValueError('本地 BirdTrace 模型必须是包含 model.onnx 与 classes.json 的目录。')
+            p = p.resolve()
+            if not (p / 'model.onnx').is_file():
+                raise ValueError('本地 BirdTrace 目录缺少 model.onnx 文件。')
+            if not (p / 'classes.json').is_file() and not (p / 'config.json').is_file():
+                raise ValueError('本地 BirdTrace 目录缺少 classes.json 或 config.json 标签文件。')
+            return 'birdtrace', str(p)
+        if not re.fullmatch(r'[\w.-]+/[\w.-]+', ref):
+            raise ValueError('BirdTrace 仓库 ID 应为 组织/模型名（如 warden123/BirdTrace-FastViT-MA36-10K）。')
+        return 'birdtrace', ref
 
     if value.startswith('timm:'):
         repo = value.removeprefix('timm:').strip()
@@ -138,6 +161,10 @@ def model_spec(value: str) -> tuple[str, str]:
             ):
                 raise ValueError('OpenCLIP 目录缺少权重文件。')
             return 'openclip', 'local-dir:' + str(path)
+        if (path / 'model.onnx').is_file() and (
+            (path / 'classes.json').is_file() or (path / 'config.json').is_file()
+        ):
+            return 'birdtrace', str(path)
         if (path / 'config.json').is_file() and (path / 'preprocessor_config.json').is_file():
             cfg = json.loads((path / 'config.json').read_text('utf-8'))
             if not cfg.get('id2label'):
@@ -146,15 +173,17 @@ def model_spec(value: str) -> tuple[str, str]:
                 raise ValueError('Transformers 目录缺少权重文件。')
             return 'transformers', str(path)
         raise ValueError(
-            '请选择含 open_clip_config.json 和权重，或 config.json、preprocessor_config.json 和权重的模型目录。'
+            '请选择含 open_clip_config.json 和权重，或 BirdTrace model.onnx + classes.json，或 config.json、preprocessor_config.json 和权重的模型目录。'
         )
 
     repo = value.removeprefix('hf-hub:')
     if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
-        raise ValueError('模型 ID 应为 组织/模型名；OpenCLIP 自定义仓库可加 hf-hub: 前缀，timm 模型可加 timm: 前缀。')
+        raise ValueError('模型 ID 应为 组织/模型名；OpenCLIP 可加 hf-hub:，BirdTrace 可加 birdtrace:，timm 可加 timm: 前缀。')
 
     if value.startswith('hf-hub:') or repo in OPENCLIP_PRESETS:
         return 'openclip', 'hf-hub:' + repo
+    if repo in BIRDTRACE_PRESETS:
+        return 'birdtrace', repo
     if repo.startswith('timm/'):
         return 'timm', 'hf-hub:' + repo
     return 'transformers', repo
@@ -165,7 +194,7 @@ def local_identity(directory: str | Path) -> str:
     path = Path(directory)
     digest = hashlib.sha256(str(path.resolve()).encode('utf-8'))
     for file in sorted(path.iterdir()):
-        if file.suffix in ('.json', '.safetensors', '.bin', '.pth') and file.is_file():
+        if file.suffix in ('.json', '.safetensors', '.bin', '.pth', '.onnx') and file.is_file():
             stat = file.stat()
             digest.update(f'{file.name}:{stat.st_size}:{stat.st_mtime_ns}'.encode('utf-8'))
             if file.suffix == '.json':

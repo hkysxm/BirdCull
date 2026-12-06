@@ -12,12 +12,24 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from PySide6.QtCore import QObject, QPointF, QRunnable, QStandardPaths, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtCore import (
+    QObject,
+    QPointF,
+    QRunnable,
+    QStandardPaths,
+    QStringListModel,
+    QThreadPool,
+    QTimer,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -40,6 +52,7 @@ from ..birdid import (
     DEFAULT_FOCUS_MODE,
     FOCUS_MODES,
     FOCUS_MODE_SHORT,
+    _decide_species_label,
     analyze_non_bird_focus,
     normalize_focus_mode,
     rerank_photo_for_location,
@@ -50,7 +63,7 @@ from ..ebird import fetch_ebird_local_species
 from ..exposure import MAX_EV, MIN_EV, clamp_ev
 from ..focus import aggregate_subject_scores, assess_subject_focus
 from ..grouping import group_photos
-from ..location import empty_location, format_location, normalize_location
+from ..location import empty_location, format_location, location_to_species_realm, normalize_location
 from ..models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo
 from ..os_open import open_with_default_app, open_with_dialog, reveal_in_file_manager
 from ..raw_io import SUPPORTED, discover, read_image, signature
@@ -60,7 +73,8 @@ from ..runtime import (
     runtime_config_file,
     save_runtime_location,
 )
-from .dialogs import AnalyzeConfirmDialog, SetLocationDialog, Settings
+from ..taxonomy import bilingual, is_species_in_realm
+from .dialogs import AnalyzeConfirmDialog, SetLocationDialog, Settings, SpeciesPickerDialog
 from .filmstrip import FilmStrip
 from .theme import STYLE
 from .viewer import Viewer
@@ -132,6 +146,7 @@ class Window(QMainWindow):
         self.current: Photo | None = None
         self.mode = '@all'
         self.selected_date = ''
+        self.selected_species = ''
         self.sort_mode = 'score_desc'
         self.jobs: set[Job] = set()
         self.busy = False
@@ -322,13 +337,26 @@ class Window(QMainWindow):
         lbl.setObjectName('heading')
         left_layout.addWidget(lbl)
         self.search = QLineEdit()
-        self.search.setPlaceholderText('搜索文件名 / 中英文鸟名 / 学名')
-        self.search.textChanged.connect(self.refresh_film)
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText('搜索鸟种（中/英/学名）/ 地点 / 文件名')
+        self.search.setToolTip('支持按鸟种中文名、英文名、拉丁学名、拍摄地点或文件名即时筛选照片')
+        self._species_completer_model = QStringListModel(self)
+        self._species_completer = QCompleter(self._species_completer_model, self)
+        self._species_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._species_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.search.setCompleter(self._species_completer)
+        self.search.textChanged.connect(self._on_search_changed)
         left_layout.addWidget(self.search)
+
+        self.species_filter = QComboBox()
+        self.species_filter.addItem('全部鸟种', '')
+        self.species_filter.setToolTip('按已识别出的鸟种快速筛选并展示所有对应照片')
+        self.species_filter.currentIndexChanged.connect(self._on_species_filter_changed)
+        left_layout.addWidget(self.species_filter)
 
         self.date_filter = QComboBox()
         self.date_filter.addItem('全部拍摄日期', '')
-        self.date_filter.setToolTip('按拍摄日期快速筛选，配合识别同一天照片与批量设置当天地点')
+        self.date_filter.setToolTip('按拍摄日期快速筛选，列表与缩略图联动更新（仅展示该日期分组与照片）')
         self.date_filter.currentIndexChanged.connect(self._on_date_filter_changed)
         left_layout.addWidget(self.date_filter)
 
@@ -424,6 +452,7 @@ class Window(QMainWindow):
         self.viewer.show_camera_af = self.focus_mode != 'detected'
         self.viewer.needs_full.connect(self.load_full)
         self.viewer.roi_selected.connect(self._evaluate_manual_roi)
+        self.viewer.subject_clicked.connect(self._on_viewer_subject_clicked)
         ml.addWidget(self.viewer, 1)
 
         # Bottom controls panel: Row 1 (Zoom + Focus + Cull marks) & Row 2 (Non-destructive Preview Exposure)
@@ -528,7 +557,7 @@ class Window(QMainWindow):
         self.info.setTextFormat(Qt.TextFormat.PlainText)
         rl.addWidget(self.info)
 
-        slbl = QLabel('检测主体 / 鸟种候选（点击自动放大对准）')
+        slbl = QLabel('检测主体 / 鸟种候选（点列表放大 · 点图框定位 · 双击/右键改鸟种）')
         slbl.setObjectName('muted')
         rl.addWidget(slbl)
         self.bird_list = QListWidget()
@@ -536,6 +565,9 @@ class Window(QMainWindow):
         self.bird_list.setUniformItemSizes(False)
         self.bird_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.bird_list.currentRowChanged.connect(self.focus_bird)
+        self.bird_list.itemDoubleClicked.connect(lambda _: self.open_species_picker())
+        self.bird_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.bird_list.customContextMenuRequested.connect(self._show_bird_list_context_menu)
         rl.addWidget(self.bird_list, 1)
 
         file_row = QHBoxLayout()
@@ -548,7 +580,13 @@ class Window(QMainWindow):
         self.open_with_button.setToolTip('选择 Lightroom / Photoshop / 看图软件等打开当前原图')
         rl.addLayout(file_row)
 
-        self.remove_bird_button = self.button('删除所选误检框', self.remove_bird, rl)
+        bird_row = QHBoxLayout()
+        bird_row.setContentsMargins(0, 0, 0, 0)
+        bird_row.setSpacing(6)
+        self.choose_species_button = self.button('选择备选鸟种…', self.open_species_picker, bird_row)
+        self.choose_species_button.setToolTip('手动切换当前选中主体的备选鸟种，或搜索全部 11,150 种鸟类进行修正')
+        self.remove_bird_button = self.button('删除所选误检框', self.remove_bird, bird_row)
+        rl.addLayout(bird_row)
 
         loc_row = QHBoxLayout()
         loc_row.setContentsMargins(0, 0, 0, 0)
@@ -818,6 +856,7 @@ class Window(QMainWindow):
     def _sync_action_enabled_state(self) -> None:
         locked = self.busy or self.analyzing
         batch_widgets = (
+            self.choose_species_button,
             self.remove_bird_button,
             self.location_button,
             self.same_day_loc_button,
@@ -834,6 +873,7 @@ class Window(QMainWindow):
             self.recycle_button,
             self.recycle_all_button,
             self.roi_button,
+            self.species_filter,
             self.date_filter,
         )
         for w in batch_widgets:
@@ -1431,9 +1471,191 @@ class Window(QMainWindow):
             self.act_focus_only_same_day.setText('⚡ 极速仅测焦 · 同一天全部（不辨鸟种）')
             self.act_focus_only_same_day.setEnabled(False)
 
+    @staticmethod
+    def _clean_species_name(label: str) -> str:
+        s = str(label or '').strip()
+        if s.startswith('疑似：'):
+            s = s.removeprefix('疑似：').strip()
+        if s.endswith('（非本地）'):
+            s = s.removesuffix('（非本地）').strip()
+        return s
+
+    @classmethod
+    def _photo_species_entries(cls, photo: Photo) -> list[tuple[str, str]]:
+        """Return unique ``(filter_key, display_name)`` pairs for identified birds in ``photo``."""
+        seen: set[str] = set()
+        out: list[tuple[str, str]] = []
+        for b in photo.birds:
+            if not isinstance(b, dict) or b.get('category', 'bird') != 'bird':
+                continue
+            raw_sp = str(b.get('species', '')).strip()
+            if not raw_sp or '未辨种' in raw_sp or '待确认' in raw_sp:
+                continue
+            clean_sp = cls._clean_species_name(raw_sp)
+            if not clean_sp:
+                continue
+            cands = b.get('candidates') or []
+            top = cands[0] if (isinstance(cands, list) and cands and isinstance(cands[0], dict)) else {}
+            sci = str(top.get('scientific') or '').strip()
+            key = f'sci:{sci.casefold()}' if sci else f'name:{clean_sp.casefold()}'
+            if key not in seen:
+                seen.add(key)
+                out.append((key, clean_sp))
+        return out
+
+    @classmethod
+    def _photo_matches_species_filter(cls, photo: Photo, spec_key: str) -> bool:
+        if not spec_key:
+            return True
+        if spec_key == '@suspect':
+            return any(
+                isinstance(b, dict)
+                and b.get('category', 'bird') == 'bird'
+                and ('疑似' in str(b.get('species', '')) or '待确认' in str(b.get('species', '')))
+                for b in photo.birds
+            )
+        if spec_key == '@unidentified':
+            if photo.ai_status == '未分析' or not photo.birds:
+                return True
+            return any(
+                isinstance(b, dict)
+                and b.get('category', 'bird') == 'bird'
+                and ('未辨种' in str(b.get('species', '')) or '待确认' in str(b.get('species', '')))
+                for b in photo.birds
+            )
+        return any(k == spec_key for k, _ in cls._photo_species_entries(photo))
+
+    @staticmethod
+    def _photo_matches_search(photo: Photo, query: str) -> bool:
+        q = str(query or '').strip().casefold()
+        if not q:
+            return True
+        haystack = [
+            Path(photo.path).name,
+            str(photo.location.get('place', '')),
+            str(photo.location.get('region', '')),
+        ]
+        for b in photo.birds:
+            if not isinstance(b, dict):
+                continue
+            haystack.append(str(b.get('species', '')))
+            cands = b.get('candidates') or []
+            for idx, c in enumerate(cands):
+                if not isinstance(c, dict):
+                    continue
+                # Always match top candidate (primary ID, including English & scientific names),
+                # plus strong secondary candidates (>= 15% confidence) without tail-noise pollution.
+                if idx == 0 or float(c.get('confidence', 0.0) or 0.0) >= 0.15:
+                    haystack.append(str(c.get('name', '')))
+                    haystack.append(str(c.get('name_zh', '')))
+                    haystack.append(str(c.get('name_en', '')))
+                    haystack.append(str(c.get('scientific', '')))
+        joined = ' '.join(haystack).casefold()
+        tokens = [t for t in q.split() if t]
+        return all(tok in joined for tok in tokens)
+
+    def _base_filtered_photos(
+        self,
+        *,
+        include_species: bool = True,
+        include_search: bool = True,
+    ) -> list[Photo]:
+        """Photos matching active date, species dropdown, and text search filters (before sidebar group mode)."""
+        query = self.search.text().strip() if include_search else ''
+        spec_key = self.selected_species if include_species else ''
+        out: list[Photo] = []
+        for p in self.photos:
+            if self.selected_date and photo_date_key(p) != self.selected_date:
+                continue
+            if spec_key and not self._photo_matches_species_filter(p, spec_key):
+                continue
+            if query and not self._photo_matches_search(p, query):
+                continue
+            out.append(p)
+        return out
+
+    def available_species(self, photos: list[Photo] | None = None) -> list[tuple[str, str, int]]:
+        """Return ``(filter_key, display_name, photo_count)`` for all identified species in ``photos``."""
+        pool = self.photos if photos is None else photos
+        counts: dict[str, int] = {}
+        labels: dict[str, str] = {}
+        for p in pool:
+            for key, disp in self._photo_species_entries(p):
+                counts[key] = counts.get(key, 0) + 1
+                if key not in labels:
+                    labels[key] = disp
+        items = [(k, labels[k], cnt) for k, cnt in counts.items()]
+        items.sort(key=lambda row: (-row[2], row[1]))
+        return items
+
+    def _rebuild_species_filter_and_completer(self) -> None:
+        date_scoped = self._base_filtered_photos(include_species=False, include_search=False)
+        species_items = self.available_species(date_scoped)
+        suspect_cnt = sum(1 for p in date_scoped if self._photo_matches_species_filter(p, '@suspect'))
+        unid_cnt = sum(1 for p in date_scoped if self._photo_matches_species_filter(p, '@unidentified'))
+
+        prev_sp = self.selected_species
+        self.species_filter.blockSignals(True)
+        self.species_filter.clear()
+        head_text = (
+            f'全部鸟种（已辨种 {len(species_items)} 种）'
+            if species_items
+            else '全部鸟种（暂无已辨种）'
+        )
+        self.species_filter.addItem(head_text, '')
+        chosen_idx = 0
+        for key, disp, cnt in species_items:
+            short = disp.split(' / ')[0]
+            en_part = disp.split(' / ')[1] if ' / ' in disp else ''
+            label = f'{short} ({cnt} 张)' if not en_part or len(disp) > 26 else f'{disp} ({cnt} 张)'
+            self.species_filter.addItem(label, key)
+            if key == prev_sp:
+                chosen_idx = self.species_filter.count() - 1
+        if suspect_cnt > 0:
+            self.species_filter.addItem(f'疑似 / 待确认鸟种 ({suspect_cnt} 张)', '@suspect')
+            if prev_sp == '@suspect':
+                chosen_idx = self.species_filter.count() - 1
+        if unid_cnt > 0:
+            self.species_filter.addItem(f'未辨种 / 未分析 ({unid_cnt} 张)', '@unidentified')
+            if prev_sp == '@unidentified':
+                chosen_idx = self.species_filter.count() - 1
+        self.species_filter.setCurrentIndex(chosen_idx)
+        self.selected_species = str(self.species_filter.currentData() or '')
+        self.species_filter.blockSignals(False)
+
+        # Populate search autocomplete with all recognized Chinese, English, and scientific names
+        suggestions: list[str] = []
+        seen_sug: set[str] = set()
+        for p in self.photos:
+            for b in p.birds:
+                if not isinstance(b, dict) or b.get('category', 'bird') != 'bird':
+                    continue
+                sp = self._clean_species_name(str(b.get('species', '')))
+                if sp and '未辨种' not in sp and '待确认' not in sp:
+                    parts = [s.strip() for s in sp.split(' / ') if s.strip()]
+                    for token in parts:
+                        if token.casefold() not in seen_sug:
+                            seen_sug.add(token.casefold())
+                            suggestions.append(token)
+                cands = b.get('candidates') or []
+                if isinstance(cands, list) and cands and isinstance(cands[0], dict):
+                    sci = str(cands[0].get('scientific') or '').strip()
+                    if sci and sci.casefold() not in seen_sug:
+                        seen_sug.add(sci.casefold())
+                        suggestions.append(sci)
+        self._species_completer_model.setStringList(sorted(suggestions))
+
     def _on_date_filter_changed(self) -> None:
         self.selected_date = str(self.date_filter.currentData() or '')
-        self.refresh_film()
+        self._rebuild_species_filter_and_completer()
+        self.refresh_groups(rebuild_filters=False)
+
+    def _on_species_filter_changed(self) -> None:
+        self.selected_species = str(self.species_filter.currentData() or '')
+        self.refresh_groups(rebuild_filters=False)
+
+    def _on_search_changed(self) -> None:
+        self.refresh_groups(rebuild_filters=False)
 
     def _on_sort_changed(self) -> None:
         self.sort_mode = str(self.sort_combo.currentData() or 'score_desc')
@@ -1446,45 +1668,51 @@ class Window(QMainWindow):
             for b in p.birds:
                 sp = str(b.get('species', ''))
                 if sp and '待确认' not in sp and '未辨种' not in sp:
-                    top_sp = sp.split(' / ')[0].removeprefix('疑似：')
+                    top_sp = self._clean_species_name(sp).split(' / ')[0]
                     break
             if top_sp:
                 break
         extra = f' · {top_sp}' if top_sp else (f' · 最高 {best:.0f}分' if best > 0 else '')
         return f'组 {index:02d}  ({len(grp_photos)} 张){extra}\n{datetime.fromtimestamp(grp_photos[0].timestamp):%m-%d %H:%M}'
 
-    def refresh_groups(self) -> None:
-        # Refresh shooting-date dropdown cleanly while preserving active filter when still valid
-        dates = self.available_dates()
-        prev_date = self.selected_date
-        self.date_filter.blockSignals(True)
-        self.date_filter.clear()
-        self.date_filter.addItem(f'全部拍摄日期（{len(self.photos)} 张）', '')
-        chosen_date_idx = 0
-        for idx, (day_str, cnt) in enumerate(dates, 1):
-            self.date_filter.addItem(f'{day_str}  ({cnt} 张)', day_str)
-            if day_str == prev_date:
-                chosen_date_idx = idx
-        self.date_filter.setCurrentIndex(chosen_date_idx)
-        self.selected_date = str(self.date_filter.currentData() or '')
-        self.date_filter.blockSignals(False)
+    def refresh_groups(self, *, rebuild_filters: bool = True) -> None:
+        if rebuild_filters:
+            # Refresh shooting-date dropdown from ALL photos so user can freely switch between dates
+            dates = self.available_dates()
+            prev_date = self.selected_date
+            self.date_filter.blockSignals(True)
+            self.date_filter.clear()
+            self.date_filter.addItem(f'全部拍摄日期（{len(self.photos)} 张）', '')
+            chosen_date_idx = 0
+            for idx, (day_str, cnt) in enumerate(dates, 1):
+                self.date_filter.addItem(f'{day_str}  ({cnt} 张)', day_str)
+                if day_str == prev_date:
+                    chosen_date_idx = idx
+            self.date_filter.setCurrentIndex(chosen_date_idx)
+            self.selected_date = str(self.date_filter.currentData() or '')
+            self.date_filter.blockSignals(False)
 
+            self._rebuild_species_filter_and_completer()
+
+        base = self._base_filtered_photos()
         mode = self.mode
         self.groups.blockSignals(True)
         self.groups.clear()
 
         entries = [
-            ('@all', f'全部照片    {len(self.photos)}'),
-            ('@pick', f'✓ 已保留    {sum(p.mark == "pick" for p in self.photos)}'),
-            ('@reject', f'× 待删除    {sum(p.mark == "reject" for p in self.photos)}'),
-            ('@unmarked', f'○ 未标记    {sum(not p.mark for p in self.photos)}'),
+            ('@all', f'全部照片    {len(base)}'),
+            ('@pick', f'✓ 已保留    {sum(p.mark == "pick" for p in base)}'),
+            ('@reject', f'× 待删除    {sum(p.mark == "reject" for p in base)}'),
+            ('@unmarked', f'○ 未标记    {sum(not p.mark for p in base)}'),
         ]
         counts: dict[str, list[Photo]] = {}
-        for p in sorted(self.photos, key=lambda item: item.timestamp):
+        for p in sorted(base, key=lambda item: item.timestamp):
             counts.setdefault(p.group, []).append(p)
         for n, (gid, grp_photos) in enumerate(counts.items(), 1):
             entries.append((gid, self._group_label(n, grp_photos)))
 
+        # If previously selected burst group no longer exists under active date/species/search filter,
+        # automatically fall back to '@all' so matching photos appear immediately (never a black screen!).
         selected = 0
         for idx, (gid, label) in enumerate(entries):
             item = QListWidgetItem(label)
@@ -1501,7 +1729,8 @@ class Window(QMainWindow):
         """Update a single group's sidebar label in-place during live streaming without resetting view."""
         if not gid:
             return
-        grp_photos = sorted((p for p in self.photos if p.group == gid), key=lambda item: item.timestamp)
+        base = self._base_filtered_photos()
+        grp_photos = sorted((p for p in base if p.group == gid), key=lambda item: item.timestamp)
         if not grp_photos:
             return
         for row in range(4, self.groups.count()):
@@ -1516,9 +1745,9 @@ class Window(QMainWindow):
             self.refresh_film()
 
     def visible_photos(self) -> list[Photo]:
-        query = self.search.text().strip().casefold()
+        base = self._base_filtered_photos()
         filtered = []
-        for p in self.photos:
+        for p in base:
             if self.mode == '@all':
                 pass
             elif self.mode == '@pick' and p.mark != 'pick':
@@ -1529,19 +1758,6 @@ class Window(QMainWindow):
                 continue
             elif not self.mode.startswith('@') and p.group != self.mode:
                 continue
-
-            if self.selected_date and photo_date_key(p) != self.selected_date:
-                continue
-
-            if query:
-                haystack = [Path(p.path).name, p.location.get('place', ''), p.location.get('region', '')]
-                for b in p.birds:
-                    haystack.append(str(b.get('species', '')))
-                    for c in b.get('candidates', []):
-                        haystack.append(str(c.get('name', '')))
-                        haystack.append(str(c.get('scientific', '')))
-                if query not in ' '.join(haystack).casefold():
-                    continue
             filtered.append(p)
 
         if self.sort_mode == 'time_asc':
@@ -1588,7 +1804,17 @@ class Window(QMainWindow):
 
         self._update_trash_buttons()
         sort_label = self.sort_combo.currentText()
-        self.title.setText(f'{len(visible)} 张照片 · {sort_label}')
+        filter_tags: list[str] = []
+        if self.selected_date:
+            filter_tags.append(f'日期 {self.selected_date}')
+        if self.selected_species:
+            sp_label = self.species_filter.currentText().split(' (')[0]
+            filter_tags.append(f'鸟种 {sp_label}')
+        q_text = self.search.text().strip()
+        if q_text:
+            filter_tags.append(f'搜索 "{q_text}"')
+        tag_str = (' · ' + ' · '.join(filter_tags)) if filter_tags else ''
+        self.title.setText(f'{len(visible)} 张照片{tag_str} · {sort_label}')
 
         if visible:
             self.film.setCurrentRow(selected)
@@ -1599,7 +1825,7 @@ class Window(QMainWindow):
             self.load_token += 1
             self.viewer.clear_view()
             self._sync_exposure_controls(None)
-            self.info.setText('当前视图没有照片')
+            self.info.setText('当前筛选条件下没有匹配的照片')
             self.focus_badge.setText('焦点：—')
             self.focus_badge.setObjectName('badgeNeutral')
             self.focus_badge.style().polish(self.focus_badge)
@@ -1727,7 +1953,10 @@ class Window(QMainWindow):
         self._style_focus_badge(p.focus_status, p.score)
         self.af_jump_button.setEnabled(isinstance(af, dict) and 'u' in af)
 
+        self.bird_list.blockSignals(True)
         self.bird_list.clear()
+        photo_realm = location_to_species_realm(p.location)
+        has_loc_realm = bool(self.use_regional_prior and photo_realm)
         for n, subj in enumerate(p.birds, 1):
             bg_c = subj.get('bg_contrast')
             bg_str = f' · 焦外对比 {bg_c:.1f}x' if isinstance(bg_c, (int, float)) and bg_c != 1.0 else ''
@@ -1738,8 +1967,9 @@ class Window(QMainWindow):
                 af_tag = ' ◎相机焦点'
             else:
                 af_tag = ''
+            manual_tag = ' ✓人工指定' if subj.get('manual_species') else ''
             lines = [
-                f'{n}. {subj.get("species", "主体")} · {subj.get("score", 0.0):.1f}分{af_tag}',
+                f'{n}. {subj.get("species", "主体")} · {subj.get("score", 0.0):.1f}分{af_tag}{manual_tag}',
                 f'{subj.get("focus_status", "待评估")}{bg_str}',
             ]
             for c in subj.get('candidates', []):
@@ -1748,12 +1978,26 @@ class Window(QMainWindow):
                     reg_tag = ' ★eBird本地'
                 elif c.get('regional_boost'):
                     reg_tag = ' ★本地'
+                elif has_loc_realm:
+                    reg_tag = ' [非本地]'
                 else:
                     reg_tag = ''
-                conf = float(c.get('confidence', 0.0))
-                conf_str = f'{conf:.1%}' if 0.0 < conf < 0.01 else f'{conf:.0%}'
+                if c.get('manual_selected'):
+                    conf_str = '人工指定'
+                else:
+                    conf = float(c.get('confidence', 0.0))
+                    conf_str = f'{conf:.1%}' if 0.0 < conf < 0.01 else f'{conf:.0%}'
                 lines.append(f'  • {c["name"]}{sci}  {conf_str}{reg_tag}')
             self.bird_list.addItem('\n'.join(lines))
+        if 0 <= self.viewer.highlighted_subject < self.bird_list.count():
+            self.bird_list.setCurrentRow(self.viewer.highlighted_subject)
+        self.bird_list.blockSignals(False)
+        if hasattr(self, 'choose_species_button'):
+            has_bird_subj = any(
+                isinstance(b, dict) and b.get('category', 'bird') == 'bird'
+                for b in p.birds
+            )
+            self.choose_species_button.setEnabled(has_bird_subj and not (self.busy or self.analyzing))
 
         if self.is_fullscreen:
             self._update_fullscreen_hud()
@@ -1788,6 +2032,23 @@ class Window(QMainWindow):
     def focus_bird(self, row: int) -> None:
         if self.current and 0 <= row < len(self.current.birds):
             self.viewer.focus_bird(self.current.birds[row], index=row)
+
+    def _on_viewer_subject_clicked(self, index: int) -> None:
+        """Jump & scroll the right-hand bird list directly to the clicked bird box on the image."""
+        if not self.current or not (0 <= index < len(self.current.birds)):
+            return
+        self.viewer.highlighted_subject = index
+        self.viewer.redraw_overlays()
+        if 0 <= index < self.bird_list.count():
+            self.bird_list.blockSignals(True)
+            self.bird_list.setCurrentRow(index)
+            item = self.bird_list.item(index)
+            if item is not None:
+                self.bird_list.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+            self.bird_list.blockSignals(False)
+        subj = self.current.birds[index]
+        sp = str(subj.get('species', f'主体 #{index + 1}'))
+        self.statusBar().showMessage(f'已定位至鸟种列表第 {index + 1} 项：{sp}（双击或点击「选择备选鸟种…」可手动修正）')
 
     def _toggle_roi_mode(self, checked: bool) -> None:
         if checked and not self.current:
@@ -1911,6 +2172,7 @@ class Window(QMainWindow):
             self._update_film_item_text(photo)
         for gid in affected_groups:
             self._update_group_sidebar_label(gid)
+        self._rebuild_species_filter_and_completer()
         if self.current is not None and any(p.signature == self.current.signature for p in targets):
             self.viewer.redraw_overlays()
         self.update_info()
@@ -1991,6 +2253,192 @@ class Window(QMainWindow):
             return
         self.set_location_for_targets(targets, self.location, scope_label='所选')
 
+    def _resolve_target_bird_row(self, row: int | None = None) -> int:
+        if not self.current or not self.current.birds:
+            return -1
+        idx = self.bird_list.currentRow() if row is None else int(row)
+        if 0 <= idx < len(self.current.birds):
+            return idx
+        # Convenience: when user clicks "选择备选鸟种…" without clicking a row first, pick the first bird!
+        for i, subj in enumerate(self.current.birds):
+            if isinstance(subj, dict) and subj.get('category', 'bird') == 'bird':
+                return i
+        return 0
+
+    def apply_manual_species(
+        self,
+        photo: Photo,
+        index: int,
+        species_info: dict[str, Any],
+    ) -> bool:
+        """Manually assign/override a detected bird's species, keeping AI candidates intact for future reference."""
+        if not (0 <= index < len(photo.birds)):
+            return False
+        subj = photo.birds[index]
+        if not isinstance(subj, dict):
+            return False
+
+        sci = str(species_info.get('scientific') or '').strip()
+        raw_name = str(species_info.get('name') or '').strip()
+        info = bilingual(sci or raw_name) if (not raw_name or not species_info.get('name_en')) else species_info
+        final_sci = sci or str(info.get('scientific') or '').strip()
+        final_name = str(species_info.get('name') or info.get('name') or raw_name or '未知 / Unknown')
+        realm = location_to_species_realm(photo.location)
+        is_local = (
+            bool(species_info['regional_boost'])
+            if 'regional_boost' in species_info and not realm
+            else (is_species_in_realm(final_sci, realm) if (self.use_regional_prior and realm and final_sci) else False)
+        )
+        reg_src = str(species_info.get('regional_source') or ('IOC' if is_local else ''))
+
+        chosen_entry: dict[str, Any] = {
+            'name': final_name,
+            'name_zh': str(species_info.get('name_zh') or info.get('name_zh') or ''),
+            'name_en': str(species_info.get('name_en') or info.get('name_en') or ''),
+            'scientific': final_sci,
+            'confidence': float(species_info.get('confidence', 1.0) or 1.0),
+            'score_type': str(species_info.get('score_type') or 'manual'),
+            'uncalibrated': False,
+            'regional_boost': is_local,
+            'regional_source': reg_src if is_local else '',
+            'manual_selected': True,
+        }
+
+        existing = [
+            {**c, 'manual_selected': False}
+            for c in (subj.get('candidates') or [])
+            if isinstance(c, dict)
+            and (str(c.get('scientific') or c.get('name') or '').strip().casefold() != (final_sci or final_name).casefold())
+        ]
+        subj['candidates'] = [chosen_entry] + existing[:4]
+        subj['species'] = final_name
+        subj['manual_species'] = True
+
+        self.persist([photo])
+        self._update_film_item_text(photo)
+        self._update_group_sidebar_label(photo.group)
+        self._rebuild_species_filter_and_completer()
+        if self.current and self.current.signature == photo.signature:
+            self.viewer.highlighted_subject = index
+            self.viewer.redraw_overlays()
+            self.update_info()
+        self.statusBar().showMessage(f'已手动指定主体 #{index + 1} 为：{final_name}（已保存至本地目录库）')
+        return True
+
+    def restore_auto_species(self, photo: Photo, index: int) -> bool:
+        """Clear manual species override on ``photo.birds[index]`` and restore AI + location ranking."""
+        if not (0 <= index < len(photo.birds)):
+            return False
+        subj = photo.birds[index]
+        if not isinstance(subj, dict):
+            return False
+        subj.pop('manual_species', None)
+        cands = subj.get('candidates')
+        if isinstance(cands, list):
+            for c in cands:
+                if isinstance(c, dict):
+                    c.pop('manual_selected', None)
+        rerank_photo_for_location(
+            photo,
+            photo.location,
+            use_regional_prior=self.use_regional_prior,
+        )
+        # Fallback if bird had neither raw_logits_cache nor candidates
+        if not subj.get('candidates'):
+            subj['species'] = '待确认 / Uncertain'
+        else:
+            realm = location_to_species_realm(photo.location)
+            subj['species'] = _decide_species_label(
+                subj['candidates'],
+                has_location=bool(self.use_regional_prior and realm),
+            )
+
+        self.persist([photo])
+        self._update_film_item_text(photo)
+        self._update_group_sidebar_label(photo.group)
+        self._rebuild_species_filter_and_completer()
+        if self.current and self.current.signature == photo.signature:
+            self.viewer.highlighted_subject = index
+            self.viewer.redraw_overlays()
+            self.update_info()
+        self.statusBar().showMessage(f'已恢复主体 #{index + 1} 的 AI 自动鸟种判定：{subj.get("species", "")}')
+        return True
+
+    def open_species_picker(self, row: int | None = None) -> None:
+        if self.busy or self.analyzing or not self.current:
+            return
+        idx = self._resolve_target_bird_row(row)
+        if not (0 <= idx < len(self.current.birds)):
+            self.statusBar().showMessage('当前照片暂无可指定鸟种的主体')
+            return
+        subj = self.current.birds[idx]
+        if subj.get('category', 'bird') != 'bird':
+            self.statusBar().showMessage('仅支持为鸟类主体手动指定或切换鸟种')
+            return
+
+        dlg = SpeciesPickerDialog(
+            self,
+            subj,
+            subject_index=idx,
+            location=self.current.location,
+            use_regional_prior=self.use_regional_prior,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dlg.should_restore_auto():
+            self.restore_auto_species(self.current, idx)
+            return
+        chosen = dlg.selected_species()
+        if chosen:
+            self.apply_manual_species(self.current, idx, chosen)
+
+    def _build_bird_list_context_menu(self, photo: Photo, row: int) -> QMenu:
+        menu = QMenu(self)
+        subj = photo.birds[row]
+        is_bird = subj.get('category', 'bird') == 'bird'
+
+        if is_bird:
+            cands = subj.get('candidates') or []
+            if cands:
+                for cand in cands:
+                    if not isinstance(cand, dict):
+                        continue
+                    tag = ' ★本地' if cand.get('regional_boost') else ''
+                    conf = float(cand.get('confidence', 0.0) or 0.0)
+                    conf_str = '人工' if cand.get('manual_selected') else f'{conf:.0%}'
+                    act = menu.addAction(f'选为：{cand.get("name", "")} ({conf_str}{tag})')
+                    act.triggered.connect(
+                        lambda _=False, p=photo, idx=row, c=dict(cand): self.apply_manual_species(p, idx, c)
+                    )
+                menu.addSeparator()
+            act_pick = menu.addAction('搜索 / 选择更多备选鸟种…')
+            act_pick.triggered.connect(lambda _=False, idx=row: self.open_species_picker(idx))
+            if subj.get('manual_species'):
+                act_reset = menu.addAction('恢复 AI 自动鸟种判定')
+                act_reset.triggered.connect(lambda _=False, p=photo, idx=row: self.restore_auto_species(p, idx))
+            menu.addSeparator()
+
+        act_zoom = menu.addAction('放大对准此主体')
+        act_zoom.triggered.connect(lambda _=False, idx=row: self.focus_bird(idx))
+        act_del = menu.addAction('删除此误检框')
+        act_del.triggered.connect(lambda _=False, idx=row: (self.bird_list.setCurrentRow(idx), self.remove_bird()))
+        return menu
+
+    def _show_bird_list_context_menu(self, pos) -> None:
+        if self.busy or self.analyzing or not self.current:
+            return
+        item = self.bird_list.itemAt(pos)
+        if item is None:
+            return
+        row = self.bird_list.row(item)
+        if not (0 <= row < len(self.current.birds)):
+            return
+        self.bird_list.blockSignals(True)
+        self.bird_list.setCurrentRow(row)
+        self.bird_list.blockSignals(False)
+        menu = self._build_bird_list_context_menu(self.current, row)
+        menu.exec(self.bird_list.viewport().mapToGlobal(pos))
+
     def remove_bird(self) -> None:
         if self.busy or self.analyzing or not self.current:
             return
@@ -2016,6 +2464,7 @@ class Window(QMainWindow):
         self.viewer.redraw_overlays()
         self.update_info()
         self._update_film_item_text(p)
+        self._rebuild_species_filter_and_completer()
 
     def _update_film_item_text(self, photo: Photo) -> None:
         for i in range(self.film.count()):
@@ -2041,13 +2490,14 @@ class Window(QMainWindow):
         self.persist(selected)
 
         if self.mode in ('@pick', '@reject', '@unmarked'):
-            self.refresh_groups()
+            self.refresh_groups(rebuild_filters=False)
             if self.auto_advance.isChecked() and len(selected) == 1 and self.film.count() > 0:
                 self.film.setCurrentRow(min(row, self.film.count() - 1))
         else:
-            self.groups.item(1).setText(f'✓ 已保留    {sum(p.mark == "pick" for p in self.photos)}')
-            self.groups.item(2).setText(f'× 待删除    {sum(p.mark == "reject" for p in self.photos)}')
-            self.groups.item(3).setText(f'○ 未标记    {sum(not p.mark for p in self.photos)}')
+            base = self._base_filtered_photos()
+            self.groups.item(1).setText(f'✓ 已保留    {sum(p.mark == "pick" for p in base)}')
+            self.groups.item(2).setText(f'× 待删除    {sum(p.mark == "reject" for p in base)}')
+            self.groups.item(3).setText(f'○ 未标记    {sum(not p.mark for p in base)}')
             by_id = {p.signature: p for p in selected}
             for item in self.film.selectedItems():
                 p = by_id[item.data(Qt.ItemDataRole.UserRole)]

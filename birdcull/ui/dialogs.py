@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QRadioButton,
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..bioclip import rerank_zeroshot_from_cache
 from ..birdid import DEFAULT_FOCUS_MODE, FOCUS_MODES, normalize_focus_mode
 from ..location import (
     LOCATION_DISPLAY_LIST,
@@ -42,6 +45,7 @@ from ..location import (
     search_locations_online,
 )
 from ..models import PRESETS, model_spec
+from ..taxonomy import bilingual, is_species_in_realm, search_bird_taxonomy
 
 
 class _IPSignals(QObject):
@@ -607,7 +611,7 @@ class Settings(QDialog):
             else None
         )
         self.classifier.textChanged.connect(update_selector)
-        self.classifier.setPlaceholderText('本地目录 / HF ID / timm:模型名 / api:dongniao / api:custom')
+        self.classifier.setPlaceholderText('本地目录 / HF ID / birdtrace:仓库或目录 / timm:模型名 / api:dongniao')
 
         classifier_row = QHBoxLayout()
         classifier_row.addWidget(self.classifier, 1)
@@ -681,6 +685,7 @@ class Settings(QDialog):
         ai_form.addRow(self.detect_non_bird)
         ai_note = QLabel(
             '• 本地模型首次识别加载一次后即常驻显存/内存，仅在切换识别模型、检测模型或缓存目录时才重新加载。\n'
+            '• 新增 BirdTrace FastViT-MA36 轻量高精监督模型（ONNX 384px，10,480 鸟种，仅约 220MB，支持更改地点后免重跑模型即时重排；CC BY-NC 4.0 非商用）。\n'
             '• Merlin Bird ID 官方暂无公开照片识别 API；可填写免费的 Cornell Lab eBird API 2.0 Token（ebird.org/api/keygen），'
             '启用与 Merlin 同源的当地近期实测鸟种名录加权（不填则自动使用内置 IOC v15.2 物种级分布库）。\n'
             '• 仅选择懂鸟/自定义云端 BirdID 接口时才会上传裁切后的鸟类缩略图。'
@@ -703,7 +708,7 @@ class Settings(QDialog):
         lg_layout.addWidget(self.location_search)
 
         self.use_regional_prior = QCheckBox(
-            '结合拍摄地区温和微调鸟种候选排序（仅作近缘种消歧，不覆盖明显视觉特征）'
+            '优先认为本地鸟种，非本地结果一律标记「疑似（非本地）」（支持手动切换备选鸟种）'
         )
         self.use_regional_prior.setChecked(bool(getattr(parent, 'use_regional_prior', True)))
         lg_layout.addWidget(self.use_regional_prior)
@@ -712,7 +717,7 @@ class Settings(QDialog):
         loc_note = QLabel(
             '• 离线地址库已统一规范至全球国家 + 完整省级/州级（含中国全部 34 个省级行政区及海外主要省/州），支持中英文与拼音联想。\n'
             '• 如需精确定位到县、市、区、湿地或保护区，点击「在线搜索」即可免费联网查询全世界任意地名并自动写入坐标。\n'
-            '• 离线内置 IOC World Bird List v15.2 完整繁殖区 + 越冬迁徙区分布库（11,304 种），精确区分中国大陆、台湾岛及海外物种。\n'
+            '• 离线内置 IOC World Bird List v15.2 完整繁殖区 + 越冬迁徙区分布库（11,304 种），已指定地点时强烈优先本地物种，非本地自动标疑似。\n'
             '• 已识别过鸟种的照片在主界面修改地点（支持按所选 / 同组 / 同一天批量修改）时，将直接使用缓存特征即时重排，无需重跑 AI 模型。'
         )
         loc_note.setWordWrap(True)
@@ -831,7 +836,7 @@ class Settings(QDialog):
 
     def import_model(self) -> None:
         directory = QFileDialog.getExistingDirectory(
-            self, '选择完整 OpenCLIP 或 Transformers 图像分类模型目录'
+            self, '选择完整 OpenCLIP、BirdTrace (ONNX) 或 Transformers 图像分类模型目录'
         )
         if directory:
             try:
@@ -849,3 +854,218 @@ class Settings(QDialog):
             QMessageBox.warning(self, '设置无效', str(exc))
             return
         super().accept()
+
+
+class SpeciesPickerDialog(QDialog):
+    """Interactive picker for choosing an AI alternative candidate or searching all 11,150 bird species."""
+
+    def __init__(
+        self,
+        parent,
+        subject: dict,
+        *,
+        subject_index: int = 0,
+        location: dict | None = None,
+        use_regional_prior: bool = True,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(f'手动选择 / 修正鸟种 · 主体 #{subject_index + 1}')
+        self.setMinimumWidth(560)
+        self.setMinimumHeight(540)
+
+        self._subject = subject
+        self._location = normalize_location(location)
+        self._realm = location_to_species_realm(self._location)
+        self._use_regional_prior = bool(use_regional_prior)
+        self._chosen: dict | None = None
+        self._restore_auto = False
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        cur_sp = str(subject.get('species', '待确认 / Uncertain'))
+        loc_text = format_location(self._location)
+        realm_text = realm_display_name(self._realm)
+        header = QLabel(
+            f'当前判定：{cur_sp}\n'
+            f'拍摄地点：{loc_text}（{realm_text}）'
+        )
+        header.setWordWrap(True)
+        header.setObjectName('muted')
+        layout.addWidget(header)
+
+        # ---- Section 1: AI candidate alternatives (current + expanded cached logits) ----
+        cand_group = QGroupBox('AI 备选鸟种（点击选中，双击直接应用）')
+        cg_layout = QVBoxLayout(cand_group)
+        self.cand_list = QListWidget()
+        self.cand_list.setMinimumHeight(175)
+        self._populate_ai_candidates()
+        self.cand_list.itemClicked.connect(self._on_cand_clicked)
+        self.cand_list.itemDoubleClicked.connect(self._on_cand_double_clicked)
+        cg_layout.addWidget(self.cand_list)
+        layout.addWidget(cand_group)
+
+        # ---- Section 2: Full bilingual bird taxonomy search ----
+        search_group = QGroupBox('或搜索全部鸟种名录（中 / 英文 / 拉丁学名 · 优先显示本地鸟种）')
+        sg_layout = QVBoxLayout(search_group)
+        self.search_input = QLineEdit()
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setPlaceholderText('输入中文名、英文名或拉丁学名，如：普通翠鸟 / Kingfisher / Alcedo')
+        self.search_input.textChanged.connect(self._refresh_taxonomy_search)
+        sg_layout.addWidget(self.search_input)
+
+        self.search_list = QListWidget()
+        self.search_list.setMinimumHeight(180)
+        self.search_list.itemClicked.connect(self._on_search_clicked)
+        self.search_list.itemDoubleClicked.connect(self._on_search_double_clicked)
+        sg_layout.addWidget(self.search_list)
+        layout.addWidget(search_group)
+
+        # ---- Bottom buttons ----
+        btn_row = QHBoxLayout()
+        self.restore_btn = QPushButton('恢复 AI 自动判定')
+        self.restore_btn.setEnabled(bool(subject.get('manual_species')))
+        self.restore_btn.setToolTip('取消手动指定，恢复 AI 与拍摄地点自动排序结果')
+        self.restore_btn.clicked.connect(self._trigger_restore_auto)
+        btn_row.addWidget(self.restore_btn)
+        btn_row.addStretch()
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText('设为当前鸟种')
+        self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('取消')
+        self.buttons.accepted.connect(self._accept_selection)
+        self.buttons.rejected.connect(self.reject)
+        btn_row.addWidget(self.buttons)
+        layout.addLayout(btn_row)
+
+        self._refresh_taxonomy_search('')
+
+    def _collect_ai_candidates(self) -> list[dict]:
+        merged: list[dict] = []
+        seen: set[str] = set()
+
+        def _add_list(items: list[dict]) -> None:
+            for c in items:
+                if not isinstance(c, dict):
+                    continue
+                sci = str(c.get('scientific') or '').strip()
+                name = str(c.get('name') or '').strip()
+                key = (sci or name).casefold()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                info = bilingual(sci or name) if not c.get('name_en') else c
+                is_local = bool(c.get('regional_boost'))
+                if self._realm and sci and 'regional_boost' not in c:
+                    is_local = is_species_in_realm(sci, self._realm)
+                merged.append({
+                    'name': str(c.get('name') or info.get('name') or name),
+                    'name_zh': str(c.get('name_zh') or info.get('name_zh') or ''),
+                    'name_en': str(c.get('name_en') or info.get('name_en') or ''),
+                    'scientific': sci or str(info.get('scientific') or ''),
+                    'confidence': float(c.get('confidence', 0.0) or 0.0),
+                    'score_type': str(c.get('score_type') or 'supervised'),
+                    'uncalibrated': bool(c.get('uncalibrated', False)),
+                    'regional_boost': is_local,
+                    'regional_source': str(c.get('regional_source') or ('IOC' if is_local else '')),
+                })
+
+        _add_list(self._subject.get('candidates') or [])
+        raw_logits = self._subject.get('raw_logits_cache')
+        if isinstance(raw_logits, dict) and raw_logits.get('entries'):
+            expanded = rerank_zeroshot_from_cache(
+                raw_logits,
+                realm=self._realm,
+                use_regional_prior=self._use_regional_prior,
+                top_k=15,
+            )
+            _add_list(expanded)
+        raw_sup = self._subject.get('raw_candidates')
+        if isinstance(raw_sup, list) and raw_sup:
+            _add_list(raw_sup[:15])
+        return merged
+
+    def _populate_ai_candidates(self) -> None:
+        self.cand_list.clear()
+        cands = self._collect_ai_candidates()
+        if not cands:
+            placeholder = QListWidgetItem('（当前主体暂无 AI 备选列表，可在下方搜索全部 11,150 种鸟类手动指定）')
+            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.cand_list.addItem(placeholder)
+            return
+
+        for idx, c in enumerate(cands, 1):
+            sci = f' ({c["scientific"]})' if c.get('scientific') else ''
+            conf = float(c.get('confidence', 0.0))
+            conf_str = f'{conf:.1%}' if 0.0 < conf < 0.01 else (f'{conf:.0%}' if conf > 0 else '—')
+            if c.get('regional_source') == 'eBird':
+                loc_tag = '  ★eBird本地'
+            elif c.get('regional_boost'):
+                loc_tag = '  ★本地'
+            elif self._realm:
+                loc_tag = '  [非本地]'
+            else:
+                loc_tag = ''
+            item = QListWidgetItem(f'{idx}. {c["name"]}{sci}   {conf_str}{loc_tag}')
+            item.setData(Qt.ItemDataRole.UserRole, c)
+            self.cand_list.addItem(item)
+
+    def _refresh_taxonomy_search(self, text: str) -> None:
+        self.search_list.clear()
+        matches = search_bird_taxonomy(text, realm=self._realm, limit=60)
+        for m in matches:
+            sci = f' ({m["scientific"]})' if m.get('scientific') else ''
+            loc_tag = '  ★本地' if m.get('regional_boost') else ('  [非本地]' if self._realm else '')
+            item = QListWidgetItem(f'{m["name"]}{sci}{loc_tag}')
+            item.setData(Qt.ItemDataRole.UserRole, m)
+            self.search_list.addItem(item)
+
+    def _on_cand_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict):
+            self._chosen = dict(data)
+            self.search_list.clearSelection()
+
+    def _on_cand_double_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict):
+            self._chosen = dict(data)
+            self._restore_auto = False
+            self.accept()
+
+    def _on_search_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict):
+            self._chosen = dict(data)
+            self.cand_list.clearSelection()
+
+    def _on_search_double_clicked(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(data, dict):
+            self._chosen = dict(data)
+            self._restore_auto = False
+            self.accept()
+
+    def _trigger_restore_auto(self) -> None:
+        self._restore_auto = True
+        self._chosen = None
+        self.accept()
+
+    def _accept_selection(self) -> None:
+        if self._chosen is None:
+            for lw in (self.cand_list, self.search_list):
+                cur = lw.currentItem()
+                if cur is not None and isinstance(cur.data(Qt.ItemDataRole.UserRole), dict):
+                    self._chosen = dict(cur.data(Qt.ItemDataRole.UserRole))
+                    break
+        if self._chosen is None:
+            QMessageBox.information(self, '请选择鸟种', '请在备选列表或搜索结果中点选一个鸟种。')
+            return
+        self._restore_auto = False
+        self.accept()
+
+    def selected_species(self) -> dict | None:
+        return dict(self._chosen) if isinstance(self._chosen, dict) else None
+
+    def should_restore_auto(self) -> bool:
+        return bool(self._restore_auto)
