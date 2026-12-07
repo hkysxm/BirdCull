@@ -349,3 +349,56 @@ def test_launcher_scripts_encoding_and_custom_install_vars():
     assert 'BIRDCULL_INSTALL_ROOT' in mac_bytes.decode('utf-8')
 
 
+def test_setuptools_pinned_below_82_for_torch_compatibility(tmp_path, monkeypatch):
+    """Ensure bootstrap never upgrades setuptools to >=82 (incompatible with torch 2.11+) and heals existing envs."""
+    from types import SimpleNamespace
+
+    repo = Path(__file__).parents[1]
+    pyproject_text = (repo / 'pyproject.toml').read_text('utf-8')
+    assert 'setuptools>=68,<82' in pyproject_text
+
+    (tmp_path / 'pyproject.toml').write_text('requirements')
+    (tmp_path / 'bootstrap.py').write_text('bootstrap')
+    pkg = tmp_path / 'birdcull'
+    pkg.mkdir()
+    (pkg / '__init__.py').write_text('__version__ = "2.6.0"')
+    env = tmp_path / 'env'
+    env.mkdir()
+    monkeypatch.setattr(bootstrap, 'ROOT', tmp_path)
+
+    # 1. Full install path MUST pass pinned setuptools>=68,<82 (never unpinned 'setuptools')
+    calls = []
+    monkeypatch.setattr(bootstrap, 'probe_environment_components', lambda *a: None)
+    monkeypatch.setattr(
+        bootstrap.subprocess,
+        'run',
+        lambda args, **k: (calls.append(args), SimpleNamespace(returncode=0, stdout='cpu'))[1],
+    )
+    bootstrap.install_dependencies('python', env, False, 'cpu')
+    upgrade_cmds = [c for c in calls if 'pip' in c and '--upgrade' in c and 'wheel' in c]
+    assert upgrade_cmds, 'Expected pip toolchain upgrade call'
+    assert bootstrap.SETUPTOOLS_SPEC in upgrade_cmds[0]
+    assert 'setuptools' not in upgrade_cmds[0]
+
+    # 2. Fast-reuse path with setuptools>=82 already installed MUST auto-heal setuptools<82 without re-downloading torch
+    (env / 'birdcull-install.json').unlink()
+    monkeypatch.setattr(
+        bootstrap,
+        'probe_environment_components',
+        lambda py, base, sel: {
+            'present': ['PySide6', 'PIL', 'numpy', 'rawpy', 'exifread', 'send2trash', 'torch', 'torchvision', 'ultralytics', 'transformers', 'open_clip', 'timm', 'onnxruntime'],
+            'missing': [],
+            'qt_ok': True,
+            'torch_ok': True,
+            'setuptools_ok': False,
+            'device': 'cuda',
+        },
+    )
+    calls.clear()
+    bootstrap.install_dependencies('python', env, False, 'cuda')
+    assert any(bootstrap.SETUPTOOLS_SPEC in c for c in calls)
+    assert any('--no-deps' in c for c in calls)
+    assert not any('--force-reinstall' in c for c in calls)
+
+
+

@@ -31,6 +31,8 @@ import time
 ROOT = Path(__file__).resolve().parent
 MIN_VERSION = (3, 10)
 MAX_VERSION_EXCL = (3, 14)
+# PyTorch 2.11+ requires setuptools<82 (setuptools 82+ removed legacy pkg_resources APIs).
+SETUPTOOLS_SPEC = 'setuptools>=68,<82'
 
 
 def _app_data_root() -> Path:
@@ -461,7 +463,15 @@ def probe_environment_components(python, base_only: bool, selected: str) -> dict
         '        torch_ok = (torch.version.cuda is None)\n'
         '    else:\n'
         '        torch_ok = True\n'
-        'print(json.dumps({"present": present, "missing": missing, "qt_ok": qt_ok, "torch_ok": torch_ok, "device": device}))'
+        'setuptools_ok = True\n'
+        'try:\n'
+        '    import importlib.metadata as _im\n'
+        '    _st_major = int(str(_im.version("setuptools")).split(".", 1)[0])\n'
+        '    if _st_major >= 82:\n'
+        '        setuptools_ok = False\n'
+        'except Exception:\n'
+        '    setuptools_ok = True\n'
+        'print(json.dumps({"present": present, "missing": missing, "qt_ok": qt_ok, "torch_ok": torch_ok, "setuptools_ok": setuptools_ok, "device": device}))'
     )
     try:
         proc = subprocess.run([str(python), '-c', probe_code], capture_output=True, text=True, timeout=30)
@@ -540,6 +550,13 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
         pip_ok = subprocess.run([str(python), '-m', 'pip', '--version'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
         if pip_ok:
             with _pip_staging_env(env) as pip_env:
+                if not base_only and not comp.get('setuptools_ok', True):
+                    print('Aligning setuptools (<82) for PyTorch compatibility...', flush=True)
+                    subprocess.run(
+                        [str(python), '-m', 'pip', 'install', '--upgrade', SETUPTOOLS_SPEC],
+                        env=pip_env,
+                        check=True,
+                    )
                 subprocess.run(
                     [str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', str(ROOT)],
                     env=pip_env,
@@ -572,7 +589,7 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
     with _pip_staging_env(env) as pip_env:
         if pip_check.returncode != 0:
             subprocess.run([str(python), '-m', 'ensurepip', '--upgrade'], env=pip_env, check=True)
-        subprocess.run(pip + ['install', '--upgrade', 'pip', 'setuptools', 'wheel'], env=pip_env, check=True)
+        subprocess.run(pip + ['install', '--upgrade', 'pip', SETUPTOOLS_SPEC, 'wheel'], env=pip_env, check=True)
 
         channel = cuda_channel_for_accelerator(selected)
         reuse_torch = bool(
