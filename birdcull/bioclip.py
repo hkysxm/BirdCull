@@ -171,17 +171,29 @@ class BioCLIPClassifier:
         self._realm_masks: dict[str, Any] = {}
 
     def _get_realm_bias(self, realm: str):
-        if realm not in self._realm_masks:
-            mask = [1.0 if is_species_in_realm(x['scientific'], realm) else 0.0 for x in self.labels]
-            self._realm_masks[realm] = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
-        return self._realm_masks[realm]
+        cached = self._realm_masks.get(realm)
+        if cached is None:
+            indices = [i for i, x in enumerate(self.labels) if is_species_in_realm(x['scientific'], realm)]
+            mask = [0.0] * len(self.labels)
+            for i in indices:
+                mask[i] = 1.0
+            tensor = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
+            cached = (tensor, frozenset(indices))
+            self._realm_masks[realm] = cached
+        return cached
 
     def _get_species_set_bias(self, local_species: set[str]):
         key = 'ebird:' + hashlib.sha256(','.join(sorted(local_species)).encode('utf-8')).hexdigest()[:16]
-        if key not in self._realm_masks:
-            mask = [1.0 if x['scientific'].casefold() in local_species else 0.0 for x in self.labels]
-            self._realm_masks[key] = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
-        return self._realm_masks[key]
+        cached = self._realm_masks.get(key)
+        if cached is None:
+            indices = [i for i, x in enumerate(self.labels) if x['scientific'].casefold() in local_species]
+            mask = [0.0] * len(self.labels)
+            for i in indices:
+                mask[i] = 1.0
+            tensor = self.torch.tensor(mask, dtype=self.torch.float32, device=self.device)
+            cached = (tensor, frozenset(indices))
+            self._realm_masks[key] = cached
+        return cached
 
     def classify_with_cache(
         self,
@@ -199,75 +211,78 @@ class BioCLIPClassifier:
         with zero GPU/model re-execution.
         """
         tensor = self.preprocess(image).unsqueeze(0).to(device=self.device, dtype=self.torch.float32)
-        with self.torch.inference_mode():
-            img_feat = self.model.encode_image(tensor, normalize=True).float()
-            img_feat = img_feat / img_feat.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-            scale = self.model.logit_scale.exp().float().clamp(min=1.0, max=100.0)
-            raw_logits = (scale * (img_feat @ self.features.T))[0]
-            logits = raw_logits
+        try:
+            with self.torch.inference_mode():
+                img_feat = self.model.encode_image(tensor, normalize=True).float()
+                img_feat = img_feat / img_feat.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                scale = self.model.logit_scale.exp().float().clamp(min=1.0, max=100.0)
+                raw_logits = (scale * (img_feat @ self.features.T))[0]
+                logits = raw_logits
 
-            raw_std = float(raw_logits.std().item()) if raw_logits.numel() > 1 else 0.0
+                raw_std = float(raw_logits.std().item()) if raw_logits.numel() > 1 else 0.0
 
-            # Capture compact location-independent visual logits cache for instant future reranking
-            raw_k = min(int(cache_top_k), len(self.labels))
-            raw_top_vals, raw_top_idx = raw_logits.topk(raw_k)
-            if len(self.labels) > raw_k:
-                tail_mask = self.torch.ones(len(self.labels), dtype=self.torch.bool, device=raw_logits.device)
-                tail_mask[raw_top_idx] = False
-                tail_lse: float | None = round(float(self.torch.logsumexp(raw_logits[tail_mask], dim=0).item()), 5)
-            else:
-                tail_lse = None
-            raw_cache: dict[str, Any] = {
-                'version': 1,
-                'score_type': 'zeroshot',
-                'raw_std': round(raw_std, 6),
-                'tail_lse': tail_lse,
-                'entries': [
-                    [self.labels[int(idx)]['scientific'], round(float(val), 5)]
-                    for val, idx in zip(raw_top_vals.cpu().tolist(), raw_top_idx.cpu().tolist())
-                ],
-            }
+                # Capture compact location-independent visual logits cache for instant future reranking
+                raw_k = min(int(cache_top_k), len(self.labels))
+                raw_top_vals, raw_top_idx = raw_logits.topk(raw_k)
+                if len(self.labels) > raw_k:
+                    tail_mask = self.torch.ones(len(self.labels), dtype=self.torch.bool, device=raw_logits.device)
+                    tail_mask[raw_top_idx] = False
+                    tail_lse: float | None = round(float(self.torch.logsumexp(raw_logits[tail_mask], dim=0).item()), 5)
+                    del tail_mask
+                else:
+                    tail_lse = None
+                raw_cache: dict[str, Any] = {
+                    'version': 1,
+                    'score_type': 'zeroshot',
+                    'raw_std': round(raw_std, 6),
+                    'tail_lse': tail_lse,
+                    'entries': [
+                        [self.labels[int(idx)]['scientific'], round(float(val), 5)]
+                        for val, idx in zip(raw_top_vals.cpu().tolist(), raw_top_idx.cpu().tolist())
+                    ],
+                }
+                del raw_top_vals, raw_top_idx
 
-            boosted_indices: set[int] = set()
-            regional_source = ''
-            active_mask = None
-            if use_regional_prior:
-                boost, regional_source = compute_regional_logit_boost(
-                    raw_std,
-                    has_ebird=bool(local_species),
-                    has_realm=bool(realm),
-                )
-                if local_species and boost > 0.0:
-                    active_mask = self._get_species_set_bias(local_species)
-                    logits = raw_logits + boost * active_mask
-                    boosted_indices = set(
-                        self.torch.nonzero(active_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
+                boosted_indices: frozenset[int] = frozenset()
+                regional_source = ''
+                active_mask = None
+                if use_regional_prior:
+                    boost, regional_source = compute_regional_logit_boost(
+                        raw_std,
+                        has_ebird=bool(local_species),
+                        has_realm=bool(realm),
                     )
-                elif realm and boost > 0.0:
-                    active_mask = self._get_realm_bias(realm)
-                    logits = raw_logits + boost * active_mask
-                    boosted_indices = set(
-                        self.torch.nonzero(active_mask > 0.5, as_tuple=False).flatten().cpu().tolist()
-                    )
+                    if local_species and boost > 0.0:
+                        active_mask, boosted_indices = self._get_species_set_bias(local_species)
+                        logits = raw_logits + boost * active_mask
+                    elif realm and boost > 0.0:
+                        active_mask, boosted_indices = self._get_realm_bias(realm)
+                        logits = raw_logits + boost * active_mask
 
-            probs = logits.softmax(dim=-1)
-            pool_k = min(max(int(top_k) * 8, 48), len(self.labels))
-            values, indices = probs.topk(pool_k)
-            cand_indices = indices.cpu().tolist()
-            cand_values = values.cpu().tolist()
+                probs = logits.softmax(dim=-1)
+                pool_k = min(max(int(top_k) * 8, 48), len(self.labels))
+                values, indices = probs.topk(pool_k)
+                cand_indices = indices.cpu().tolist()
+                cand_values = values.cpu().tolist()
+                del values, indices
 
-            # Also ensure top local species from the full vocabulary are considered even if outside top-48 overall
-            if active_mask is not None and boosted_indices:
-                local_probs = probs * active_mask
-                loc_k = min(int(top_k), len(boosted_indices))
-                if loc_k > 0:
-                    lv, li = local_probs.topk(loc_k)
-                    seen_i = set(cand_indices)
-                    for val_l, idx_l in zip(lv.cpu().tolist(), li.cpu().tolist()):
-                        if idx_l not in seen_i and idx_l in boosted_indices:
-                            seen_i.add(idx_l)
-                            cand_indices.append(idx_l)
-                            cand_values.append(val_l)
+                # Also ensure top local species from the full vocabulary are considered even if outside top-48 overall
+                if active_mask is not None and boosted_indices:
+                    local_probs = probs * active_mask
+                    loc_k = min(int(top_k), len(boosted_indices))
+                    if loc_k > 0:
+                        lv, li = local_probs.topk(loc_k)
+                        seen_i = set(cand_indices)
+                        for val_l, idx_l in zip(lv.cpu().tolist(), li.cpu().tolist()):
+                            if idx_l not in seen_i and idx_l in boosted_indices:
+                                seen_i.add(idx_l)
+                                cand_indices.append(idx_l)
+                                cand_values.append(val_l)
+                        del lv, li
+                    del local_probs
+                del img_feat, raw_logits, logits, probs
+        finally:
+            del tensor
 
         pool: list[dict[str, Any]] = []
         for v, idx in zip(cand_values, cand_indices):

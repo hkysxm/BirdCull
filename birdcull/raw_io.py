@@ -213,6 +213,7 @@ def _decode_raw_native_unlocked(path: Path, full: bool = False) -> Image.Image:
             user_flip=0,
         )
         image = Image.fromarray(rgb)
+        del rgb
         div = 1 if full else 2
         cw = int(getattr(sizes, 'crop_width', 0) or 0)
         ch = int(getattr(sizes, 'crop_height', 0) or 0)
@@ -221,8 +222,13 @@ def _decode_raw_native_unlocked(path: Path, full: bool = False) -> Image.Image:
         if cw > 0 and ch > 0 and 0 <= cl < sizes.width and 0 <= ct < sizes.height:
             bounds = (cl // div, ct // div, (cl + cw) // div, (ct + ch) // div)
             if bounds[2] <= image.width and bounds[3] <= image.height and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
-                image = image.crop(bounds)
-        image = _apply_libraw_flip(image, flip)
+                cropped = image.crop(bounds)
+                image.close()
+                image = cropped
+        flipped = _apply_libraw_flip(image, flip)
+        if flipped is not image:
+            image.close()
+            image = flipped
         image.info['decode_source'] = 'RAW 原生完整解码' if full else 'RAW 半尺寸解码预览'
         image.info['orig_size'] = (orig_w or image.width, orig_h or image.height)
         return image

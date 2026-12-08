@@ -67,8 +67,13 @@ class Photo:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> 'Photo':
+        import copy
+
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in valid_fields}
+        for mut_key in ('birds', 'location', 'exif', 'feature'):
+            if mut_key in filtered and filtered[mut_key] is not None:
+                filtered[mut_key] = copy.deepcopy(filtered[mut_key])
         photo = cls(**filtered)
         if not isinstance(photo.birds, list):
             photo.birds = []

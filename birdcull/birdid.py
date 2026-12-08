@@ -1082,6 +1082,7 @@ class BirdAnalysisEngine:
                     )
                 boxes.append(entry)
 
+            del results
         return filter_boxes(boxes, image.size, self.min_area)
 
     def classify_with_cache(
@@ -1141,16 +1142,22 @@ class BirdAnalysisEngine:
 
         assert self.processor is not None and self.classifier_model is not None
         inputs = self.processor(images=crop, return_tensors='pt').to(self.device)
-        with self.torch.inference_mode():
-            probs = self.classifier_model(**inputs).logits.softmax(dim=-1)[0]
-        values, indices = probs.topk(min(24, probs.shape[0]))
+        try:
+            with self.torch.inference_mode():
+                probs = self.classifier_model(**inputs).logits.softmax(dim=-1)[0]
+                values, indices = probs.topk(min(24, probs.shape[0]))
+                val_list = values.cpu().tolist()
+                idx_list = indices.cpu().tolist()
+                del probs, values, indices
+        finally:
+            del inputs
         raw = [
             {
                 **bilingual(self.classifier_model.config.id2label[int(i)]),
                 'confidence': float(v),
                 'score_type': 'supervised',
             }
-            for v, i in zip(values.cpu().tolist(), indices.cpu().tolist())
+            for v, i in zip(val_list, idx_list)
         ]
         cands = _rerank_supervised_candidates(
             raw, location, self.use_regional_prior, local_species=local_species, top_k=5

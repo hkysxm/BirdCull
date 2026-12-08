@@ -39,9 +39,14 @@ def _exposure_lut_tuple(ev_hundredths: int) -> tuple[int, ...]:
 def apply_exposure_ev(image: Image.Image, ev: float) -> Image.Image:
     """Return a preview-adjusted RGB copy using a fast 256-entry LUT (originals untouched)."""
     ev = clamp_ev(ev)
-    rgb = image.convert('RGB') if image.mode != 'RGB' else image
-    if abs(ev) < 1e-3:
-        return rgb.copy()
-    lut = list(_exposure_lut_tuple(int(round(ev * 100))))
-    # Apply identical exposure curve across R, G, B channels via C-speed PIL point()
-    return rgb.point(lut * 3)
+    converted = image.mode != 'RGB'
+    rgb = image.convert('RGB') if converted else image
+    try:
+        if abs(ev) < 1e-3:
+            return rgb.copy()
+        lut = list(_exposure_lut_tuple(int(round(ev * 100))))
+        # Apply identical exposure curve across R, G, B channels via C-speed PIL point()
+        return rgb.point(lut * 3)
+    finally:
+        if converted:
+            rgb.close()

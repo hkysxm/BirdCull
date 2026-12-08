@@ -89,20 +89,20 @@ def _fixed_tangent_energy(dx: np.ndarray, dy: np.ndarray, d: int = 2) -> tuple[n
     inv_s2 = 0.70710678
 
     ey = np.zeros((h, w), dtype=np.float32)
-    ey[sl] = dy[d : h - d, 2 * d : w] * dy[d : h - d, 0 : w - 2 * d]
+    np.multiply(dy[d : h - d, 2 * d : w], dy[d : h - d, 0 : w - 2 * d], out=ey[sl])
 
     ex = np.zeros((h, w), dtype=np.float32)
-    ex[sl] = dx[2 * d : h, d : w - d] * dx[0 : h - 2 * d, d : w - d]
+    np.multiply(dx[2 * d : h, d : w - d], dx[0 : h - 2 * d, d : w - d], out=ex[sl])
 
-    g2 = (dx + dy) * inv_s2
-    e2 = np.zeros((h, w), dtype=np.float32)
-    e2[sl] = g2[d - dd : h - d - dd, d + dd : w - d + dd] * g2[d + dd : h - d + dd, d - dd : w - d - dd]
-
-    g3 = (dx - dy) * inv_s2
-    e3 = np.zeros((h, w), dtype=np.float32)
-    e3[sl] = g3[d + dd : h - d + dd, d + dd : w - d + dd] * g3[d - dd : h - d - dd, d - dd : w - d - dd]
-
-    return 0.5 * (ex + ey + e2 + e3), ex, ey
+    total = ex + ey
+    g_diag = (dx + dy) * np.float32(inv_s2)
+    total[sl] += g_diag[d - dd : h - d - dd, d + dd : w - d + dd] * g_diag[d + dd : h - d + dd, d - dd : w - d - dd]
+    np.subtract(dx, dy, out=g_diag)
+    g_diag *= np.float32(inv_s2)
+    total[sl] += g_diag[d + dd : h - d + dd, d + dd : w - d + dd] * g_diag[d - dd : h - d - dd, d - dd : w - d - dd]
+    del g_diag
+    total *= np.float32(0.5)
+    return total, ex, ey
 
 
 def _estimate_noise_sigma(
@@ -133,6 +133,10 @@ def _estimate_noise_sigma(
         m2_vals = m2_sq.ravel()
     if r_vals.size < 16:
         return 0.0
+    if r_vals.size > 120_000:
+        step = r_vals.size // 100_000
+        r_vals = r_vals[::step]
+        m2_vals = m2_vals[::step]
     smooth_thr = float(np.percentile(m2_vals, 45))
     smooth_r = r_vals[m2_vals <= smooth_thr]
     if smooth_r.size < 16:
@@ -150,6 +154,7 @@ def _compute_focus_maps(sample: Image.Image, active: np.ndarray) -> dict[str, An
     g2 = np.asarray(gray_im.filter(ImageFilter.GaussianBlur(2.2)), dtype=np.float32)
     gx1_sq, gy1_sq, m1_sq = _grad_sq(g1)
     gx2_sq, gy2_sq, m2_sq = _grad_sq(g2)
+    del g1, g2
 
     raw_sigma = _estimate_noise_sigma(gray_raw, m2_sq, active)
     # Real photographic sensor luma noise stays <= ~22 gray levels (even at ISO 51200);
@@ -158,6 +163,10 @@ def _compute_focus_maps(sample: Image.Image, active: np.ndarray) -> dict[str, An
 
     a_m1_sq = m1_sq[active]
     a_m2_sq = m2_sq[active]
+    if a_m2_sq.size > 120_000:
+        step = a_m2_sq.size // 100_000
+        a_m1_sq = a_m1_sq[::step]
+        a_m2_sq = a_m2_sq[::step]
     q_thr = float(np.percentile(a_m2_sq, 35)) if a_m2_sq.size else 0.0
     q_mask = a_m2_sq <= q_thr
     if int(q_mask.sum()) >= 24:
@@ -214,25 +223,49 @@ def _compute_focus_maps(sample: Image.Image, active: np.ndarray) -> dict[str, An
     }
 
 
+def _box_sums_grid(
+    arr: np.ndarray,
+    y0s: np.ndarray,
+    y1s: np.ndarray,
+    x0s: np.ndarray,
+    x1s: np.ndarray,
+) -> np.ndarray:
+    """Compute exact 2D box sums for every ``(y0:y1, x0:x1)`` tile in one vectorized integral pass."""
+    h, w = arr.shape
+    ii = np.empty((h + 1, w + 1), dtype=np.float64)
+    ii[0, :] = 0.0
+    ii[:, 0] = 0.0
+    np.cumsum(arr, axis=0, dtype=np.float64, out=ii[1:, 1:])
+    np.cumsum(ii[1:, 1:], axis=1, out=ii[1:, 1:])
+    return (
+        ii[np.ix_(y1s, x1s)]
+        - ii[np.ix_(y0s, x1s)]
+        - ii[np.ix_(y1s, x0s)]
+        + ii[np.ix_(y0s, x0s)]
+    )
+
+
 def _compute_high_iso_maps(gray_im: Image.Image, active: np.ndarray) -> dict[str, Any]:
-    """Build unbiased high-ISO tangential cross-correlation maps (``sigma=0.70`` vs ``sigma=2.4``)."""
+    """Build unbiased high-ISO tangential cross-correlation maps (``sigma=0.70`` vs ``sigma=2.4``).
+
+    Retains only the active lag channel (``d=3`` for clumpy camera NR, ``d=2`` otherwise)
+    so peak memory stays compact even on 2400px native 1:1 close-up crops.
+    """
     ga = np.asarray(gray_im.filter(ImageFilter.GaussianBlur(0.70)), dtype=np.float32)
     gb = np.asarray(gray_im.filter(ImageFilter.GaussianBlur(2.4)), dtype=np.float32)
     dxa, dya = _signed_grad(ga)
     dxb, dyb = _signed_grad(gb)
-
-    ea2, exa2, eya2 = _fixed_tangent_energy(dxa, dya, d=2)
-    eb2, exb2, eyb2 = _fixed_tangent_energy(dxb, dyb, d=2)
-    ea3, exa3, eya3 = _fixed_tangent_energy(dxa, dya, d=3)
-    eb3, exb3, eyb3 = _fixed_tangent_energy(dxb, dyb, d=3)
+    del ga, gb
 
     ma2 = dxa * dxa + dya * dya
     mb2 = dxb * dxb + dyb * dyb
     mb2_act = mb2[active]
     ma2_act = ma2[active]
     if mb2_act.size >= 64:
-        q_b_thr = float(np.percentile(mb2_act, 50))
-        q_a_thr = float(np.percentile(ma2_act, 65))
+        mb2_s = mb2_act[:: max(1, mb2_act.size // 100_000)]
+        ma2_s = ma2_act[:: max(1, ma2_act.size // 100_000)]
+        q_b_thr = float(np.percentile(mb2_s, 50))
+        q_a_thr = float(np.percentile(ma2_s, 65))
         q_mask = active & (mb2 <= q_b_thr) & (ma2 <= q_a_thr)
         if int(q_mask.sum()) < 64:
             q_mask = active
@@ -241,38 +274,59 @@ def _compute_high_iso_maps(gray_im: Image.Image, active: np.ndarray) -> dict[str
 
     def _neg_mad(arr: np.ndarray) -> float:
         v = arr[q_mask]
+        if v.size > 120_000:
+            v = v[:: v.size // 100_000]
         neg = v[v < 0.0]
         if neg.size < 24:
             return 0.0
         return float(np.median(np.abs(neg)) * 1.4826)
 
-    std_ea2 = _neg_mad(ea2)
-    std_ea3 = _neg_mad(ea3)
+    eb3, exb3, eyb3 = _fixed_tangent_energy(dxb, dyb, d=3)
     std_eb3 = _neg_mad(eb3)
-    is_clumpy = std_eb3 > max(0.30, 0.055 * max(1.0, std_ea3))
+    is_clumpy = False
+    ea3 = exa3 = eya3 = None
+    std_ea3 = 0.0
+    if std_eb3 > 0.30:
+        ea3, exa3, eya3 = _fixed_tangent_energy(dxa, dya, d=3)
+        std_ea3 = _neg_mad(ea3)
+        is_clumpy = std_eb3 > max(0.30, 0.055 * max(1.0, std_ea3))
 
-    # Quiet-zone self-energy baseline (used strictly on cross-correlation-verified high-SNR curved eyes)
-    q_self_mask = active & (mb2 <= float(np.percentile(mb2_act, 40))) if mb2_act.size >= 40 else active
-    q_ma = float(np.mean(ma2[q_self_mask])) if np.any(q_self_mask) else 0.0
-    q_mb = float(np.mean(mb2[q_self_mask])) if np.any(q_self_mask) else 0.0
+    if is_clumpy and ea3 is not None and exa3 is not None and eya3 is not None:
+        ea, exa, eya = ea3, exa3, eya3
+        eb, exb, eyb = eb3, exb3, eyb3
+        std_ea = std_ea3
+        q_ma = 0.0
+        q_mb = 0.0
+        ma2_keep: np.ndarray | None = None
+        mb2_keep: np.ndarray | None = None
+    else:
+        del eb3, exb3, eyb3, ea3, exa3, eya3
+        ea, exa, eya = _fixed_tangent_energy(dxa, dya, d=2)
+        eb, exb, eyb = _fixed_tangent_energy(dxb, dyb, d=2)
+        std_ea = _neg_mad(ea)
+        # Quiet-zone self-energy baseline (used strictly on cross-correlation-verified high-SNR curved eyes)
+        if mb2_act.size >= 40:
+            mb2_40 = float(np.percentile(mb2_act[:: max(1, mb2_act.size // 100_000)], 40))
+            q_self_mask = active & (mb2 <= mb2_40)
+        else:
+            q_self_mask = active
+        q_ma = float(np.mean(ma2[q_self_mask])) if np.any(q_self_mask) else 0.0
+        q_mb = float(np.mean(mb2[q_self_mask])) if np.any(q_self_mask) else 0.0
+        ma2_keep = ma2
+        mb2_keep = mb2
+
+    del dxa, dya, dxb, dyb, mb2_act, ma2_act, q_mask
 
     return {
-        'ea2': ea2,
-        'eb2': eb2,
-        'exa2': exa2,
-        'eya2': eya2,
-        'exb2': exb2,
-        'eyb2': eyb2,
-        'ea3': ea3,
-        'eb3': eb3,
-        'exa3': exa3,
-        'eya3': eya3,
-        'exb3': exb3,
-        'eyb3': eyb3,
-        'ma2': ma2,
-        'mb2': mb2,
-        'std_ea2': std_ea2,
-        'std_ea3': std_ea3,
+        'ea': ea,
+        'eb': eb,
+        'exa': exa,
+        'eya': eya,
+        'exb': exb,
+        'eyb': eyb,
+        'ma2': ma2_keep,
+        'mb2': mb2_keep,
+        'std_ea': std_ea,
         'std_eb3': std_eb3,
         'is_clumpy': is_clumpy,
         'q_ma': q_ma,
@@ -285,6 +339,65 @@ def _s_energy(e_fine: float, e_coarse: float) -> float:
     if e_fine <= 1e-3:
         return 0.0
     return max(0.0, 1.0 - max(0.0, e_coarse) / e_fine)
+
+
+def _score_high_iso_means(
+    n_sub: float,
+    m_ea: float,
+    m_eb: float,
+    pxa: float,
+    pya: float,
+    pxb: float,
+    pyb: float,
+    *,
+    is_clumpy: bool,
+    std_ea: float,
+    std_eb3: float,
+    q_ma: float,
+    q_mb: float,
+    m_ma: float = 0.0,
+    m_mb: float = 0.0,
+) -> tuple[float, float, float]:
+    """Convert tile mean cross-correlation energies into ``(score_0_100, struct_e, detail_e)``."""
+    if n_sub < 24.0:
+        return 0.0, 0.0, 0.0
+    if is_clumpy:
+        eff_n = max(2.0, n_sub / 64.0)
+        fl = max(0.9, 3.6 * std_ea / math.sqrt(eff_n))
+    else:
+        eff_n = max(4.0, n_sub / 10.0)
+        fl = max(0.7, 3.0 * std_ea / math.sqrt(eff_n))
+
+    se = max(0.0, m_eb) + 0.35 * max(0.0, m_ea)
+    det_e = max(0.0, m_ea)
+    if m_ea <= fl * 0.55:
+        return 0.0, se, det_e
+
+    s_iso = _s_energy(m_ea, m_eb)
+    # On small curved sharp eyes/catchlights (high SNR excess, non-clumpy), lag-2 4px chord
+    # slightly attenuates tight curves; self-energy excess recovers exact eye sharpness safely
+    # because the tile already passed the unbiased cross-correlation gate (m_ea > fl).
+    if not is_clumpy and m_ea > fl:
+        n_ma = m_ma - q_ma
+        if n_ma > max(15.0, 1.8 * q_ma):
+            n_mb = max(0.0, m_mb - q_mb)
+            s_self = _s_energy(n_ma, n_mb)
+            if s_self > s_iso:
+                s_iso = s_self
+
+    s_dir = s_iso
+    eb_gate = max(0.6, 2.0 * std_eb3)
+    if pxb > eb_gate and pyb > eb_gate and min(pxb, pyb) >= 0.25 * max(pxb, pyb):
+        sx = _s_energy(pxa, pxb) if pxa > fl * 0.2 else 0.0
+        sy = _s_energy(pya, pyb) if pya > fl * 0.2 else 0.0
+        s_dir = 0.55 * s_iso + 0.45 * min(sx, sy)
+
+    sig_ratio = m_ea / max(0.4, fl)
+    sig_gate = min(1.0, max(0.0, (sig_ratio - 0.60) / 1.45))
+    abs_gate = min(1.0, math.sqrt(max(0.0, m_ea)) / 1.4)
+    s_eff = max(0.0, s_dir - 0.21)
+    acut = 100.0 * (1.0 - math.exp(-4.5 * (s_eff ** 1.50)))
+    return float(min(100.0, max(0.0, sig_gate * abs_gate * acut))), se, det_e
 
 
 def _score_high_iso_tile(
@@ -301,57 +414,33 @@ def _score_high_iso_tile(
         return 0.0, 0.0, 0.0
 
     is_clumpy = bool(hmaps['is_clumpy'])
-    if is_clumpy:
-        m_ea = float(np.mean(hmaps['ea3'][y0:y1, x0:x1][sub_mask]))
-        m_eb = float(np.mean(hmaps['eb3'][y0:y1, x0:x1][sub_mask]))
-        pxa = float(np.mean(hmaps['exa3'][y0:y1, x0:x1][sub_mask]))
-        pya = float(np.mean(hmaps['eya3'][y0:y1, x0:x1][sub_mask]))
-        pxb = float(np.mean(hmaps['exb3'][y0:y1, x0:x1][sub_mask]))
-        pyb = float(np.mean(hmaps['eyb3'][y0:y1, x0:x1][sub_mask]))
-        eff_n = max(2.0, n_sub / 64.0)
-        fl = max(0.9, 3.6 * float(hmaps['std_ea3']) / math.sqrt(eff_n))
-    else:
-        m_ea = float(np.mean(hmaps['ea2'][y0:y1, x0:x1][sub_mask]))
-        m_eb = float(np.mean(hmaps['eb2'][y0:y1, x0:x1][sub_mask]))
-        pxa = float(np.mean(hmaps['exa2'][y0:y1, x0:x1][sub_mask]))
-        pya = float(np.mean(hmaps['eya2'][y0:y1, x0:x1][sub_mask]))
-        pxb = float(np.mean(hmaps['exb2'][y0:y1, x0:x1][sub_mask]))
-        pyb = float(np.mean(hmaps['eyb2'][y0:y1, x0:x1][sub_mask]))
-        eff_n = max(4.0, n_sub / 10.0)
-        fl = max(0.7, 3.0 * float(hmaps['std_ea2']) / math.sqrt(eff_n))
-
-    se = max(0.0, m_eb) + 0.35 * max(0.0, m_ea)
-    det_e = max(0.0, m_ea)
-    if m_ea <= fl * 0.55:
-        return 0.0, se, det_e
-
-    s_iso = _s_energy(m_ea, m_eb)
-    # On small curved sharp eyes/catchlights (high SNR excess, non-clumpy), lag-2 4px chord
-    # slightly attenuates tight curves; self-energy excess recovers exact eye sharpness safely
-    # because the tile already passed the unbiased cross-correlation gate (m_ea > fl).
-    if not is_clumpy and m_ea > fl:
-        q_ma = float(hmaps['q_ma'])
-        q_mb = float(hmaps['q_mb'])
-        n_ma = float(np.mean(hmaps['ma2'][y0:y1, x0:x1][sub_mask])) - q_ma
-        if n_ma > max(15.0, 1.8 * q_ma):
-            n_mb = max(0.0, float(np.mean(hmaps['mb2'][y0:y1, x0:x1][sub_mask])) - q_mb)
-            s_self = _s_energy(n_ma, n_mb)
-            if s_self > s_iso:
-                s_iso = s_self
-
-    s_dir = s_iso
-    eb_gate = max(0.6, 2.0 * float(hmaps['std_eb3']))
-    if pxb > eb_gate and pyb > eb_gate and min(pxb, pyb) >= 0.25 * max(pxb, pyb):
-        sx = _s_energy(pxa, pxb) if pxa > fl * 0.2 else 0.0
-        sy = _s_energy(pya, pyb) if pya > fl * 0.2 else 0.0
-        s_dir = 0.55 * s_iso + 0.45 * min(sx, sy)
-
-    sig_ratio = m_ea / max(0.4, fl)
-    sig_gate = min(1.0, max(0.0, (sig_ratio - 0.60) / 1.45))
-    abs_gate = min(1.0, math.sqrt(max(0.0, m_ea)) / 1.4)
-    s_eff = max(0.0, s_dir - 0.21)
-    acut = 100.0 * (1.0 - math.exp(-4.5 * (s_eff ** 1.50)))
-    return float(min(100.0, max(0.0, sig_gate * abs_gate * acut))), se, det_e
+    m_ea = float(np.mean(hmaps['ea'][y0:y1, x0:x1][sub_mask]))
+    m_eb = float(np.mean(hmaps['eb'][y0:y1, x0:x1][sub_mask]))
+    pxa = float(np.mean(hmaps['exa'][y0:y1, x0:x1][sub_mask]))
+    pya = float(np.mean(hmaps['eya'][y0:y1, x0:x1][sub_mask]))
+    pxb = float(np.mean(hmaps['exb'][y0:y1, x0:x1][sub_mask]))
+    pyb = float(np.mean(hmaps['eyb'][y0:y1, x0:x1][sub_mask]))
+    m_ma = 0.0
+    m_mb = 0.0
+    if not is_clumpy and hmaps['ma2'] is not None and hmaps['mb2'] is not None:
+        m_ma = float(np.mean(hmaps['ma2'][y0:y1, x0:x1][sub_mask]))
+        m_mb = float(np.mean(hmaps['mb2'][y0:y1, x0:x1][sub_mask]))
+    return _score_high_iso_means(
+        float(n_sub),
+        m_ea,
+        m_eb,
+        pxa,
+        pya,
+        pxb,
+        pyb,
+        is_clumpy=is_clumpy,
+        std_ea=float(hmaps['std_ea']),
+        std_eb3=float(hmaps['std_eb3']),
+        q_ma=float(hmaps['q_ma']),
+        q_mb=float(hmaps['q_mb']),
+        m_ma=m_ma,
+        m_mb=m_mb,
+    )
 
 
 def _score_high_iso_patches(
@@ -360,22 +449,66 @@ def _score_high_iso_patches(
     scale: float = 1.0,
     min_cov: float = 0.38,
 ) -> tuple[float, float, list[float], float]:
-    """Evaluate local patches inside ``active`` using the High-ISO unbiased channel."""
+    """Evaluate local patches inside ``active`` using exact integral-image box means."""
     mh, mw = active.shape
     patch = max(24, min(64, min(mw, mh) // 5))
     stride = max(12, patch // 2)
-    candidates: list[tuple[float, float, float, float, float]] = []
 
-    for y0 in range(0, max(1, mh - patch + 1), stride):
-        y1 = min(mh, y0 + patch)
-        for x0 in range(0, max(1, mw - patch + 1), stride):
-            x1 = min(mw, x0 + patch)
-            sub_m = active[y0:y1, x0:x1]
-            if sub_m.size and float(sub_m.mean()) >= min_cov:
-                sc, se, de = _score_high_iso_tile(hmaps, y0, y1, x0, x1, sub_m)
-                cx = ((x0 + x1) * 0.5 + 1.0) / scale
-                cy = ((y0 + y1) * 0.5 + 1.0) / scale
-                candidates.append((sc, se, de, cx, cy))
+    y0s = np.arange(0, max(1, mh - patch + 1), stride, dtype=np.intp)
+    x0s = np.arange(0, max(1, mw - patch + 1), stride, dtype=np.intp)
+    y1s = np.minimum(mh, y0s + patch)
+    x1s = np.minimum(mw, x0s + patch)
+
+    counts = _box_sums_grid(active, y0s, y1s, x0s, x1s)
+    areas = np.outer(y1s - y0s, x1s - x0s).astype(np.float64)
+    valid = (areas > 0.0) & (counts >= min_cov * areas) & (counts >= 24.0)
+
+    candidates: list[tuple[float, float, float, float, float]] = []
+    if np.any(valid):
+        inv_cnt = np.where(valid, 1.0 / np.maximum(1.0, counts), 0.0)
+        is_clumpy = bool(hmaps['is_clumpy'])
+        std_ea = float(hmaps['std_ea'])
+        std_eb3 = float(hmaps['std_eb3'])
+        q_ma = float(hmaps['q_ma'])
+        q_mb = float(hmaps['q_mb'])
+
+        def _masked_means(key: str) -> np.ndarray:
+            masked = np.where(active, hmaps[key], 0.0)
+            return _box_sums_grid(masked, y0s, y1s, x0s, x1s) * inv_cnt
+
+        g_ea = _masked_means('ea')
+        g_eb = _masked_means('eb')
+        g_pxa = _masked_means('exa')
+        g_pya = _masked_means('eya')
+        g_pxb = _masked_means('exb')
+        g_pyb = _masked_means('eyb')
+        if not is_clumpy and hmaps['ma2'] is not None and hmaps['mb2'] is not None:
+            g_ma = _masked_means('ma2')
+            g_mb = _masked_means('mb2')
+        else:
+            g_ma = g_mb = None
+
+        ys_v, xs_v = np.nonzero(valid)
+        for iy, ix in zip(ys_v.tolist(), xs_v.tolist()):
+            sc, se, de = _score_high_iso_means(
+                float(counts[iy, ix]),
+                float(g_ea[iy, ix]),
+                float(g_eb[iy, ix]),
+                float(g_pxa[iy, ix]),
+                float(g_pya[iy, ix]),
+                float(g_pxb[iy, ix]),
+                float(g_pyb[iy, ix]),
+                is_clumpy=is_clumpy,
+                std_ea=std_ea,
+                std_eb3=std_eb3,
+                q_ma=q_ma,
+                q_mb=q_mb,
+                m_ma=float(g_ma[iy, ix]) if g_ma is not None else 0.0,
+                m_mb=float(g_mb[iy, ix]) if g_mb is not None else 0.0,
+            )
+            cx = ((int(x0s[ix]) + int(x1s[ix])) * 0.5 + 1.0) / scale
+            cy = ((int(y0s[iy]) + int(y1s[iy])) * 0.5 + 1.0) / scale
+            candidates.append((sc, se, de, cx, cy))
 
     if not candidates:
         sc, _se, de = _score_high_iso_tile(hmaps, 0, mh, 0, mw, active)
@@ -397,11 +530,11 @@ def _score_high_iso_patches(
     peak_point = [round(top[0][3], 1), round(top[0][4], 1)]
 
     # Global 1D panning motion-blur penalty across noise-free X vs Y cross-correlated energies
-    g_xb = max(0.0, float(np.mean(hmaps['exb2'][active])))
-    g_yb = max(0.0, float(np.mean(hmaps['eyb2'][active])))
+    g_xb = max(0.0, float(np.mean(hmaps['exb'][active])))
+    g_yb = max(0.0, float(np.mean(hmaps['eyb'][active])))
     if g_xb > 0.35 and g_yb > 0.35 and min(g_xb, g_yb) >= 0.12 * max(g_xb, g_yb):
-        g_xa = max(0.0, float(np.mean(hmaps['exa2'][active])))
-        g_ya = max(0.0, float(np.mean(hmaps['eya2'][active])))
+        g_xa = max(0.0, float(np.mean(hmaps['exa'][active])))
+        g_ya = max(0.0, float(np.mean(hmaps['eya'][active])))
         gsx = _s_energy(g_xa, g_xb) if g_xa > 0.2 else 0.0
         gsy = _s_energy(g_ya, g_yb) if g_ya > 0.2 else 0.0
         hi_ax, lo_ax = max(gsx, gsy), min(gsx, gsy)
@@ -529,8 +662,8 @@ def _score_subject_patches(
     Returns ``(peak_score, peak_detail_energy, peak_point_xy, body_score)``.
     """
     mh, mw = active.shape
-    patch = max(16, min(96, min(mw, mh) // 4))
-    stride = max(8, patch // 2)
+    patch = max(16, min(128, min(mw, mh) // 4))
+    stride = max(8, patch // 2, max(mw, mh) // 22)
     candidates: list[tuple[float, float, float, float, float]] = []
 
     for y0 in range(0, max(1, mh - patch + 1), stride):
@@ -611,126 +744,153 @@ def assess_subject_focus(
             'iso_used': int(round(iso_val)) if iso_val is not None else None,
         }
 
-    # Preserve native 1:1 micro-contrast up to 2400px; for giant close-ups (>2400px),
-    # cap gently at 2400px so 1:1 eye texture stays sharp and fast.
+    # Preserve native 1:1 micro-contrast up to 1600px (covers virtually all wildlife bird crops);
+    # for giant frame-filling close-ups (>1600px), cap cleanly at 1600px so peak RAM & time stay tiny.
     scale = 1.0
-    if max(w, h) > 2400:
-        scale = 2400.0 / max(w, h)
+    owns_sample = False
+    if max(w, h) > 1600:
+        scale = 1600.0 / max(w, h)
         sample = image.resize((max(16, int(round(w * scale))), max(16, int(round(h * scale)))), Image.Resampling.BICUBIC)
+        owns_sample = True
     else:
         sample = image
 
-    sw, sh = sample.size
-    mask = Image.new('L', (sw, sh), 0)
-    min_dim = min(sw, sh)
-    if polygon and len(polygon) >= 3:
-        scaled_poly = [(float(px) * scale, float(py) * scale) for px, py in polygon]
-        ImageDraw.Draw(mask).polygon(scaled_poly, fill=255)
-        # Proportional erosion (~3% of short side, odd 1..17) strips YOLO11-seg's upscaled
-        # 160x160 mask-edge bleed onto razor-sharp reeds/twigs behind blurry birds.
-        erode_size = max(1, min(17, int(round(min_dim * 0.03)) | 1))
-        if erode_size > 1:
-            eroded = mask.filter(ImageFilter.MinFilter(erode_size))
-            if np.count_nonzero(np.asarray(eroded)[1:-1, 1:-1] > 0) >= 64:
-                mask = eroded
-    else:
-        # Box-only fallback already has an 11% inward margin on all four sides.
-        ImageDraw.Draw(mask).ellipse((sw * 0.11, sh * 0.11, sw * 0.89, sh * 0.89), fill=255)
-
-    active = np.asarray(mask)[1:-1, 1:-1] > 0
-    if int(active.sum()) < 24:
-        return {
-            'sharpness': 0.0,
-            'peak_sharpness': 0.0,
-            'noise_floor': 0.0,
-            'bg_contrast': 1.0,
-            'exposure': 0.0,
-            'score': 0.0,
-            'focus_status': '主体有效像素不足，无法评估',
-            'focus_point': None,
-            'used_camera_af': False,
-            'af_fusion_state': 'insufficient',
-            'focus_regime': 'low_iso',
-            'iso_used': int(round(iso_val)) if iso_val is not None else None,
-        }
-
-    maps = _compute_focus_maps(sample, active)
-    noise_floor = float(maps['noise_floor'])
-    body_energy = float(np.mean(maps['detail_energy'][active]))
-    low_peak, low_energy, low_point, low_body = _score_subject_patches(maps, active, scale=scale)
-
-    hi_w, focus_regime = _resolve_focus_regime(iso_val, maps)
-    hmaps: dict[str, Any] | None = None
-    eff_hi_w = 0.0
-    if hi_w > 0.01:
-        hmaps = _compute_high_iso_maps(maps['gray_im'], active)
-        hi_peak, hi_energy, hi_point, hi_body = _score_high_iso_patches(hmaps, active, scale=scale)
-        if hmaps['is_clumpy'] and low_peak < 68.0:
-            eff_hi_w = max(hi_w, 0.95)
-            focus_regime = 'high_iso'
+    try:
+        sw, sh = sample.size
+        mask = Image.new('L', (sw, sh), 0)
+        min_dim = min(sw, sh)
+        if polygon and len(polygon) >= 3:
+            scaled_poly = [(float(px) * scale, float(py) * scale) for px, py in polygon]
+            ImageDraw.Draw(mask).polygon(scaled_poly, fill=255)
+            # Proportional erosion (~3% of short side, odd 1..17) strips YOLO11-seg's upscaled
+            # 160x160 mask-edge bleed onto razor-sharp reeds/twigs behind blurry birds.
+            erode_size = max(1, min(17, int(round(min_dim * 0.03)) | 1))
+            if erode_size > 1:
+                eroded = mask.filter(ImageFilter.MinFilter(erode_size))
+                if np.count_nonzero(np.asarray(eroded)[1:-1, 1:-1] > 0) >= 64:
+                    mask.close()
+                    mask = eroded
+                else:
+                    eroded.close()
         else:
-            eff_hi_w = hi_w
-        # When Low-ISO Crete unambiguously locks >= 68 AFTER its strict 2.55*s1_noise suppression,
-        # the edges have extreme SNR (>5x above noise, e.g. sharp eye catchlights or fine barred textures);
-        # preserve that 1px sharp lock (OOF clumpy NR stays << 68, so noise can never pass this guard).
-        if low_peak >= 68.0 and low_peak > hi_peak:
-            hi_peak_eff = low_peak
-            hi_body_eff = max(hi_body, low_body)
-            hi_energy_eff = max(hi_energy, low_energy)
-            hi_point_eff = low_point
+            # Box-only fallback already has an 11% inward margin on all four sides.
+            ImageDraw.Draw(mask).ellipse((sw * 0.11, sh * 0.11, sw * 0.89, sh * 0.89), fill=255)
+
+        active = np.asarray(mask)[1:-1, 1:-1] > 0
+        mask.close()
+        if int(active.sum()) < 24:
+            return {
+                'sharpness': 0.0,
+                'peak_sharpness': 0.0,
+                'noise_floor': 0.0,
+                'bg_contrast': 1.0,
+                'exposure': 0.0,
+                'score': 0.0,
+                'focus_status': '主体有效像素不足，无法评估',
+                'focus_point': None,
+                'used_camera_af': False,
+                'af_fusion_state': 'insufficient',
+                'focus_regime': 'low_iso',
+                'iso_used': int(round(iso_val)) if iso_val is not None else None,
+            }
+
+        maps: dict[str, Any] | None = _compute_focus_maps(sample, active)
+        noise_floor = float(maps['noise_floor'])
+        body_energy = float(np.mean(maps['detail_energy'][active]))
+        pixels = maps['gray_raw'][1:-1, 1:-1][active]
+        clipped = float(np.mean((pixels < 5.0) | (pixels > 250.0)))
+        exposure = round(max(0.0, 100.0 * (1.0 - clipped)), 1)
+        del pixels
+
+        low_peak, low_energy, low_point, low_body = _score_subject_patches(maps, active, scale=scale)
+        hi_w, focus_regime = _resolve_focus_regime(iso_val, maps)
+        hmaps: dict[str, Any] | None = None
+        eff_hi_w = 0.0
+        if hi_w > 0.01:
+            hmaps = _compute_high_iso_maps(maps['gray_im'], active)
+            hi_peak, hi_energy, hi_point, hi_body = _score_high_iso_patches(hmaps, active, scale=scale)
+            if hmaps['is_clumpy'] and low_peak < 68.0:
+                eff_hi_w = max(hi_w, 0.95)
+                focus_regime = 'high_iso'
+            else:
+                eff_hi_w = hi_w
+            # When Low-ISO Crete unambiguously locks >= 68 AFTER its strict 2.55*s1_noise suppression,
+            # the edges have extreme SNR (>5x above noise, e.g. sharp eye catchlights or fine barred textures);
+            # preserve that 1px sharp lock (OOF clumpy NR stays << 68, so noise can never pass this guard).
+            if low_peak >= 68.0 and low_peak > hi_peak:
+                hi_peak_eff = low_peak
+                hi_body_eff = max(hi_body, low_body)
+                hi_energy_eff = max(hi_energy, low_energy)
+                hi_point_eff = low_point
+            else:
+                hi_peak_eff = hi_peak
+                hi_body_eff = hi_body
+                hi_energy_eff = hi_energy
+                hi_point_eff = hi_point
+            peak_score = (1.0 - eff_hi_w) * low_peak + eff_hi_w * hi_peak_eff
+            peak_energy = (1.0 - eff_hi_w) * low_energy + eff_hi_w * hi_energy_eff
+            body_score = (1.0 - eff_hi_w) * low_body + eff_hi_w * hi_body_eff
+            detected_peak_point = hi_point_eff if eff_hi_w >= 0.5 else low_point
+            if eff_hi_w >= 0.5 and not (low_peak >= 68.0 and low_peak > hi_peak):
+                body_energy = max(0.0, float(np.mean(hmaps['ea'][active])))
         else:
-            hi_peak_eff = hi_peak
-            hi_body_eff = hi_body
-            hi_energy_eff = hi_energy
-            hi_point_eff = hi_point
-        peak_score = (1.0 - eff_hi_w) * low_peak + eff_hi_w * hi_peak_eff
-        peak_energy = (1.0 - eff_hi_w) * low_energy + eff_hi_w * hi_energy_eff
-        body_score = (1.0 - eff_hi_w) * low_body + eff_hi_w * hi_body_eff
-        detected_peak_point = hi_point_eff if eff_hi_w >= 0.5 else low_point
-        if eff_hi_w >= 0.5 and not (low_peak >= 68.0 and low_peak > hi_peak):
-            body_energy = max(0.0, float(np.mean(hmaps['ea3' if hmaps['is_clumpy'] else 'ea2'][active])))
-    else:
-        peak_score, peak_energy, detected_peak_point, body_score = low_peak, low_energy, low_point, low_body
+            peak_score, peak_energy, detected_peak_point, body_score = low_peak, low_energy, low_point, low_body
 
-    peak_point = list(detected_peak_point)
+        peak_point = list(detected_peak_point)
 
-    # Evaluate sharpness at camera shooting AF point using the exact same ISO regime
-    mh, mw = active.shape
-    used_camera_af = False
-    af_score: float | None = None
-    af_energy: float | None = None
-    af_pt_coords: list[float] | None = None
-    if af_point_local is not None:
-        ax_s = float(af_point_local[0]) * scale - 1.0
-        ay_s = float(af_point_local[1]) * scale - 1.0
-        if 0.0 <= ax_s < mw and 0.0 <= ay_s < mh:
-            rad = max(14, min(64, int(min(mw, mh) * 0.14)))
-            x0, x1 = max(0, int(ax_s - rad)), min(mw, int(ax_s + rad))
-            y0, y1 = max(0, int(ay_s - rad)), min(mh, int(ay_s + rad))
-            sub_m = active[y0:y1, x0:x1]
-            if int(sub_m.sum()) >= 24:
-                def _eval_af_box(by0: int, by1: int, bx0: int, bx1: int, bm: np.ndarray) -> tuple[float, float]:
-                    lsc, _lse, lde = _score_tile(maps, by0, by1, bx0, bx1, bm)
-                    if hmaps is not None and eff_hi_w > 0.01:
-                        hsc, _hse, hde = _score_high_iso_tile(hmaps, by0, by1, bx0, bx1, bm)
-                        return (1.0 - eff_hi_w) * lsc + eff_hi_w * hsc, (1.0 - eff_hi_w) * lde + eff_hi_w * hde
-                    return lsc, lde
+        # Evaluate sharpness at camera shooting AF point using the exact same ISO regime
+        mh, mw = active.shape
+        used_camera_af = False
+        af_score: float | None = None
+        af_energy: float | None = None
+        af_pt_coords: list[float] | None = None
+        if af_point_local is not None:
+            ax_s = float(af_point_local[0]) * scale - 1.0
+            ay_s = float(af_point_local[1]) * scale - 1.0
+            if 0.0 <= ax_s < mw and 0.0 <= ay_s < mh:
+                rad = max(14, min(64, int(min(mw, mh) * 0.14)))
+                x0, x1 = max(0, int(ax_s - rad)), min(mw, int(ax_s + rad))
+                y0, y1 = max(0, int(ay_s - rad)), min(mh, int(ay_s + rad))
+                sub_m = active[y0:y1, x0:x1]
+                if int(sub_m.sum()) >= 24:
+                    def _eval_af_box(by0: int, by1: int, bx0: int, bx1: int, bm: np.ndarray) -> tuple[float, float]:
+                        assert maps is not None
+                        lsc, _lse, lde = _score_tile(maps, by0, by1, bx0, bx1, bm)
+                        if hmaps is not None and eff_hi_w > 0.01:
+                            hsc, _hse, hde = _score_high_iso_tile(hmaps, by0, by1, bx0, bx1, bm)
+                            return (1.0 - eff_hi_w) * lsc + eff_hi_w * hsc, (1.0 - eff_hi_w) * lde + eff_hi_w * hde
+                        return lsc, lde
 
-                # Score whole AF window and best sub-quadrant (handles eyes inside larger AF boxes)
-                af_sc, af_de = _eval_af_box(y0, y1, x0, x1, sub_m)
-                if (y1 - y0) >= 40 and (x1 - x0) >= 40:
-                    my, mx = (y0 + y1) // 2, (x0 + x1) // 2
-                    for qy0, qy1 in ((y0, my), (my, y1)):
-                        for qx0, qx1 in ((x0, mx), (mx, x1)):
-                            qm = active[qy0:qy1, qx0:qx1]
-                            if int(qm.sum()) >= 24:
-                                qsc, qde = _eval_af_box(qy0, qy1, qx0, qx1, qm)
-                                if qsc > af_sc:
-                                    af_sc, af_de = qsc, qde
-                af_score = af_sc
-                af_energy = af_de
-                used_camera_af = True
-                af_pt_coords = [round(float(af_point_local[0]), 1), round(float(af_point_local[1]), 1)]
+                    # Score whole AF window and best sub-quadrant (handles eyes inside larger AF boxes)
+                    af_sc, af_de = _eval_af_box(y0, y1, x0, x1, sub_m)
+                    if (y1 - y0) >= 40 and (x1 - x0) >= 40:
+                        my, mx = (y0 + y1) // 2, (x0 + x1) // 2
+                        for qy0, qy1 in ((y0, my), (my, y1)):
+                            for qx0, qx1 in ((x0, mx), (mx, x1)):
+                                qm = active[qy0:qy1, qx0:qx1]
+                                if int(qm.sum()) >= 24:
+                                    qsc, qde = _eval_af_box(qy0, qy1, qx0, qx1, qm)
+                                    if qsc > af_sc:
+                                        af_sc, af_de = qsc, qde
+                    af_score = af_sc
+                    af_energy = af_de
+                    used_camera_af = True
+                    af_pt_coords = [round(float(af_point_local[0]), 1), round(float(af_point_local[1]), 1)]
+
+        # Release all subject focus maps BEFORE allocating background ring maps to keep peak RAM low
+        if maps is not None:
+            try:
+                maps['gray_im'].close()
+            except Exception:
+                pass
+            maps.clear()
+            maps = None
+        if hmaps is not None:
+            hmaps.clear()
+            hmaps = None
+    finally:
+        if owns_sample:
+            sample.close()
 
     af_fusion_state = 'detected_only'
     if af_score is not None and af_energy is not None and af_pt_coords is not None:
@@ -766,53 +926,99 @@ def assess_subject_focus(
         eff_peak_score = peak_score
         eff_peak_energy = peak_energy
 
-    # Apples-to-apples background ring sharpness comparison (same ISO regime!)
+    # Apples-to-apples background ring sharpness comparison (same ISO regime, strip-optimized for huge boxes!)
+    def _score_bg_region(reg_im: Image.Image, reg_mask: np.ndarray) -> float:
+        if int(reg_mask.sum()) < 64:
+            return 0.0
+        if eff_hi_w >= 0.98:
+            rgray = reg_im.convert('L')
+            try:
+                rhmaps = _compute_high_iso_maps(rgray, reg_mask)
+                sc, _bhd, _bhp, _bhb = _score_high_iso_patches(rhmaps, reg_mask, scale=scale, min_cov=0.25)
+                rhmaps.clear()
+                return float(sc)
+            finally:
+                rgray.close()
+        rmaps = _compute_focus_maps(reg_im, reg_mask)
+        rgray = rmaps['gray_im']
+        sc_low, _bg_det, _bg_pt, _bg_body = _score_subject_patches(rmaps, reg_mask, scale=scale, min_cov=0.25)
+        rmaps.clear()
+        try:
+            if eff_hi_w > 0.01:
+                rhmaps = _compute_high_iso_maps(rgray, reg_mask)
+                sc_hi, _bhd, _bhp, _bhb = _score_high_iso_patches(rhmaps, reg_mask, scale=scale, min_cov=0.25)
+                rhmaps.clear()
+                return float((1.0 - eff_hi_w) * sc_low + eff_hi_w * sc_hi)
+            return float(sc_low)
+        finally:
+            rgray.close()
+
     bg_contrast = 1.0
     bg_score = 0.0
     if context_image is not None and context_box is not None:
         bx1, by1, bx2, by2 = context_box
-        pad_x = max(16, int((bx2 - bx1) * 0.28))
-        pad_y = max(16, int((by2 - by1) * 0.28))
+        pad_x = min(220, max(16, int((bx2 - bx1) * 0.28)))
+        pad_y = min(220, max(16, int((by2 - by1) * 0.28)))
         rx1 = max(0, bx1 - pad_x)
         ry1 = max(0, by1 - pad_y)
         rx2 = min(context_image.width, bx2 + pad_x)
         ry2 = min(context_image.height, by2 + pad_y)
         if rx2 - rx1 > (bx2 - bx1) + 12 and ry2 - ry1 > (by2 - by1) + 12:
-            ring_crop = context_image.crop((rx1, ry1, rx2, ry2))
-            try:
-                if scale < 1.0:
-                    ring_crop = ring_crop.resize(
-                        (max(24, int(round(ring_crop.width * scale))), max(24, int(round(ring_crop.height * scale)))),
-                        Image.Resampling.BICUBIC,
-                    )
-                rw, rh = ring_crop.size
-                if rw >= 16 and rh >= 16:
-                    ring_mask = np.ones((rh - 2, rw - 2), dtype=bool)
-                    ix1 = max(0, int(round((bx1 - rx1) * scale)) - 1)
-                    iy1 = max(0, int(round((by1 - ry1) * scale)) - 1)
-                    ix2 = min(rw - 2, int(round((bx2 - rx1) * scale)) + 1)
-                    iy2 = min(rh - 2, int(round((by2 - ry1) * scale)) + 1)
-                    ring_mask[iy1:iy2, ix1:ix2] = False
-                    if int(ring_mask.sum()) >= 64:
-                        ring_maps = _compute_focus_maps(ring_crop, ring_mask)
-                        bg_low, _bg_det, _bg_pt, _bg_body = _score_subject_patches(
-                            ring_maps, ring_mask, scale=scale, min_cov=0.25
-                        )
-                        if eff_hi_w > 0.01:
-                            ring_hmaps = _compute_high_iso_maps(ring_maps['gray_im'], ring_mask)
-                            bg_hi, _bhd, _bhp, _bhb = _score_high_iso_patches(
-                                ring_hmaps, ring_mask, scale=scale, min_cov=0.25
+            scaled_ring_pixels = int(round((rx2 - rx1) * scale)) * int(round((ry2 - ry1) * scale))
+            if scaled_ring_pixels > 900_000:
+                # For large close-ups, score only the 4 thin background strips around the box
+                # instead of filtering millions of ignored interior subject pixels!
+                strips = [
+                    (rx1, ry1, rx2, by1),
+                    (rx1, by2, rx2, ry2),
+                    (rx1, by1, bx1, by2),
+                    (bx2, by1, rx2, by2),
+                ]
+                strip_scores: list[float] = []
+                for sx1, sy1, sx2, sy2 in strips:
+                    if (sx2 - sx1) < 20 or (sy2 - sy1) < 20:
+                        continue
+                    scrop = context_image.crop((sx1, sy1, sx2, sy2))
+                    try:
+                        if scale < 1.0:
+                            r_scrop = scrop.resize(
+                                (max(16, int(round(scrop.width * scale))), max(16, int(round(scrop.height * scale)))),
+                                Image.Resampling.BICUBIC,
                             )
-                            bg_score = (1.0 - eff_hi_w) * bg_low + eff_hi_w * bg_hi
-                        else:
-                            bg_score = bg_low
-                        bg_contrast = round((eff_peak_score + 8.0) / (bg_score + 8.0), 2)
-            finally:
-                ring_crop.close()
-
-    pixels = maps['gray_raw'][1:-1, 1:-1][active]
-    clipped = float(np.mean((pixels < 5.0) | (pixels > 250.0)))
-    exposure = round(max(0.0, 100.0 * (1.0 - clipped)), 1)
+                            scrop.close()
+                            scrop = r_scrop
+                        sw_s, sh_s = scrop.size
+                        if sw_s >= 16 and sh_s >= 16:
+                            smask = np.ones((sh_s - 2, sw_s - 2), dtype=bool)
+                            strip_scores.append(_score_bg_region(scrop, smask))
+                    finally:
+                        scrop.close()
+                if strip_scores:
+                    bg_score = max(strip_scores)
+                    bg_contrast = round((eff_peak_score + 8.0) / (bg_score + 8.0), 2)
+            else:
+                ring_crop = context_image.crop((rx1, ry1, rx2, ry2))
+                try:
+                    if scale < 1.0:
+                        resized_ring = ring_crop.resize(
+                            (max(24, int(round(ring_crop.width * scale))), max(24, int(round(ring_crop.height * scale)))),
+                            Image.Resampling.BICUBIC,
+                        )
+                        ring_crop.close()
+                        ring_crop = resized_ring
+                    rw, rh = ring_crop.size
+                    if rw >= 16 and rh >= 16:
+                        ring_mask = np.ones((rh - 2, rw - 2), dtype=bool)
+                        ix1 = max(0, int(round((bx1 - rx1) * scale)) - 1)
+                        iy1 = max(0, int(round((by1 - ry1) * scale)) - 1)
+                        ix2 = min(rw - 2, int(round((bx2 - rx1) * scale)) + 1)
+                        iy2 = min(rh - 2, int(round((by2 - ry1) * scale)) + 1)
+                        ring_mask[iy1:iy2, ix1:ix2] = False
+                        if int(ring_mask.sum()) >= 64:
+                            bg_score = _score_bg_region(ring_crop, ring_mask)
+                            bg_contrast = round((eff_peak_score + 8.0) / (bg_score + 8.0), 2)
+                finally:
+                    ring_crop.close()
 
     focus_miss = bg_score >= 58.0 and bg_score > raw_score + 18.0 and bg_contrast < 0.55 and raw_score < 60.0
     if focus_miss:

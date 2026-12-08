@@ -3447,6 +3447,315 @@ def test_v28_non_local_higher_than_local_still_shows_first_local_species_on_imag
     win.close()
 
 
+def test_v281_high_iso_large_crop_fast_and_accurate():
+    """Large high-ISO close-up crops + full-frame context must stay fast and separate sharp vs OOF cleanly."""
+    import time as _time
+    import numpy as np
+    from PIL import ImageFilter
+    from birdcull.focus import assess_subject_focus
+
+    rng = np.random.default_rng(20261208)
+    # Build 2000x2000 context with a 1500x1500 close-up bird crop (simulates 61MP close-up without OOM/hang)
+    w, h = 2000, 2000
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = np.full((h, w, 3), 92.0, dtype=np.float32)
+    # Sharp fine feather texture inside [250:1750, 250:1750]
+    box = (250, 250, 1750, 1750)
+    cx, cy = 1000.0, 1000.0
+    r = np.hypot(xx - cx, yy - cy)
+    feathers = (
+        28.0 * np.sin(xx * 0.42 + 0.15 * np.sin(yy * 0.08))
+        + 18.0 * np.cos(yy * 0.36 - 0.1 * xx)
+    ) * (r < 620.0)
+    # Dark glossy bird eye highlight
+    eye = np.exp(-((xx - 860.0) ** 2 + (yy - 860.0) ** 2) / (2.0 * 14.0 ** 2)) * (-70.0)
+    spec = np.exp(-((xx - 855.0) ** 2 + (yy - 855.0) ** 2) / (2.0 * 3.5 ** 2)) * 165.0
+    sharp_clean = np.clip(base + (feathers + eye + spec)[..., None], 0, 255).astype(np.uint8)
+    sharp_ctx_im = Image.fromarray(sharp_clean, mode='RGB')
+    # Add heavy ISO 12800 sensor noise AFTER optical imaging
+    noise = rng.normal(0.0, 15.0, size=(h, w, 3)).astype(np.float32)
+    sharp_noisy = Image.fromarray(np.clip(sharp_clean.astype(np.float32) + noise, 0, 255).astype(np.uint8), mode='RGB')
+    oof_blurred = np.asarray(sharp_ctx_im.filter(ImageFilter.GaussianBlur(radius=9.0)), dtype=np.float32)
+    oof_noisy = Image.fromarray(np.clip(oof_blurred + noise, 0, 255).astype(np.uint8), mode='RGB')
+    sharp_ctx_im.close()
+
+    t0 = _time.perf_counter()
+    crop_s = sharp_noisy.crop(box)
+    try:
+        res_sharp = assess_subject_focus(crop_s, context_image=sharp_noisy, context_box=box, iso=12800)
+    finally:
+        crop_s.close()
+        sharp_noisy.close()
+    dt_sharp = _time.perf_counter() - t0
+
+    crop_o = oof_noisy.crop(box)
+    try:
+        res_oof = assess_subject_focus(crop_o, context_image=oof_noisy, context_box=box, iso=12800)
+    finally:
+        crop_o.close()
+        oof_noisy.close()
+
+    assert res_sharp['focus_regime'] == 'high_iso'
+    assert res_oof['focus_regime'] == 'high_iso'
+    assert res_sharp['score'] >= res_oof['score'] + 20.0, (res_sharp, res_oof)
+    assert dt_sharp < 8.0, f'Large high-ISO crop took too long: {dt_sharp:.2f}s'
+
+
+def test_v281_offthread_full_decode_debounce_and_missing_preview_resilience(tmp_path, monkeypatch):
+    """Rapid zoomed navigation must debounce full decodes, skip stale tokens, build QImage off-thread, and survive missing previews."""
+    import time
+    import birdcull.ui.main_window as mw_mod
+    from birdcull.app import Window
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    src = tmp_path / 'photos'
+    src.mkdir()
+    paths = []
+    for i in range(3):
+        p = src / f'p{i}.jpg'
+        Image.new('RGB', (2800, 1800), (30 + i * 40, 90, 120)).save(p)
+        paths.append(p)
+
+    win = Window(tmp_path / 'cache')
+    win.show()
+    win.import_paths(paths)
+    wait(app, win)
+    assert len(win.photos) == 3
+
+    # Track full-resolution read_image invocations
+    decode_calls: list[str] = []
+    orig_read_image = mw_mod.read_image
+
+    def tracked_read(path, full=False):
+        if full:
+            decode_calls.append(Path(path).name)
+        return orig_read_image(path, full=full)
+
+    monkeypatch.setattr(mw_mod, 'read_image', tracked_read)
+
+    # 1. Rapid flipping with keep_zoom=True must coalesce into a single debounced full decode for the final photo
+    win.keep_zoom.setChecked(True)
+    win.viewer.zoom(1.5)
+    wait(app, win)
+    decode_calls.clear()
+
+    win.film.setCurrentRow(1)
+    app.processEvents()
+    win.film.setCurrentRow(2)
+    app.processEvents()
+    # Immediately after flipping, debounced decode has not even spawned yet!
+    assert decode_calls == []
+    # Wait past the 90ms debounce timer + worker completion
+    deadline = time.time() + 5.0
+    while (not decode_calls or win.jobs or win._full_decode_timer.isActive()) and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.02)
+    assert decode_calls == ['p2.jpg'], f'expected single coalesced decode for final photo, got {decode_calls}'
+    assert win.viewer.full and win.viewer.photo.signature == win.photos[2].signature
+
+    # 2. Off-thread QImage build with non-zero EV must swap full-res cleanly
+    win.set_exposure_ev(1.0, persist=False)
+    win.film.setCurrentRow(0)
+    app.processEvents()
+    win.current.exposure_ev = 1.0
+    win.load_full(1.5)
+    wait(app, win)
+    assert win.viewer.full and abs(win.viewer._exposure_ev - 1.0) < 1e-3
+
+    # 3. Stale token passed to load_full must abort BEFORE calling read_image
+    decode_calls.clear()
+    win.film.setCurrentRow(1)
+    app.processEvents()
+    win._full_decode_timer.stop()
+    win._pending_full_args = None
+    win.load_full(1.5)
+    # Immediately invalidate token before worker finishes (or starts)
+    win.load_token += 1
+    wait(app, win)
+    assert not win.viewer.full
+
+    # 4. Missing/deleted preview file must NOT crash select_photo
+    missing_prev = Path(win.photos[0].preview)
+    missing_prev.unlink()
+    win.film.setCurrentRow(0)
+    app.processEvents()
+    assert win.viewer.pixmap is None
+    assert '预览缓存缺失' in win.statusBar().currentMessage()
+    win.close()
+
+
+def test_v281_catalog_async_user_edits_and_immutable_snapshots(tmp_path, monkeypatch):
+    """Photo.from_dict must deep-copy mutable fields, Library.save must skip unchanged rows, and live culling during analysis must not block GUI."""
+    from birdcull.app import Window
+    from birdcull.catalog import Library
+    from birdcull.models import Photo
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+
+    lib = Library(tmp_path / 'cache_lib')
+    p_file = tmp_path / 'bird.jpg'
+    Image.new('RGB', (400, 300), (50, 100, 70)).save(p_file)
+    photo = lib.import_one(p_file)
+    photo.birds = [{'species': '普通翠鸟', 'score': 88.0, 'box': [10, 10, 100, 100]}]
+    photo.location = {'region': '浙江省', 'place': '西湖'}
+    lib.save([photo])
+
+    # 1. Photo.from_dict must isolate mutable nested fields from Library.records
+    loaded = Photo.from_dict(lib.records[photo.signature])
+    loaded.birds.append({'species': 'mutated'})
+    loaded.location['place'] = 'MUTATED'
+    assert len(lib.records[photo.signature]['birds']) == 1
+    assert lib.records[photo.signature]['location']['place'] == '西湖'
+
+    # 2. Library.save() must skip SQLite write when rows are completely unchanged
+    saved_unchanged = Photo.from_dict(lib.records[photo.signature])
+    connect_calls = []
+    orig_connect = lib._connect
+
+    def counted_connect():
+        connect_calls.append(1)
+        return orig_connect()
+
+    monkeypatch.setattr(lib, '_connect', counted_connect)
+    lib.save([saved_unchanged])
+    assert connect_calls == [], 'Library.save() should skip SQLite transaction for unchanged rows'
+
+    # 3. save_user_edits() must update mark/EV without overwriting concurrent analysis results
+    analyzed = Photo.from_dict(lib.records[photo.signature])
+    analyzed.score = 93.5
+    analyzed.focus_status = '合焦清晰'
+    analyzed.ai_status = 'cuda · 已识别'
+    analyzed.birds = [{'species': '普通翠鸟', 'score': 93.5, 'box': [12, 12, 120, 120]}]
+    lib.save_analysis_fields(analyzed)
+
+    stale_ui_copy = Photo.from_dict(lib.records[photo.signature])
+    stale_ui_copy.score = 0.0
+    stale_ui_copy.birds = []
+    stale_ui_copy.mark = 'pick'
+    stale_ui_copy.exposure_ev = 1.5
+    lib.save_user_edits([
+        (stale_ui_copy.signature, stale_ui_copy.mark, stale_ui_copy.group, stale_ui_copy.exposure_ev, stale_ui_copy.to_dict())
+    ])
+
+    reloaded = Library(tmp_path / 'cache_lib').records[photo.signature]
+    assert reloaded['mark'] == 'pick'
+    assert reloaded['exposure_ev'] == pytest.approx(1.5)
+    assert reloaded['score'] == pytest.approx(93.5)
+    assert reloaded['focus_status'] == '合焦清晰'
+    assert len(reloaded['birds']) == 1
+
+    # 4. mark() during self.analyzing=True must NOT synchronously call self.persist() on the GUI thread
+    app = QApplication.instance() or QApplication([])
+    win = Window(tmp_path / 'cache_ui')
+    win.show()
+    win.import_paths([p_file])
+    wait(app, win)
+    win.analyzing = True
+    sync_persist_calls = []
+    monkeypatch.setattr(win, 'persist', lambda *a, **k: sync_persist_calls.append(1))
+    win.mark('pick')
+    assert sync_persist_calls == [], 'mark() must defer SQLite writes off GUI thread while analyzing'
+    assert win.photos[0].signature in win._dirty_sigs
+    assert win._dirty_persist_timer.isActive()
+    # Flush async timer and verify persistence
+    win._dirty_persist_timer.stop()
+    win._flush_dirty_async()
+    wait(app, win)
+    assert Library(tmp_path / 'cache_ui').records[win.photos[0].signature]['mark'] == 'pick'
+    win.analyzing = False
+    win.close()
+
+
+def test_v281_hang_watchdog_ntstatus_exiftool_cache_and_fast_close(tmp_path, monkeypatch):
+    """Verify hang watchdog traceback dump, 0xCFFFFFFF diagnostics, cached exiftool lookup, and non-blocking closeEvent."""
+    import threading
+    import time
+    import birdcull.af_point as af_mod
+    import birdcull.ui.main_window as mw_mod
+    from birdcull.app import Window
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+
+    # 1. Watchdog respects pause/resume and writes stack dump when heartbeats cease
+    crash_file = tmp_path / 'crash.log'
+    with crash_file.open('w+', encoding='utf-8') as fh:
+        monkeypatch.setattr(mw_mod, '_CRASH_LOG_FH', fh)
+        wd = mw_mod._MainThreadWatchdog(threshold_sec=0.15, check_interval_sec=0.03)
+        wd.pause()
+        wd.start()
+        time.sleep(0.24)
+        fh.seek(0)
+        assert 'MAIN THREAD HANG DETECTED' not in fh.read()
+        wd.resume()
+        time.sleep(0.26)
+        wd.stop()
+    text = crash_file.read_text('utf-8')
+    assert 'MAIN THREAD HANG DETECTED' in text
+    assert 'Current thread' in text or 'Thread 0x' in text
+
+    # 2. bootstrap.py decodes 0xCFFFFFFF & windows-bootstrap.ps1 uses --list-paths with UTF-8 BOM + CRLF
+    root = Path(__file__).resolve().parent.parent
+    boot_src = (root / 'bootstrap.py').read_text('utf-8')
+    assert '0xCFFFFFFF' in boot_src and 'STATUS_APPLICATION_HANG' in boot_src
+    ps1_raw = (root / 'windows-bootstrap.ps1').read_bytes()
+    assert ps1_raw.startswith(b'\xef\xbb\xbf')
+    assert b'\r\n' in ps1_raw
+    ps1_text = ps1_raw.decode('utf-8-sig')
+    assert '--list-paths' in ps1_text
+
+    # 3. af_point._find_exiftool caches shutil.which and refreshes if shutil.which changes
+    which_calls = []
+
+    def fake_which_1(name):
+        which_calls.append(name)
+        return None
+
+    monkeypatch.setattr(af_mod.shutil, 'which', fake_which_1)
+    assert af_mod._find_exiftool() is None
+    assert af_mod._find_exiftool() is None
+    assert len(which_calls) == 1
+
+    def fake_which_2(name):
+        which_calls.append(('v2', name))
+        return '/fake/exiftool' if name == 'exiftool' else None
+
+    monkeypatch.setattr(af_mod.shutil, 'which', fake_which_2)
+    assert af_mod._find_exiftool() == '/fake/exiftool'
+    assert af_mod._find_exiftool() == '/fake/exiftool'
+    assert len(which_calls) == 2
+
+    # 4. closeEvent must stop all timers and return rapidly even if a background job is still busy
+    app = QApplication.instance() or QApplication([])
+    p_file = tmp_path / 'c.jpg'
+    Image.new('RGB', (400, 300), (70, 80, 90)).save(p_file)
+    win = Window(tmp_path / 'cache_close')
+    win.import_paths([p_file])
+    wait(app, win)
+    win._full_decode_timer.start()
+    win._ev_render_timer.start()
+    win._dirty_persist_timer.start()
+
+    blocker = threading.Event()
+    win.run_job(lambda _p: blocker.wait(3.0), lambda _r: None, kind='bg_decode')
+    time.sleep(0.03)
+    t0 = time.monotonic()
+    ev = QCloseEvent()
+    win.closeEvent(ev)
+    dt = time.monotonic() - t0
+    blocker.set()
+    win.pool.waitForDone(2000)
+
+    assert ev.isAccepted()
+    assert dt < 0.8, f'closeEvent stalled GUI thread for {dt:.2f}s'
+    assert not win._full_decode_timer.isActive()
+    assert not win._ev_render_timer.isActive()
+    assert not win._dirty_persist_timer.isActive()
+
+
+
 
 
 

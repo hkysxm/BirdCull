@@ -1209,6 +1209,7 @@ def main() -> int:
                 0xC0000409: 'STATUS_STACK_BUFFER_OVERRUN (堆栈/Qt 致命中止)',
                 0xC0000374: 'STATUS_HEAP_CORRUPTION (原生堆损坏)',
                 0xC00000FD: 'STATUS_STACK_OVERFLOW (栈溢出)',
+                0xCFFFFFFF: 'STATUS_APPLICATION_HANG (窗口未响应被系统或用户强制结束)',
                 0xE06D7363: 'MSVC C++ 未捕获异常',
             }
             hint = ntstatus_names.get(code_u32, '')

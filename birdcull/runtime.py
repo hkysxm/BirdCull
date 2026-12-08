@@ -301,7 +301,11 @@ def inspect_runtime_status(env_dir: str | Path | None = None) -> dict[str, Any]:
                 'print(json.dumps({"system_reused": sys_r, "venv_installed": venv_r, "missing": miss}))'
             )
             try:
-                proc = subprocess.run([str(py), '-c', probe_script], capture_output=True, text=True, timeout=15)
+                probe_kwargs: dict[str, Any] = {'capture_output': True, 'text': True, 'timeout': 15}
+                no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                if no_win:
+                    probe_kwargs['creationflags'] = no_win
+                proc = subprocess.run([str(py), '-c', probe_script], **probe_kwargs)
                 if proc.returncode == 0:
                     lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
                     if lines:
@@ -415,7 +419,11 @@ def relocate_runtime(
                 if use_sys_sp:
                     venv_cmd.append('--system-site-packages')
                 venv_cmd.append(str(stage))
-                subprocess.run(venv_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                venv_kw: dict[str, Any] = {'check': True, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.PIPE, 'timeout': 180}
+                if no_win:
+                    venv_kw['creationflags'] = no_win
+                subprocess.run(venv_cmd, **venv_kw)
             else:
                 all_entries = [p for p in src_sp.rglob('*') if p.is_file() or p.is_symlink()]
                 total_bytes = sum(p.stat().st_size for p in all_entries if not p.is_symlink() and p.is_file())
@@ -431,7 +439,11 @@ def relocate_runtime(
                 if (src_sp / 'pip').is_dir():
                     venv_cmd.append('--without-pip')
                 venv_cmd.append(str(stage))
-                subprocess.run(venv_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                venv_kw = {'check': True, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.PIPE, 'timeout': 180}
+                if no_win:
+                    venv_kw['creationflags'] = no_win
+                subprocess.run(venv_cmd, **venv_kw)
 
                 dst_sp = _find_site_packages(stage)
                 if dst_sp is None:
@@ -472,7 +484,11 @@ def relocate_runtime(
             if use_sys_sp:
                 venv_cmd.append('--system-site-packages')
             venv_cmd.append(str(stage))
-            subprocess.run(venv_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            venv_kw = {'check': True, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.PIPE, 'timeout': 180}
+            if no_win:
+                venv_kw['creationflags'] = no_win
+            subprocess.run(venv_cmd, **venv_kw)
 
         if destination.exists():
             destination.rmdir()
@@ -481,12 +497,11 @@ def relocate_runtime(
         # Verify migrated/created interpreter can run cleanly
         dst_py = _env_python(destination)
         if dst_py.is_file():
-            probe = subprocess.run(
-                [str(dst_py), '-c', 'import sys; print(sys.prefix)'],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            probe_kw: dict[str, Any] = {'capture_output': True, 'text': True, 'timeout': 30}
+            no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            if no_win:
+                probe_kw['creationflags'] = no_win
+            probe = subprocess.run([str(dst_py), '-c', 'import sys; print(sys.prefix)'], **probe_kw)
             if probe.returncode != 0:
                 raise OSError(f'迁移后的依赖环境自检失败：{probe.stderr.strip()}')
 

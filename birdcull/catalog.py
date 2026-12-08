@@ -37,6 +37,7 @@ class Library:
     def _connect(self, *, init_wal: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(self.catalog, timeout=30.0)
         try:
+            conn.execute('PRAGMA busy_timeout=15000')
             if init_wal:
                 conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=NORMAL')
@@ -49,12 +50,50 @@ class Library:
             return
         updated = {p.signature: p.to_dict() for p in photos}
         with self._lock:
+            changed = {
+                sig: data for sig, data in updated.items()
+                if self.records.get(sig) != data
+            }
+            if not changed:
+                return
             with closing(self._connect()) as db, db:
                 db.executemany(
                     'INSERT OR REPLACE INTO photos VALUES (?, ?)',
-                    [(sig, json.dumps(data, ensure_ascii=False)) for sig, data in updated.items()],
+                    [(sig, json.dumps(data, ensure_ascii=False)) for sig, data in changed.items()],
                 )
-            self.records.update(updated)
+            self.records.update(changed)
+
+    def save_user_edits(self, edits: list[tuple[str, str, str, float, dict]]) -> None:
+        """Persist lightweight user edits ``(sig, mark, group, exposure_ev, fallback_dict)`` off the GUI thread.
+
+        Merges only user-edited fields into ``self.records`` so concurrent background
+        recognition results (``birds``, ``score``, etc.) are never clobbered.
+        """
+        if not edits:
+            return
+        with self._lock:
+            changed: dict[str, dict] = {}
+            for sig, mark_val, group_val, ev_val, fallback in edits:
+                base = dict(self.records.get(sig) or fallback)
+                if (
+                    sig in self.records
+                    and base.get('mark') == mark_val
+                    and base.get('group') == group_val
+                    and float(base.get('exposure_ev', 0.0) or 0.0) == float(ev_val)
+                ):
+                    continue
+                base['mark'] = mark_val
+                base['group'] = group_val
+                base['exposure_ev'] = float(ev_val)
+                changed[sig] = base
+            if not changed:
+                return
+            with closing(self._connect()) as db, db:
+                db.executemany(
+                    'INSERT OR REPLACE INTO photos VALUES (?, ?)',
+                    [(sig, json.dumps(data, ensure_ascii=False)) for sig, data in changed.items()],
+                )
+            self.records.update(changed)
 
     def save_analysis_fields(self, photo: Photo) -> None:
         """Persist only recognition/focus fields for ``photo`` safely from a worker thread.

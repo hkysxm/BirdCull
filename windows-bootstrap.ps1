@@ -432,16 +432,17 @@ try {
         }
         $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
         if ($launcher) {
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
             try {
-                foreach ($version in @('3.12','3.11','3.13','3.10')) {
-                    try { $candidate = & $launcher.Source "-$version" -c 'import sys;print(sys.executable)' 2>$null } catch { continue }
-                    if ($LASTEXITCODE -eq 0 -and "$candidate") { $candidates.Add("$candidate") }
+                $pyList = & $launcher.Source --list-paths 2>$null
+                if ($LASTEXITCODE -eq 0 -and $pyList) {
+                    foreach ($line in $pyList) {
+                        if ($line -match '^\s*-(?:V:)?3\.(1[0-3])\S*\s+\*?\s*(.+\.exe)\s*$') {
+                            $exePath = $matches[2].Trim()
+                            if (Test-Path -LiteralPath $exePath) { $candidates.Add($exePath) }
+                        }
+                    }
                 }
-            } finally {
-                $ErrorActionPreference = $prevEap
-            }
+            } catch {}
         }
         $pathPy = Get-Command python.exe -ErrorAction SilentlyContinue
         if ($pathPy -and $pathPy.Source -notlike '*WindowsApps*') { $candidates.Add($pathPy.Source) }

@@ -71,7 +71,7 @@ from ..birdid import (
 from ..cache import configured_cache, relocate_cache, save_cache_location
 from ..catalog import Library, trash_photos
 from ..ebird import fetch_ebird_local_species
-from ..exposure import MAX_EV, MIN_EV, clamp_ev
+from ..exposure import MAX_EV, MIN_EV, apply_exposure_ev, clamp_ev
 from ..focus import aggregate_subject_scores, assess_subject_focus
 from ..grouping import group_photos
 from ..location import empty_location, format_location, location_to_species_realm, normalize_location
@@ -92,9 +92,75 @@ from ..taxonomy import bilingual, is_species_in_realm
 from .dialogs import AnalyzeConfirmDialog, SetLocationDialog, Settings, SpeciesPickerDialog
 from .filmstrip import FilmStrip
 from .theme import STYLE
-from .viewer import Viewer
+from .viewer import Viewer, pil_to_qimage
 
 _CRASH_LOG_FH = None
+
+
+class _MainThreadWatchdog:
+    """Lightweight daemon watchdog that dumps all-thread Python stacks to crash.log if the Qt GUI thread hangs."""
+
+    def __init__(self, threshold_sec: float = 8.0, check_interval_sec: float = 1.0):
+        self.threshold_sec = max(0.1, float(threshold_sec))
+        self.check_interval_sec = max(0.02, float(check_interval_sec))
+        self._last_beat = time.monotonic()
+        self._paused_depth = 0
+        self._dumped_for_current_stall = False
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._last_beat = time.monotonic()
+            self._dumped_for_current_stall = False
+            self._thread = threading.Thread(target=self._run, name='birdcull-hang-watchdog', daemon=True)
+            self._thread.start()
+
+    def beat(self) -> None:
+        with self._lock:
+            self._last_beat = time.monotonic()
+            self._dumped_for_current_stall = False
+
+    def pause(self) -> None:
+        with self._lock:
+            self._paused_depth += 1
+
+    def resume(self) -> None:
+        with self._lock:
+            self._paused_depth = max(0, self._paused_depth - 1)
+            self._last_beat = time.monotonic()
+            self._dumped_for_current_stall = False
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self.check_interval_sec):
+            with self._lock:
+                paused = self._paused_depth > 0
+                stalled_for = time.monotonic() - self._last_beat
+                already_dumped = self._dumped_for_current_stall
+                if not paused and stalled_for >= self.threshold_sec and not already_dumped:
+                    self._dumped_for_current_stall = True
+                    should_dump = True
+                else:
+                    should_dump = False
+            if should_dump:
+                fh = _CRASH_LOG_FH
+                if fh is not None and not fh.closed:
+                    try:
+                        stamp = datetime.now().isoformat(timespec='seconds')
+                        fh.write(
+                            f'\n[{stamp}] MAIN THREAD HANG DETECTED ({stalled_for:.1f}s without Qt heartbeat)\n'
+                        )
+                        faulthandler.dump_traceback(file=fh, all_threads=True)
+                        fh.flush()
+                    except Exception:
+                        pass
 
 
 def _set_win_thread_below_normal(enabled: bool) -> bool:
@@ -232,6 +298,36 @@ class Window(QMainWindow):
         self._grp_flush_timer.setSingleShot(True)
         self._grp_flush_timer.setInterval(220)
         self._grp_flush_timer.timeout.connect(self._flush_pending_group_labels)
+
+        # Coalesce continuous EV slider drags on huge full-res images so GUI thread never freezes
+        self._pending_ev_render: float | None = None
+        self._ev_render_timer = QTimer(self)
+        self._ev_render_timer.setSingleShot(True)
+        self._ev_render_timer.setInterval(35)
+        self._ev_render_timer.timeout.connect(self._apply_pending_ev_render)
+
+        # Debounce auto full-res RAW decodes during rapid photo flipping with keep_zoom enabled
+        self._pending_full_args: tuple[float, tuple[float, float] | None] | None = None
+        self._full_decode_timer = QTimer(self)
+        self._full_decode_timer.setSingleShot(True)
+        self._full_decode_timer.setInterval(90)
+        self._full_decode_timer.timeout.connect(self._run_debounced_full_decode)
+
+        # Offload live culling mark/EV saves off the GUI thread while AI recognition holds SQLite lock
+        self._dirty_persist_timer = QTimer(self)
+        self._dirty_persist_timer.setSingleShot(True)
+        self._dirty_persist_timer.setInterval(220)
+        self._dirty_persist_timer.timeout.connect(self._flush_dirty_async)
+
+        # GUI main-thread hang watchdog (captures stack traces to crash.log before Windows 0xCFFFFFFF)
+        self._hang_watchdog: _MainThreadWatchdog | None = None
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setInterval(1000)
+        if _CRASH_LOG_FH is not None:
+            self._hang_watchdog = _MainThreadWatchdog(threshold_sec=8.0, check_interval_sec=1.0)
+            self._watchdog_timer.timeout.connect(self._hang_watchdog.beat)
+            self._hang_watchdog.start()
+            self._watchdog_timer.start()
 
         # User preferences (all persisted to preferences.json!)
         self.gap = 20
@@ -969,13 +1065,35 @@ class Window(QMainWindow):
         self.current.exposure_ev = ev
         self._dirty_sigs.add(self.current.signature)
         self.ev_label.setText(_format_ev(ev))
-        self.viewer.set_exposure_ev(ev)
+        # On 45-61MP full-res images, coalesce continuous slider drags so GUI thread stays responsive
+        base = getattr(self.viewer, '_base_image', None)
+        is_huge = base is not None and (base.width * base.height) > 8_000_000
+        if is_huge:
+            self._pending_ev_render = ev
+            if not self._ev_render_timer.isActive():
+                self._ev_render_timer.start()
+        else:
+            self._pending_ev_render = None
+            self.viewer.set_exposure_ev(ev)
         if self.is_fullscreen:
             self._update_fullscreen_hud()
 
+    def _apply_pending_ev_render(self) -> None:
+        ev = self._pending_ev_render
+        self._pending_ev_render = None
+        if ev is not None and self.current is not None:
+            self.viewer.set_exposure_ev(ev)
+
     def _persist_current_ev(self) -> None:
+        if self._ev_render_timer.isActive():
+            self._ev_render_timer.stop()
+        self._apply_pending_ev_render()
         if self.current:
-            self.persist([self.current])
+            if self.analyzing:
+                self._dirty_sigs.add(self.current.signature)
+                self._schedule_dirty_persist_async()
+            else:
+                self.persist([self.current])
             self.statusBar().showMessage(
                 f'预览曝光已调整为 {_format_ev(self.current.exposure_ev)}（仅预览，绝不改动原文件）'
             )
@@ -989,7 +1107,10 @@ class Window(QMainWindow):
         self._sync_exposure_controls(self.current)
         self.viewer.set_exposure_ev(ev)
         if persist:
-            self.persist([self.current])
+            if self.analyzing:
+                self._schedule_dirty_persist_async()
+            else:
+                self.persist([self.current])
         if self.is_fullscreen:
             self._update_fullscreen_hud()
         self.statusBar().showMessage(f'预览曝光：{_format_ev(ev)}（仅软件预览，未改动原文件）')
@@ -1011,7 +1132,12 @@ class Window(QMainWindow):
             targets = self.selected_photos() or [self.current]
         for photo in targets:
             photo.exposure_ev = ev
-        self.persist(targets)
+        if self.analyzing:
+            for photo in targets:
+                self._dirty_sigs.add(photo.signature)
+            self._schedule_dirty_persist_async()
+        else:
+            self.persist(targets)
         self.viewer.set_exposure_ev(ev)
         self.statusBar().showMessage(
             f'已将预览曝光 {_format_ev(ev)} 同步应用到同组 {len(targets)} 张照片（仅预览，未改动任何原文件）'
@@ -1472,9 +1598,7 @@ class Window(QMainWindow):
             self.current = None
             self.load_token += 1
             self.full_pending = None
-            self.engine = None
-            self._engine_sig = None
-            self._engine_det_sig = None
+            self._release_engine()
             for attr in ('detector', 'classifier'):
                 path = Path(getattr(self, attr))
                 if migrate and path.is_absolute() and path.resolve().is_relative_to(old_root):
@@ -1593,9 +1717,7 @@ class Window(QMainWindow):
                 if self.engine is not None:
                     if new_sig != before_sig:
                         # Only drop loaded weights when model/detector/cache/API endpoint actually changed!
-                        self.engine = None
-                        self._engine_sig = None
-                        self._engine_det_sig = None
+                        self._release_engine()
                     else:
                         self._sync_engine_options()
                 new_cache = dialog.cache_path.text().strip()
@@ -1644,33 +1766,74 @@ class Window(QMainWindow):
                 expanded.append(p)
         return list(dict.fromkeys(p.resolve() for p in expanded))
 
+    def _release_engine(self) -> None:
+        """Explicitly drop resident AI weights and reclaim CUDA VRAM when switching models or caches."""
+        old = self.engine
+        self.engine = None
+        self._engine_sig = None
+        self._engine_det_sig = None
+        if old is not None:
+            torch_mod = getattr(old, 'torch', None)
+            dev = str(getattr(old, 'device', ''))
+            del old
+            gc.collect()
+            if torch_mod is not None and dev.startswith('cuda'):
+                try:
+                    torch_mod.cuda.empty_cache()
+                except Exception:
+                    pass
+
+    def _pause_watchdog(self) -> None:
+        if self._hang_watchdog is not None:
+            self._hang_watchdog.pause()
+
+    def _resume_watchdog(self) -> None:
+        if self._hang_watchdog is not None:
+            self._hang_watchdog.resume()
+
     def import_files(self) -> None:
-        names, _ = QFileDialog.getOpenFileNames(
-            self,
-            '选择需要导入的部分照片（可多选，不复制原件）',
-            '',
-            '照片 (' + ' '.join('*' + ext for ext in sorted(SUPPORTED)) + ')',
-        )
+        self._pause_watchdog()
+        try:
+            names, _ = QFileDialog.getOpenFileNames(
+                self,
+                '选择需要导入的部分照片（可多选，不复制原件）',
+                '',
+                '照片 (' + ' '.join('*' + ext for ext in sorted(SUPPORTED)) + ')',
+            )
+        finally:
+            self._resume_watchdog()
         if names:
             self.import_paths([Path(name) for name in names])
 
     def import_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, '选择照片文件夹（绝不复制原件）')
+        self._pause_watchdog()
+        try:
+            folder = QFileDialog.getExistingDirectory(self, '选择照片文件夹（绝不复制原件）')
+        finally:
+            self._resume_watchdog()
         if folder:
             self.import_path(Path(folder))
 
     def import_and_analyze_files(self, focus_only: bool = False) -> None:
-        names, _ = QFileDialog.getOpenFileNames(
-            self,
-            '选择照片并导入后立即识别（可多选，不复制原件）',
-            '',
-            '照片 (' + ' '.join('*' + ext for ext in sorted(SUPPORTED)) + ')',
-        )
+        self._pause_watchdog()
+        try:
+            names, _ = QFileDialog.getOpenFileNames(
+                self,
+                '选择照片并导入后立即识别（可多选，不复制原件）',
+                '',
+                '照片 (' + ' '.join('*' + ext for ext in sorted(SUPPORTED)) + ')',
+            )
+        finally:
+            self._resume_watchdog()
         if names:
             self.import_and_analyze_paths([Path(name) for name in names], focus_only=focus_only)
 
     def import_and_analyze_folder(self, focus_only: bool = False) -> None:
-        folder = QFileDialog.getExistingDirectory(self, '选择文件夹并导入后立即识别（绝不复制原件）')
+        self._pause_watchdog()
+        try:
+            folder = QFileDialog.getExistingDirectory(self, '选择文件夹并导入后立即识别（绝不复制原件）')
+        finally:
+            self._resume_watchdog()
         if folder:
             self.import_and_analyze_paths(Path(folder), focus_only=focus_only)
 
@@ -1755,7 +1918,13 @@ class Window(QMainWindow):
                 elif len(retained.get(p.group, set())) == 1:
                     p.group = next(iter(retained[p.group]))
 
-            self.persist()
+            added_sigs = {p.signature for p in added}
+            to_save = [
+                p for p in self.photos
+                if p.signature in added_sigs or old_groups.get(p.signature) != p.group
+            ]
+            if to_save:
+                self.persist(to_save)
             self.refresh_groups()
             self.statusBar().showMessage(f'已导入 {len(added)} 张（原件未复制），失败 {len(errors)} 张')
             if errors:
@@ -1787,7 +1956,34 @@ class Window(QMainWindow):
         except Exception as exc:
             self.error(f'保存照片库失败：{exc}')
 
+    def _schedule_dirty_persist_async(self) -> None:
+        if self._dirty_sigs and not self._dirty_persist_timer.isActive():
+            self._dirty_persist_timer.start()
+
+    def _flush_dirty_async(self) -> None:
+        """Persist queued live mark/EV edits off the GUI thread so culling stays instant during AI runs."""
+        if not self._dirty_sigs or self._close_after_cancel:
+            return
+        sigs = set(self._dirty_sigs)
+        edits = []
+        for p in self.photos:
+            if p.signature in sigs:
+                edits.append((p.signature, p.mark, p.group, float(p.exposure_ev), p.to_dict()))
+        if not edits:
+            self._dirty_sigs.clear()
+            return
+        self._dirty_sigs.difference_update(sigs)
+        lib = self.library
+
+        def _bg_save(_progress):
+            lib.save_user_edits(edits)
+            return None
+
+        self.run_job(_bg_save, lambda _res: None, kind='bg_decode')
+
     def _flush_dirty(self) -> None:
+        if self._dirty_persist_timer.isActive():
+            self._dirty_persist_timer.stop()
         if not self._dirty_sigs:
             return
         dirty_photos = [p for p in self.photos if p.signature in self._dirty_sigs]
@@ -2283,23 +2479,37 @@ class Window(QMainWindow):
         self.current = match
         self.load_token += 1
         self.full_pending = None
+        self._pending_full_args = None
+        if self._full_decode_timer.isActive():
+            self._full_decode_timer.stop()
+        self._pending_ev_render = None
+        if self._ev_render_timer.isActive():
+            self._ev_render_timer.stop()
         self.viewer.zoom_anchor = None
         if self.roi_button.isChecked():
             self.roi_button.setChecked(False)
 
-        with Image.open(self.current.preview) as im:
-            self.viewer.show_image(im.convert('RGB'), self.current, full=False)
+        try:
+            with Image.open(self.current.preview) as im:
+                self.viewer.show_image(im.convert('RGB'), self.current, full=False)
+        except OSError as exc:
+            self.viewer.clear_view()
+            self._sync_exposure_controls(self.current)
+            self.update_info()
+            self.statusBar().showMessage(f'预览缓存缺失或无法读取：{Path(self.current.path).name} ({exc})')
+            return
+
         self._sync_exposure_controls(self.current)
         self.update_info()
         if self.is_fullscreen:
             self._update_fullscreen_hud()
 
-        if zoom and zoom > 0.05:
+        if zoom and zoom > 0.05 and self.viewer.pixmap is not None:
             u, v = center if center else (0.5, 0.5)
             sz = self.viewer.pixmap.pixmap().size()
             vp_center = self.viewer.viewport().rect().center()
             self.viewer.apply_zoom(zoom, vp_center, QPointF(u * sz.width(), v * sz.height()))
-            self.load_full(zoom, center)
+            self._schedule_full_decode(zoom, center)
 
     def _style_focus_badge(self, status: str, score: float) -> None:
         if '合焦清晰' in status:
@@ -2406,18 +2616,70 @@ class Window(QMainWindow):
         if self.is_fullscreen:
             self._update_fullscreen_hud()
 
+    def _schedule_full_decode(self, factor: float, center: tuple[float, float] | None = None) -> None:
+        self._pending_full_args = (factor, center)
+        self._full_decode_timer.start()
+
+    def _run_debounced_full_decode(self) -> None:
+        args = self._pending_full_args
+        self._pending_full_args = None
+        if args is None or not self.current or self._close_after_cancel or self.viewer.full:
+            return
+        factor, center = args
+        self.load_full(factor, center)
+
     def load_full(self, factor: float, center: tuple[float, float] | None = None) -> None:
         if not self.current or self._close_after_cancel:
             return
+        self._pending_full_args = None
+        if self._full_decode_timer.isActive():
+            self._full_decode_timer.stop()
         token = self.load_token
         photo = self.current
         if self.full_pending and self.full_pending[0] == token:
             self.full_pending = (token, factor, center)
             return
         self.full_pending = (token, factor, center)
+        ev_snapshot = float(photo.exposure_ev)
         self.statusBar().showMessage('正在后台解码完整分辨率…')
 
-        def done(image: Image.Image):
+        def work(_progress):
+            # Abort immediately if user already flipped away or closed the window before queued decode started
+            if token != self.load_token or self._close_after_cancel:
+                return None
+            image = read_image(Path(photo.path), full=True)
+            if token != self.load_token or self._close_after_cancel:
+                image.close()
+                return None
+            decode_src = image.info.get('decode_source', photo.decode_source)
+            fw, fh = image.width, image.height
+            rgb = image if image.mode == 'RGB' else image.convert('RGB')
+            if rgb is not image:
+                image.close()
+            try:
+                if abs(ev_snapshot) >= 1e-3:
+                    adjusted = apply_exposure_ev(rgb, ev_snapshot)
+                    try:
+                        qimg = pil_to_qimage(adjusted)
+                    finally:
+                        adjusted.close()
+                else:
+                    qimg = pil_to_qimage(rgb)
+            except Exception:
+                rgb.close()
+                raise
+            if token != self.load_token or self._close_after_cancel:
+                rgb.close()
+                return None
+            return rgb, qimg, ev_snapshot, decode_src, fw, fh
+
+        def done(payload):
+            if payload is None:
+                if self.full_pending and self.full_pending[0] == token:
+                    self.full_pending = None
+                return
+            image, qimg, ev_used, decode_src, fw, fh = payload
+            taken = False
             try:
                 if (
                     not self._close_after_cancel
@@ -2425,18 +2687,31 @@ class Window(QMainWindow):
                     and self.current
                     and self.current.signature == photo.signature
                 ):
-                    photo.decode_source = image.info.get('decode_source', photo.decode_source)
-                    photo.width, photo.height = image.width, image.height
-                    self.viewer.swap_full_image(image, photo)
+                    photo.decode_source = decode_src
+                    photo.width, photo.height = fw, fh
+                    self.viewer.swap_full_image(
+                        image,
+                        photo,
+                        prebuilt_qimage=qimg,
+                        prebuilt_ev=ev_used,
+                        take_ownership=True,
+                    )
+                    taken = True
                     self.update_info()
                     self.full_pending = None
                     self.statusBar().showMessage(
-                        f'{photo.decode_source} {image.width} × {image.height} · 滚轮围绕鼠标缩放（最大 200%）/ 左键拖动'
+                        f'{photo.decode_source} {fw} × {fh} · 滚轮围绕鼠标缩放（最大 200%）/ 左键拖动'
                     )
             finally:
-                image.close()
+                if not taken:
+                    image.close()
 
-        self.run_job(lambda progress: read_image(Path(photo.path), full=True), done, kind='bg_decode')
+        job = self.run_job(work, done, kind='bg_decode')
+        job.signals.finished.connect(
+            lambda t=token: setattr(self, 'full_pending', None)
+            if (self.full_pending and self.full_pending[0] == t)
+            else None
+        )
 
     def focus_bird(self, row: int) -> None:
         if self.current and 0 <= row < len(self.current.birds):
@@ -2539,8 +2814,9 @@ class Window(QMainWindow):
             target.score_source = '原图 1:1 手动框选焦点评估'
             target.ai_status = f'手动测焦 · {subj["focus_status"]}'
             self.persist([target])
-            self.viewer.redraw_overlays()
-            self.update_info()
+            if self.current is not None and self.current.signature == sig:
+                self.viewer.redraw_overlays()
+                self.update_info()
             self.statusBar().showMessage(
                 f'手动测焦完成：{subj["focus_status"]} ({subj["score"]:.1f} 分，峰值锐度 {subj["peak_sharpness"]:.1f})'
             )
@@ -2918,7 +3194,12 @@ class Window(QMainWindow):
         row = self.film.currentRow()
         for p in selected:
             p.mark = mark
-        self.persist(selected)
+        if self.analyzing:
+            for p in selected:
+                self._dirty_sigs.add(p.signature)
+            self._schedule_dirty_persist_async()
+        else:
+            self.persist(selected)
 
         if self.mode in ('@pick', '@reject', '@unmarked'):
             self.refresh_groups(rebuild_filters=False)
@@ -2931,8 +3212,9 @@ class Window(QMainWindow):
             self.groups.item(3).setText(f'○ 未标记    {sum(not p.mark for p in base)}')
             by_id = {p.signature: p for p in selected}
             for item in self.film.selectedItems():
-                p = by_id[item.data(Qt.ItemDataRole.UserRole)]
-                item.setText(self._film_item_text(p))
+                p = by_id.get(item.data(Qt.ItemDataRole.UserRole))
+                if p is not None:
+                    item.setText(self._film_item_text(p))
             if self.auto_advance.isChecked() and len(selected) == 1 and self.film.count() > 0:
                 self.film.setCurrentRow(min(row + 1, self.film.count() - 1))
         if self.is_fullscreen:
@@ -3129,14 +3411,10 @@ class Window(QMainWindow):
         if self.engine is not None:
             if focus_only:
                 if cur_det_sig is not None and cur_det_sig != expected_det_sig:
-                    self.engine = None
-                    self._engine_sig = None
-                    self._engine_det_sig = None
+                    self._release_engine()
             else:
                 if self._engine_sig is not None and self._engine_sig != expected_full_sig:
-                    self.engine = None
-                    self._engine_sig = None
-                    self._engine_det_sig = None
+                    self._release_engine()
         if self.engine is not None:
             self._sync_engine_options(focus_mode=chosen_focus_mode)
 
@@ -3372,10 +3650,20 @@ class Window(QMainWindow):
         self.run_job(lambda progress: trash_photos(targets), done, blocking=True)
 
     def _stop_timers_and_flush(self) -> None:
-        for attr in ('_layout_timer', '_grp_flush_timer'):
+        for attr in (
+            '_layout_timer',
+            '_grp_flush_timer',
+            '_ev_render_timer',
+            '_full_decode_timer',
+            '_dirty_persist_timer',
+            '_watchdog_timer',
+        ):
             t = getattr(self, attr, None)
             if t is not None and t.isActive():
                 t.stop()
+        watchdog = getattr(self, '_hang_watchdog', None)
+        if watchdog is not None:
+            watchdog.stop()
         self._flush_dirty()
         try:
             self.save_preferences()
@@ -3385,6 +3673,7 @@ class Window(QMainWindow):
     def closeEvent(self, event) -> None:
         # Invalidate any non-blocking background preview decodes so they never delay closing
         self.load_token += 1
+        self._pending_full_args = None
         if self._task_jobs:
             if self._close_after_cancel:
                 # Second close click: save state, briefly wait for active C++/CUDA thread,
@@ -3392,7 +3681,7 @@ class Window(QMainWindow):
                 self.cancelled = True
                 self.pool.clear()
                 self._stop_timers_and_flush()
-                drained = self.pool.waitForDone(800)
+                drained = self.pool.waitForDone(150)
                 self._force_exit_needed = not drained
                 event.accept()
                 return
@@ -3406,8 +3695,8 @@ class Window(QMainWindow):
         self.cancelled = True
         self.pool.clear()
         self._stop_timers_and_flush()
-        # Drain any short in-flight preview decode cleanly before QApplication/Python teardown
-        drained = self.pool.waitForDone(3000)
+        # Keep GUI-thread drain brief so clicking × never triggers Windows Not Responding (0xCFFFFFFF)
+        drained = self.pool.waitForDone(250)
         self._force_exit_needed = not drained
         event.accept()
 
@@ -3516,9 +3805,10 @@ def main() -> None:
     if getattr(window, '_force_exit_needed', False):
         os._exit(rc)
     try:
-        window.pool.waitForDone(5000)
-        window.engine = None
-        gc.collect()
+        drained = window.pool.waitForDone(2000)
+        if not drained:
+            os._exit(rc)
+        window._release_engine()
     except Exception:
         pass
     sys.exit(rc)

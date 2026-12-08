@@ -16,8 +16,8 @@ from ..exposure import apply_exposure_ev, clamp_ev
 MAX_ZOOM = 2.0  # Strict 200% original-pixel zoom ceiling per photographer culling spec
 
 
-def pil_to_pixmap(image: Image.Image) -> QPixmap:
-    """Convert a PIL RGB image to QPixmap safely without ImageQt memory/stride quirks."""
+def pil_to_qimage(image: Image.Image) -> QImage:
+    """Convert a PIL RGB image to a detached QImage (thread-safe on worker threads)."""
     converted = image.mode != 'RGB'
     rgb = image.convert('RGB') if converted else image
     try:
@@ -25,12 +25,18 @@ def pil_to_pixmap(image: Image.Image) -> QPixmap:
         raw = rgb.tobytes('raw', 'RGB')
         qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
         del raw
-        pix = QPixmap.fromImage(qimg)
-        del qimg
-        return pix
+        return qimg
     finally:
         if converted:
             rgb.close()
+
+
+def pil_to_pixmap(image: Image.Image) -> QPixmap:
+    """Convert a PIL RGB image to QPixmap safely without ImageQt memory/stride quirks."""
+    qimg = pil_to_qimage(image)
+    pix = QPixmap.fromImage(qimg)
+    del qimg
+    return pix
 
 
 class Viewer(QGraphicsView):
@@ -80,10 +86,18 @@ class Viewer(QGraphicsView):
         self._overlay_items: list = []
         self._press_viewport_pos: QPoint | None = None
 
-    def _set_base_image(self, image: Image.Image) -> Image.Image:
+    def _set_base_image(self, image: Image.Image, *, take_ownership: bool = False) -> Image.Image:
         old = self._base_image
-        self._base_image = image.convert('RGB').copy()
-        if old is not None:
+        if take_ownership and image.mode == 'RGB':
+            self._base_image = image
+        else:
+            self._base_image = image.convert('RGB').copy()
+            if take_ownership:
+                try:
+                    image.close()
+                except Exception:
+                    pass
+        if old is not None and old is not self._base_image:
             try:
                 old.close()
             except Exception:
@@ -223,7 +237,15 @@ class Viewer(QGraphicsView):
         self.draw_boxes()
         self.fit()
 
-    def swap_full_image(self, image: Image.Image, photo) -> None:
+    def swap_full_image(
+        self,
+        image: Image.Image,
+        photo,
+        *,
+        prebuilt_qimage: QImage | None = None,
+        prebuilt_ev: float | None = None,
+        take_ownership: bool = False,
+    ) -> None:
         """Seamlessly swap preview pixmap for full-res image preserving live zoom, pan, and preview EV."""
         was_fitted = self.fitted
         live_zoom = self.current_true_zoom()
@@ -232,13 +254,23 @@ class Viewer(QGraphicsView):
         self.zoom_anchor = None
 
         self._clear_scene_safely()
-        base = self._set_base_image(image)
-        self._exposure_ev = clamp_ev(getattr(photo, 'exposure_ev', self._exposure_ev))
-        self.pixmap = self.scene().addPixmap(self._render_display_pixmap(base, self._exposure_ev))
+        base = self._set_base_image(image, take_ownership=take_ownership)
+        target_ev = clamp_ev(getattr(photo, 'exposure_ev', self._exposure_ev))
+        self._exposure_ev = target_ev
+        if (
+            prebuilt_qimage is not None
+            and not prebuilt_qimage.isNull()
+            and prebuilt_ev is not None
+            and abs(clamp_ev(prebuilt_ev) - target_ev) < 1e-3
+        ):
+            pix = QPixmap.fromImage(prebuilt_qimage)
+        else:
+            pix = self._render_display_pixmap(base, target_ev)
+        self.pixmap = self.scene().addPixmap(pix)
         self.pixmap.setZValue(0)
         self.photo = photo
         self.full = True
-        self._orig_w, self._orig_h = image.width, image.height
+        self._orig_w, self._orig_h = base.width, base.height
         self._full_requested = False
         self.scene().setSceneRect(self.pixmap.boundingRect())
         self.draw_boxes()
@@ -252,13 +284,13 @@ class Viewer(QGraphicsView):
             self.apply_zoom(
                 target_zoom,
                 QPoint(int(px), int(py)),
-                QPointF(au * image.width, av * image.height),
+                QPointF(au * base.width, av * base.height),
             )
         else:
             self.apply_zoom(
                 live_zoom,
                 self.viewport().rect().center(),
-                QPointF(u * image.width, v * image.height),
+                QPointF(u * base.width, v * base.height),
             )
 
     def redraw_overlays(self) -> None:

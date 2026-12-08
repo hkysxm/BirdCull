@@ -17,6 +17,7 @@ All returned coordinates are normalized to ``[0.0, 1.0]`` in the final upright
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -141,9 +142,22 @@ def _extract_from_exifread_tags(tags: dict[str, Any], orientation: int | None) -
     return None
 
 
+_EXIFTOOL_CACHE_KEY: tuple[Any, str] | None = None
+_EXIFTOOL_EXE: str | None = None
+
+
+def _find_exiftool() -> str | None:
+    global _EXIFTOOL_CACHE_KEY, _EXIFTOOL_EXE
+    key = (shutil.which, os.environ.get('PATH', ''))
+    if _EXIFTOOL_CACHE_KEY != key:
+        _EXIFTOOL_EXE = shutil.which('exiftool')
+        _EXIFTOOL_CACHE_KEY = key
+    return _EXIFTOOL_EXE
+
+
 def _extract_via_system_exiftool(path: Path) -> dict[str, Any] | None:
     """If system ``exiftool`` is installed on PATH, use it for broad Canon/Nikon/Sony/Fuji AF support."""
-    exe = shutil.which('exiftool')
+    exe = _find_exiftool()
     if not exe:
         return None
     cmd = [
@@ -157,7 +171,11 @@ def _extract_via_system_exiftool(path: Path) -> dict[str, Any] | None:
         str(path),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+        run_kwargs: dict[str, Any] = {'capture_output': True, 'text': True, 'timeout': 4}
+        no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        if no_win:
+            run_kwargs['creationflags'] = no_win
+        proc = subprocess.run(cmd, **run_kwargs)
         if proc.returncode != 0 or not proc.stdout.strip():
             return None
         items = json.loads(proc.stdout)

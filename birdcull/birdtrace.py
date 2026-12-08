@@ -71,12 +71,22 @@ def preprocess_birdtrace_image(image: Image.Image, size: int = BIRDTRACE_INPUT_S
 
     Note: ``model.onnx`` already embeds ImageNet mean/std normalization internally.
     """
-    rgb = image.convert('RGB')
-    if rgb.size != (size, size):
-        rgb = rgb.resize((size, size), Image.Resampling.BICUBIC)
-    arr = np.asarray(rgb, dtype=np.float32) * (1.0 / 255.0)
-    # HWC -> NCHW contiguous float32
-    return np.ascontiguousarray(arr.transpose(2, 0, 1)[None, :, :, :], dtype=np.float32)
+    rgb = image if image.mode == 'RGB' else image.convert('RGB')
+    owns_rgb = rgb is not image
+    resized = None
+    try:
+        target = rgb
+        if rgb.size != (size, size):
+            resized = rgb.resize((size, size), Image.Resampling.BICUBIC)
+            target = resized
+        arr = np.asarray(target, dtype=np.float32) * (1.0 / 255.0)
+        # HWC -> NCHW contiguous float32
+        return np.ascontiguousarray(arr.transpose(2, 0, 1)[None, :, :, :], dtype=np.float32)
+    finally:
+        if resized is not None:
+            resized.close()
+        if owns_rgb:
+            rgb.close()
 
 
 def _select_onnx_providers(device: str = 'cpu', available: list[str] | None = None) -> list[str]:

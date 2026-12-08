@@ -668,7 +668,9 @@ class Settings(QDialog):
         import_detector = QPushButton('选择权重…')
 
         def choose_detector():
-            file, _ = QFileDialog.getOpenFileName(self, '选择含 bird 类别的 YOLO 模型', '', 'YOLO 模型 (*.pt)')
+            file, _ = self._run_file_dialog(
+                QFileDialog.getOpenFileName, self, '选择含 bird 类别的 YOLO 模型', '', 'YOLO 模型 (*.pt)'
+            )
             if file:
                 self.detector.setText(file)
 
@@ -863,7 +865,9 @@ class Settings(QDialog):
         browse_runtime = QPushButton('选择目录…')
 
         def choose_runtime():
-            folder = QFileDialog.getExistingDirectory(self, '选择空的依赖安装目录', self.runtime_path.text())
+            folder = self._run_file_dialog(
+                QFileDialog.getExistingDirectory, self, '选择空的依赖安装目录', self.runtime_path.text()
+            )
             if folder:
                 self.runtime_path.setText(folder)
 
@@ -880,7 +884,8 @@ class Settings(QDialog):
         browse_base_py = QPushButton('选择解释器…')
 
         def choose_base_python():
-            picked, _ = QFileDialog.getOpenFileName(
+            picked, _ = self._run_file_dialog(
+                QFileDialog.getOpenFileName,
                 self,
                 '选择基础 Python / Conda 解释器（64 位 3.10–3.13）',
                 self.base_python.text() or str(Path(rt_status.get('base_python') or '').parent),
@@ -897,7 +902,9 @@ class Settings(QDialog):
         browse = QPushButton('选择目录…')
 
         def choose_cache():
-            folder = QFileDialog.getExistingDirectory(self, '选择空的缓存目录', self.cache_path.text())
+            folder = self._run_file_dialog(
+                QFileDialog.getExistingDirectory, self, '选择空的缓存目录', self.cache_path.text()
+            )
             if folder:
                 self.cache_path.setText(folder)
 
@@ -935,6 +942,18 @@ class Settings(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+    def _run_file_dialog(self, fn, *args, **kwargs):
+        owner = self.parent()
+        pause = getattr(owner, '_pause_watchdog', None)
+        resume = getattr(owner, '_resume_watchdog', None)
+        if callable(pause):
+            pause()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            if callable(resume):
+                resume()
+
     def _toggle_api_fields(self) -> None:
         val = self.classifier.text().strip().lower()
         is_dongniao = val == 'api:dongniao'
@@ -952,8 +971,10 @@ class Settings(QDialog):
         self.classifier.setText(path)
 
     def import_model(self) -> None:
-        directory = QFileDialog.getExistingDirectory(
-            self, '选择完整 OpenCLIP、BirdTrace (ONNX) 或 Transformers 图像分类模型目录'
+        directory = self._run_file_dialog(
+            QFileDialog.getExistingDirectory,
+            self,
+            '选择完整 OpenCLIP、BirdTrace (ONNX) 或 Transformers 图像分类模型目录',
         )
         if directory:
             try:
