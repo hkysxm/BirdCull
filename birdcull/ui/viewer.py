@@ -341,18 +341,35 @@ class Viewer(QGraphicsView):
                 self._overlay_items.append(l2)
 
             # Compact high-contrast non-scaling pill badge at top-left of box.
-            # Never stamp suspect (疑似 / 非本地 / 待确认) species names onto the photo itself;
-            # keep them strictly in the right-hand candidate list unless manually confirmed.
+            # Never stamp non-local suspect (非本地 / 疑似·非本地) names onto the photo itself;
+            # however, whenever candidate #1 is a local bird (regional_boost & >= 1%), ALWAYS
+            # keep displaying that #1 local bird on the photo pill even if a demoted non-local
+            # candidate has higher raw probability or cached species was prefixed with 疑似/待确认.
             raw_species = str(subj.get('species', '')).strip()
-            is_suspect_label = (
-                (not subj.get('manual_species'))
+            cands = subj.get('candidates')
+            top_cand = cands[0] if (isinstance(cands, list) and cands and isinstance(cands[0], dict)) else None
+            is_local_first = bool(
+                top_cand is not None
+                and top_cand.get('regional_boost')
+                and not top_cand.get('non_local_suspect')
                 and (
+                    bool(top_cand.get('manual_selected'))
+                    or float(top_cand.get('confidence', 0.0) or 0.0) >= 0.01
+                )
+            )
+            if subj.get('manual_species'):
+                species_short = raw_species.split(' / ')[0]
+            elif is_local_first and str(top_cand.get('name') or '').strip():
+                species_short = str(top_cand.get('name') or '').strip().split(' / ')[0]
+            elif top_cand is not None and top_cand.get('non_local_suspect'):
+                species_short = ''
+            else:
+                is_suspect_label = (
                     raw_species.startswith('疑似：')
                     or '非本地' in raw_species
                     or '待确认' in raw_species
                 )
-            )
-            species_short = '' if is_suspect_label else raw_species.split(' / ')[0]
+                species_short = '' if is_suspect_label else raw_species.split(' / ')[0]
             if len(species_short) > 16:
                 species_short = species_short[:15] + '…'
             af_prefix = '◎ ' if subj.get('is_camera_af_target') else ''

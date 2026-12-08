@@ -195,13 +195,29 @@ def _decide_species_label(
         return str(top.get('name') or '未知 / Unknown')
 
     conf = float(top.get('confidence', 0.0))
+    non_local_mass = 0.0
     if has_location and top.get('regional_boost'):
         # Compare local #1 against the next LOCAL candidate (not demoted non-local suspect entries)
         other_locals = [float(c.get('confidence', 0.0)) for c in candidates[1:] if c.get('regional_boost')]
         second_conf = other_locals[0] if other_locals else 0.0
+        non_local_mass = sum(
+            float(c.get('confidence', 0.0))
+            for c in candidates[1:]
+            if not c.get('regional_boost') or c.get('non_local_suspect')
+        )
     else:
         second_conf = float(candidates[1].get('confidence', 0.0)) if len(candidates) > 1 else 0.0
-    margin = conf - second_conf
+
+    # When demoted non-local suspects absorb most raw softmax mass, evaluate local #1 within
+    # the remaining local probability mass so local #1 is preserved instead of turning into 待确认.
+    if has_location and top.get('regional_boost') and non_local_mass > 0.0:
+        local_avail = max(conf, 1.0 - min(0.99, non_local_mass))
+        eval_conf = min(1.0, conf / local_avail) if local_avail > 1e-6 else conf
+        eval_second = min(1.0, second_conf / local_avail) if local_avail > 1e-6 else second_conf
+        margin = eval_conf - eval_second
+    else:
+        eval_conf = conf
+        margin = conf - second_conf
     has_sci = bool(top.get('scientific'))
     is_non_local = bool(has_location and not top.get('regional_boost'))
 
@@ -212,9 +228,9 @@ def _decide_species_label(
             return '待确认 / Uncertain'
         # Zero-shot BioCLIP over ~11,170 global bird species: a 40%+ softmax peak
         # with clear margin over #2 is a strong visual match.
-        if conf >= 0.42 and margin >= 0.14 and has_sci:
+        if eval_conf >= 0.42 and margin >= 0.14 and has_sci:
             return top['name']
-        if conf >= 0.18 and has_sci:
+        if (eval_conf >= 0.18 or (has_location and top.get('regional_boost') and non_local_mass > conf and conf >= 0.01)) and has_sci:
             return f'疑似：{top["name"]}'
         return '待确认 / Uncertain'
 
@@ -223,9 +239,9 @@ def _decide_species_label(
         if conf >= 0.25 and (has_sci or top.get('name_zh')):
             return f'疑似：{top["name"]}（非本地）'
         return '待确认 / Uncertain'
-    if conf >= 0.60 and margin >= 0.15 and (has_sci or top.get('name_zh')):
+    if eval_conf >= 0.60 and margin >= 0.15 and (has_sci or top.get('name_zh')):
         return top['name']
-    if conf >= 0.30 and (has_sci or top.get('name_zh')):
+    if (eval_conf >= 0.30 or (has_location and top.get('regional_boost') and non_local_mass > conf and conf >= 0.01)) and (has_sci or top.get('name_zh')):
         return f'疑似：{top["name"]}'
     return '待确认 / Uncertain'
 
@@ -509,6 +525,7 @@ def analyze_non_bird_focus(
                     min(float(bounds[3] - bounds[1] - 1), max(0.0, ay * sy - bounds[1])),
                 )
             crop = full.crop(bounds)
+            photo_iso = photo.exif.get('iso') if isinstance(photo.exif, dict) else None
             try:
                 metrics = assess_subject_focus(
                     crop,
@@ -516,6 +533,7 @@ def analyze_non_bird_focus(
                     context_image=full,
                     context_box=bounds,
                     af_point_local=af_local,
+                    iso=photo_iso,
                 )
             finally:
                 crop.close()
@@ -530,6 +548,7 @@ def analyze_non_bird_focus(
             else None
         )
         used_af = bool(af_info is not None and metrics.get('used_camera_af'))
+        iso_tag = ' · 高ISO抗噪' if metrics.get('focus_regime') == 'high_iso' else ''
         subject = {
             'box': region['box'],
             'confidence': region['confidence'],
@@ -542,9 +561,9 @@ def analyze_non_bird_focus(
             'is_camera_af_target': used_af,
             'af_source': af_info['source'] if af_info else '',
             'focus_method': (
-                f'备选 · 原图 1:1 · {af_info["source"]}'
+                f'备选 · 原图 1:1 · {af_info["source"]}{iso_tag}'
                 if used_af and af_info
-                else '通用前景焦点区（非鸟类普通照片）'
+                else f'通用前景焦点区（非鸟类普通照片）{iso_tag}'
             ),
         }
         photo.birds = [subject]
@@ -554,10 +573,10 @@ def analyze_non_bird_focus(
         photo.focus_status = metrics['focus_status']
         src_prefix = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
         if used_af and af_info:
-            photo.score_source = f'{src_prefix} · 备选：{af_info["source"]}'
+            photo.score_source = f'{src_prefix} · 备选：{af_info["source"]}{iso_tag}'
             photo.ai_status = f'相机对焦点测焦 · {metrics["focus_status"]}'
         else:
-            photo.score_source = f'{src_prefix} · 通用前景主体焦点评估（非鸟类）'
+            photo.score_source = f'{src_prefix} · 通用前景主体焦点评估（非鸟类）{iso_tag}'
             photo.ai_status = f'通用主体测焦 · {metrics["focus_status"]}'
     finally:
         preview.close()
@@ -1252,6 +1271,8 @@ class BirdAnalysisEngine:
             full = read_image(Path(photo.path), full=True)
             any_camera_af_used = False
             any_linked_refined = False
+            any_high_iso_focus = False
+            photo_iso = photo.exif.get('iso') if isinstance(photo.exif, dict) else None
             custom_classify_override = (
                 type(self).classify is not BirdAnalysisEngine.classify
                 or (hasattr(self, '__dict__') and 'classify' in self.__dict__)
@@ -1300,6 +1321,7 @@ class BirdAnalysisEngine:
                             context_box=bounds,
                             af_point_local=af_local,
                             af_fusion=af_fusion,
+                            iso=photo_iso,
                         )
                     finally:
                         focus_crop.close()
@@ -1312,6 +1334,9 @@ class BirdAnalysisEngine:
                     )
                     subj.update(metrics)
                     subj['focus_point'] = preview_fp
+                    if metrics.get('focus_regime') == 'high_iso':
+                        any_high_iso_focus = True
+                    iso_tag = ' · 高ISO抗噪' if metrics.get('focus_regime') == 'high_iso' else ''
                     used_af_here = bool(
                         use_af_inside and idx == af_target_idx and af_info is not None and metrics.get('used_camera_af')
                     )
@@ -1321,18 +1346,18 @@ class BirdAnalysisEngine:
                         subj['is_camera_af_target'] = True
                         subj['af_source'] = af_info['source']
                         if fusion_state == 'linked_confirmed':
-                            subj['focus_method'] = f'智能联动（识别主体 + {af_info["source"]}吻合）'
+                            subj['focus_method'] = f'智能联动（识别主体 + {af_info["source"]}吻合）{iso_tag}'
                         elif fusion_state == 'linked_peak_refined':
                             any_linked_refined = True
-                            subj['focus_method'] = f'智能联动（主体眼部峰值修正 · 参考{af_info["source"]}）'
+                            subj['focus_method'] = f'智能联动（主体眼部峰值修正 · 参考{af_info["source"]}）{iso_tag}'
                         elif fusion_state == 'linked_balanced':
-                            subj['focus_method'] = f'智能联动（综合主体峰值与{af_info["source"]}）'
+                            subj['focus_method'] = f'智能联动（综合主体峰值与{af_info["source"]}）{iso_tag}'
                         else:
-                            subj['focus_method'] = f'相机焦点优先 · 原图 1:1 · {af_info["source"]}'
+                            subj['focus_method'] = f'相机焦点优先 · 原图 1:1 · {af_info["source"]}{iso_tag}'
                     else:
                         subj['is_camera_af_target'] = False
                         subj['focus_method'] = (
-                            '原图分割掩膜·局部峰值锐度' if polygon else '原图主体区域·局部峰值锐度'
+                            f'原图分割掩膜·局部峰值锐度{iso_tag}' if polygon else f'原图主体区域·局部峰值锐度{iso_tag}'
                         )
 
                     # Species classification only for bird subjects when classify_species=True
@@ -1409,6 +1434,7 @@ class BirdAnalysisEngine:
                 af_note = ' · 相机对焦点在主体外，已用识别焦点'
             else:
                 af_note = ''
+            iso_note = ' · 高ISO抗噪' if any_high_iso_focus else ''
 
             if mode_label == '鸟类':
                 bird_n = photo.bird_count
@@ -1418,11 +1444,11 @@ class BirdAnalysisEngine:
                     self.multi_bird_policy, '主鸟优先'
                 )
                 src = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
-                photo.score_source = f'{src} {mode_tag}（{policy_hint}{af_note}）'
+                photo.score_source = f'{src} {mode_tag}（{policy_hint}{af_note}{iso_note}）'
             else:
                 photo.ai_status = f'{device_tag} · 检出 {len(boxes)} 个非鸟主体 · {agg["focus_status"]}'
                 src = '内嵌 JPEG' if '内嵌' in photo.decode_source else '原图 1:1'
-                photo.score_source = f'{src} 非鸟主体 · {mode_tag}{af_note}'
+                photo.score_source = f'{src} 非鸟主体 · {mode_tag}{af_note}{iso_note}'
             _tick(1.0, '完成')
         finally:
             image.close()

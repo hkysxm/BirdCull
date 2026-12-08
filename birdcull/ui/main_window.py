@@ -2490,8 +2490,15 @@ class Window(QMainWindow):
                     min(full.height, math.ceil(y2 * sy)),
                 )
                 crop = full.crop(bounds)
+                photo_iso = photo.exif.get('iso') if isinstance(photo.exif, dict) else None
                 try:
-                    metrics = assess_subject_focus(crop, polygon=None, context_image=full, context_box=bounds)
+                    metrics = assess_subject_focus(
+                        crop,
+                        polygon=None,
+                        context_image=full,
+                        context_box=bounds,
+                        iso=photo_iso,
+                    )
                 finally:
                     crop.close()
                 decode_src = full.info.get('decode_source', photo.decode_source)
@@ -2502,6 +2509,7 @@ class Window(QMainWindow):
             progress.emit(1000, 1000, '手动测焦完成')
             fp = metrics.get('focus_point')
             preview_fp = [round((bounds[0] + fp[0]) / sx, 1), round((bounds[1] + fp[1]) / sy, 1)] if fp else None
+            regime_tag = ' · 高ISO抗噪' if metrics.get('focus_regime') == 'high_iso' else ''
             subj = {
                 'box': [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
                 'confidence': 1.0,
@@ -2511,7 +2519,7 @@ class Window(QMainWindow):
                 'candidates': [],
                 **metrics,
                 'focus_point': preview_fp,
-                'focus_method': '原图 1:1 手动框选测焦',
+                'focus_method': f'原图 1:1 手动框选测焦{regime_tag}',
             }
             return photo.signature, subj, decode_src, fw, fh
 

@@ -2853,18 +2853,18 @@ def test_v26_suspect_species_never_first_or_on_image_unless_local_below_1_percen
         {
             'box': [40, 40, 200, 220],
             'category': 'bird',
-            'species': exc_label,  # 疑似：...（非本地）
+            'species': exc_label,  # 疑似：...（非本地） (all local < 1%)
             'score': 88.0,
             'focus_status': '合焦清晰',
-            'candidates': ordered,
+            'candidates': exc_ordered,
         },
         {
             'box': [250, 40, 440, 220],
             'category': 'bird',
-            'species': '普通翠鸟 / Common Kingfisher',
+            'species': _decide_species_label(ordered, has_location=True),
             'score': 91.0,
             'focus_status': '合焦清晰',
-            'candidates': [{**bilingual('Alcedo atthis'), 'confidence': 0.92, 'regional_boost': True}],
+            'candidates': ordered,  # non-local 80% > local #1 (5% >= 1%)
         },
     ]
     win.viewer.redraw_overlays()
@@ -2875,16 +2875,16 @@ def test_v26_suspect_species_never_first_or_on_image_unless_local_below_1_percen
         it.text() for it in win.viewer.scene().items()
         if isinstance(it, QGraphicsSimpleTextItem)
     ]
-    # Subject #1 (suspect) must display ONLY "#1 · 88分" on image, NEVER suspect bird name!
+    # Subject #1 (all local < 1%, non-local suspect) must display ONLY "#1 · 88分" on image, NEVER suspect bird name!
     assert any(t == '#1 · 88分' for t in pill_texts), f'unexpected pills: {pill_texts}'
     assert not any('疑似' in t or '非本地' in t or '红雀' in t for t in pill_texts)
-    # Subject #2 (confirmed local) DOES show species on image pill
-    assert any('#2 普通翠鸟 · 91分' in t for t in pill_texts)
+    # Subject #2 (non-local 80% > local #1 5% >= 1%) MUST continue showing #1 local species on image pill!
+    assert any('#2 普通翠鸟 · 91分' in t for t in pill_texts), f'unexpected pills: {pill_texts}'
 
     # Meanwhile right-hand bird_list shows local candidates first and non-local suspect candidates after them
-    item0_text = win.bird_list.item(0).text()
-    assert '★本地' in item0_text and '[疑似·非本地]' in item0_text
-    assert item0_text.index('★本地') < item0_text.index('[疑似·非本地]')
+    item1_text = win.bird_list.item(1).text()
+    assert '★本地' in item1_text and '[疑似·非本地]' in item1_text
+    assert item1_text.index('★本地') < item1_text.index('[疑似·非本地]')
     win.close()
 
 
@@ -3183,6 +3183,269 @@ def test_v27_settings_runtime_reuse_diagnostics_and_mode_switching(tmp_path, mon
     assert configured_runtime_mode(cfg_file) == 'system'
     assert any('迁移并切换模式' in m for m in info_messages)
     win.close()
+
+
+# ---------------------------------------------------------------------------
+# 20. v2.8.0 Features: Dual-Regime High-ISO Focus Engine + #1 Local Species
+#     Overlay Even When Non-Local Probability Exceeds Local Probability
+# ---------------------------------------------------------------------------
+
+def test_v28_high_iso_dual_regime_focus_engine_accuracy_and_exif_wiring(tmp_path):
+    """High-ISO RAW/JPEG+NR focus evaluation must score tack-sharp birds >= 68 and OOF/noise < 26,
+    remain monotonic with blur, detect panning/back-focus at ISO 12800, and wire EXIF ISO in analyze()."""
+    from PIL import ImageDraw
+    from birdcull.birdid import BirdAnalysisEngine
+    from birdcull.focus import assess_subject_focus
+    from birdcull.models import Photo
+
+    def _make_bird(*, dim: bool = True, shallow_eye: bool = False) -> Image.Image:
+        W, H = 440, 320
+        bg = np.full((H, W, 3), [35, 42, 32] if dim else [90, 110, 85], dtype=np.float32)
+        im = Image.fromarray(bg.astype(np.uint8))
+        d = ImageDraw.Draw(im)
+        body_c = (72, 62, 54) if dim else (155, 130, 110)
+        wing_c = (48, 40, 34) if dim else (95, 78, 62)
+        d.ellipse((90, 75, 350, 245), fill=body_c, outline=(28, 24, 20) if dim else (60, 50, 40), width=2)
+        for i in range(12):
+            x = 125 + i * 16
+            d.line((x, 110, x + 22, 215), fill=wing_c, width=2)
+            d.line((x + 6, 120, x + 26, 210), fill=(95, 84, 72) if dim else (195, 172, 145), width=1)
+        if shallow_eye:
+            im = im.filter(ImageFilter.GaussianBlur(radius=4.0))
+            d = ImageDraw.Draw(im)
+        d.ellipse((288, 112, 316, 140), fill=(16, 14, 14), outline=(108, 98, 86) if dim else (215, 200, 180), width=2)
+        d.ellipse((298, 118, 305, 125), fill=(180, 176, 170) if dim else (252, 250, 246))
+        d.polygon([(336, 126), (382, 138), (336, 148)], fill=(35, 30, 26) if dim else (80, 70, 58))
+        return im
+
+    def _add_bayer_noise(im: Image.Image, sigma: float, seed: int = 42) -> Image.Image:
+        rng = np.random.default_rng(seed)
+        arr = np.asarray(im, dtype=np.float32)
+        n = rng.normal(0.0, sigma, arr.shape).astype(np.float32)
+        im_n = Image.fromarray(np.clip(n + 128.0, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=0.65))
+        nc = (np.asarray(im_n, dtype=np.float32) - 128.0) * 1.9 + rng.normal(0.0, sigma * 0.45, arr.shape)
+        return Image.fromarray(np.clip(arr + nc, 0, 255).astype(np.uint8))
+
+    def _add_clumpy_nr(im: Image.Image, sigma: float = 22.0, seed: int = 42) -> Image.Image:
+        rng = np.random.default_rng(seed)
+        arr = np.asarray(im, dtype=np.float32)
+        n = rng.normal(0.0, sigma, arr.shape).astype(np.float32)
+        im_n = Image.fromarray(np.clip(n + 128.0, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=1.8))
+        nc = (np.asarray(im_n, dtype=np.float32) - 128.0) * 3.2
+        return Image.fromarray(np.clip(arr + nc, 0, 255).astype(np.uint8))
+
+    # 1. Low-ISO clean stays in low_iso regime
+    low_res = assess_subject_focus(_make_bird(dim=False), iso=200)
+    assert low_res['focus_regime'] == 'low_iso'
+    assert low_res['score'] >= 75.0 and low_res['focus_status'] == '合焦清晰'
+
+    # 2. High-ISO dim-forest Bayer RAW (ISO 3200 / 6400 / 12800 / 25600) + JPEG+NR + shallow-DoF sharp eye
+    for iso_val, sig in ((3200, 6.5), (6400, 10.0), (12800, 15.0), (25600, 22.0)):
+        sharp_hi = assess_subject_focus(_add_bayer_noise(_make_bird(dim=True), sig), iso=iso_val)
+        oof_hi = assess_subject_focus(
+            _add_bayer_noise(_make_bird(dim=True).filter(ImageFilter.GaussianBlur(4.5)), sig),
+            iso=iso_val,
+        )
+        assert sharp_hi['focus_regime'] == 'high_iso', f'ISO {iso_val} regime={sharp_hi["focus_regime"]}'
+        assert sharp_hi['score'] >= 68.0 and sharp_hi['focus_status'] == '合焦清晰', (iso_val, sharp_hi)
+        assert oof_hi['score'] < 20.0 and oof_hi['focus_status'] == '严重虚焦', (iso_val, oof_hi)
+
+    # No EXIF ISO fallback still triggers high_iso purely from empirical Bayer noise
+    no_exif_hi = assess_subject_focus(_add_bayer_noise(_make_bird(dim=True), 15.0), iso=None)
+    assert no_exif_hi['focus_regime'] == 'high_iso' and no_exif_hi['score'] >= 68.0
+
+    # JPEG + NR + USM sharp vs OOF at ISO 12800
+    jpeg_sharp = _add_bayer_noise(_make_bird(dim=True), 15.0).filter(ImageFilter.MedianFilter(3)).filter(
+        ImageFilter.UnsharpMask(radius=1.2, percent=120, threshold=2)
+    )
+    jpeg_oof = _add_bayer_noise(
+        _make_bird(dim=True).filter(ImageFilter.GaussianBlur(4.5)), 15.0
+    ).filter(ImageFilter.MedianFilter(3)).filter(ImageFilter.UnsharpMask(radius=1.2, percent=120, threshold=2))
+    assert assess_subject_focus(jpeg_sharp, iso=12800)['score'] >= 68.0
+    assert assess_subject_focus(jpeg_oof, iso=12800)['score'] < 20.0
+
+    # Shallow-DoF sharp eye on blurry body at ISO 12800
+    eye_hi = assess_subject_focus(_add_bayer_noise(_make_bird(dim=True, shallow_eye=True), 15.0), iso=12800)
+    assert eye_hi['score'] >= 68.0 and eye_hi['focus_status'] == '合焦清晰'
+
+    # 3. Heavy clumpy camera NR & pure flat noise at ISO 25600 must NEVER falsely score sharp
+    oof_clumpy = assess_subject_focus(
+        _add_clumpy_nr(_make_bird(dim=True).filter(ImageFilter.GaussianBlur(4.5)), 22.0),
+        iso=25600,
+    )
+    flat_pure = assess_subject_focus(_add_bayer_noise(Image.new('RGB', (440, 320), (50, 50, 50)), 22.0), iso=25600)
+    flat_clumpy = assess_subject_focus(_add_clumpy_nr(Image.new('RGB', (440, 320), (50, 50, 50)), 22.0), iso=25600)
+    assert oof_clumpy['score'] < 20.0 and oof_clumpy['focus_status'] == '严重虚焦'
+    assert flat_pure['score'] < 15.0 and flat_pure['focus_status'] == '严重虚焦'
+    assert flat_clumpy['score'] < 15.0 and flat_clumpy['focus_status'] == '严重虚焦'
+
+    # 4. Monotonic degradation + panning motion blur penalty at ISO 12800
+    s0 = assess_subject_focus(_add_bayer_noise(_make_bird(dim=True), 15.0), iso=12800)['score']
+    s14 = assess_subject_focus(_add_bayer_noise(_make_bird(dim=True).filter(ImageFilter.GaussianBlur(1.4)), 15.0), iso=12800)['score']
+    s24 = assess_subject_focus(_add_bayer_noise(_make_bird(dim=True).filter(ImageFilter.GaussianBlur(2.4)), 15.0), iso=12800)['score']
+    s45 = assess_subject_focus(_add_bayer_noise(_make_bird(dim=True).filter(ImageFilter.GaussianBlur(4.5)), 15.0), iso=12800)['score']
+    assert s0 > s14 > s24 > s45, (s0, s14, s24, s45)
+
+    arr_b = np.asarray(_make_bird(dim=True), dtype=np.float32)
+    pan = np.mean([np.roll(arr_b, dx - 5, axis=1) for dx in range(11)], axis=0)
+    pan_im = _add_bayer_noise(Image.fromarray(np.clip(pan, 0, 255).astype(np.uint8)), 15.0)
+    assert assess_subject_focus(pan_im, iso=12800)['score'] < s0 - 25.0
+
+    # 5. Back-focus miss detection works cleanly at ISO 12800 (same ISO regime on subject & ring)
+    scene = Image.new('RGB', (700, 500), (40, 48, 36))
+    sd = ImageDraw.Draw(scene)
+    for x in range(10, 690, 12):
+        sd.line((x, 0, x + 8, 500), fill=(115, 130, 88), width=2)
+        sd.line((x + 5, 0, x - 4, 500), fill=(25, 32, 22), width=1)
+    scene.paste(_make_bird(dim=True).filter(ImageFilter.GaussianBlur(4.5)), (130, 90))
+    scene_hi = _add_bayer_noise(scene, 15.0)
+    bf = assess_subject_focus(scene_hi.crop((130, 90, 570, 410)), context_image=scene_hi, context_box=(130, 90, 570, 410), iso=12800)
+    assert '跑焦' in bf['focus_status'] and bf['bg_contrast'] < 0.55
+
+    # 6. BirdAnalysisEngine.analyze() forwards photo.exif['iso'] and annotates 高ISO抗噪
+    hi_path = tmp_path / 'high_iso_bird.png'
+    hi_img = _add_bayer_noise(_make_bird(dim=True), 15.0)
+    hi_img.save(hi_path)
+    photo = Photo(
+        path=str(hi_path),
+        signature='sig-hi-iso',
+        timestamp=1700000000.0,
+        time_source='file',
+        camera='TestCam',
+        preview=str(hi_path),
+        thumb=str(hi_path),
+        feature=[],
+        width=hi_img.width,
+        height=hi_img.height,
+        preview_width=hi_img.width,
+        preview_height=hi_img.height,
+        exif={'iso': '12800'},
+    )
+    engine = object.__new__(BirdAnalysisEngine)
+    engine.device = 'cpu'
+    engine.api_provider = None
+    engine.detect_non_bird = True
+    engine.use_camera_af = False
+    engine.focus_mode = 'detected'
+    engine.use_regional_prior = True
+    engine.multi_bird_policy = 'primary'
+    engine.bird_classes = [14]
+    engine.predict_boxes = lambda image, classes=None, conf=0.35: [
+        {'box': [40.0, 30.0, 400.0, 290.0], 'confidence': 0.95, 'category': 'bird', 'category_label': '鸟类'}
+    ]
+    engine.analyze(photo, classify_species=False)
+    assert photo.score >= 68.0 and photo.focus_status == '合焦清晰'
+    assert photo.birds[0]['focus_regime'] == 'high_iso'
+    assert photo.birds[0]['iso_used'] == 12800
+    assert '高ISO抗噪' in photo.birds[0]['focus_method']
+    assert '高ISO抗噪' in photo.score_source
+
+
+def test_v28_non_local_higher_than_local_still_shows_first_local_species_on_image(tmp_path):
+    """When a non-local candidate has higher probability than local candidates (while local #1 >= 1%),
+    _decide_species_label must not collapse local #1 into 待确认, and Viewer.draw_boxes MUST keep
+    displaying candidate #1 (the #1 local bird) on the image overlay — even for legacy cached subjects."""
+    from PySide6.QtWidgets import QApplication, QGraphicsSimpleTextItem
+    from test_ui import wait
+    from birdcull.bioclip import apply_local_first_ordering
+    from birdcull.birdid import _decide_species_label
+    from birdcull.location import resolve_location_query
+    from birdcull.taxonomy import bilingual
+    from birdcull.ui.main_window import Window
+
+    # Non-local = 75% > Local #1 (普通翠鸟) = 12% >= 1%, Local #2 (树麻雀) = 3%
+    raw_cands = [
+        {**bilingual('Cardinalis cardinalis'), 'confidence': 0.75, 'regional_boost': False, 'score_type': 'zeroshot'},
+        {**bilingual('Alcedo atthis'), 'confidence': 0.12, 'regional_boost': True, 'score_type': 'zeroshot'},
+        {**bilingual('Passer montanus'), 'confidence': 0.03, 'regional_boost': True, 'score_type': 'zeroshot'},
+    ]
+    ordered = apply_local_first_ordering(raw_cands, has_location=True, top_k=5)
+    assert ordered[0]['scientific'] == 'Alcedo atthis' and ordered[0]['regional_boost'] is True
+    assert ordered[-1]['scientific'] == 'Cardinalis cardinalis' and ordered[-1]['non_local_suspect'] is True
+
+    # Conditioned on remaining local mass (1 - 0.75 = 0.25), local #1 holds 48% vs 12% -> confirmed local label!
+    lbl_zs = _decide_species_label(ordered, has_location=True)
+    assert lbl_zs == '普通翠鸟 / Common Kingfisher', f'got {lbl_zs!r}'
+
+    # Even when two local species are closely tied under high non-local mass (e.g. 6% vs 5% vs 82% non-local),
+    # _decide_species_label preserves local #1 (疑似：普通翠鸟) instead of collapsing into 待确认!
+    tied_local = apply_local_first_ordering(
+        [
+            {**bilingual('Cardinalis cardinalis'), 'confidence': 0.82, 'regional_boost': False, 'score_type': 'supervised'},
+            {**bilingual('Alcedo atthis'), 'confidence': 0.06, 'regional_boost': True, 'score_type': 'supervised'},
+            {**bilingual('Passer montanus'), 'confidence': 0.05, 'regional_boost': True, 'score_type': 'supervised'},
+        ],
+        has_location=True,
+        top_k=5,
+    )
+    lbl_tied = _decide_species_label(tied_local, has_location=True)
+    assert '普通翠鸟' in lbl_tied and '待确认' not in lbl_tied and '非本地' not in lbl_tied
+
+    # Exception: ALL local < 1% -> non-local suspect is #1 and MUST stay hidden from photo overlay
+    all_sub_1 = apply_local_first_ordering(
+        [
+            {**bilingual('Cardinalis cardinalis'), 'confidence': 0.94, 'regional_boost': False, 'score_type': 'zeroshot'},
+            {**bilingual('Alcedo atthis'), 'confidence': 0.004, 'regional_boost': True, 'score_type': 'zeroshot'},
+        ],
+        has_location=True,
+        top_k=5,
+    )
+    lbl_sub_1 = _decide_species_label(all_sub_1, has_location=True)
+    assert lbl_sub_1.startswith('疑似：') and '（非本地）' in lbl_sub_1
+
+    app = QApplication.instance() or QApplication([])
+    img = tmp_path / 'local_first_pill.jpg'
+    Image.new('RGB', (600, 360), (45, 65, 50)).save(img)
+    win = Window(tmp_path / 'cache')
+    win.show()
+    win.import_paths([img])
+    wait(app, win)
+
+    photo = win.photos[0]
+    photo.location = resolve_location_query('浙江省')
+    photo.birds = [
+        # Subject #1: Non-local 75% > Local #1 12% (fresh v2.8 label) -> shows #1 普通翠鸟 · 86分
+        {
+            'box': [20, 40, 180, 220],
+            'category': 'bird',
+            'species': lbl_zs,
+            'score': 86.0,
+            'focus_status': '合焦清晰',
+            'candidates': ordered,
+        },
+        # Subject #2: Legacy cached subject whose species was saved as 待确认/疑似 while candidates[0] is local #1 >= 1%
+        {
+            'box': [210, 40, 380, 220],
+            'category': 'bird',
+            'species': '待确认 / Uncertain',
+            'score': 82.0,
+            'focus_status': '合焦清晰',
+            'candidates': tied_local,
+        },
+        # Subject #3: Exception (ALL local < 1%) -> MUST NOT stamp non-local suspect name onto image
+        {
+            'box': [410, 40, 580, 220],
+            'category': 'bird',
+            'species': lbl_sub_1,
+            'score': 79.0,
+            'focus_status': '合焦清晰',
+            'candidates': all_sub_1,
+        },
+    ]
+    win.viewer.redraw_overlays()
+    win.update_info()
+    app.processEvents()
+
+    pill_texts = [
+        it.text() for it in win.viewer.scene().items()
+        if isinstance(it, QGraphicsSimpleTextItem)
+    ]
+    assert any(t == '#1 普通翠鸟 · 86分' for t in pill_texts), f'unexpected pills: {pill_texts}'
+    assert any(t == '#2 普通翠鸟 · 82分' for t in pill_texts), f'unexpected pills: {pill_texts}'
+    assert any(t == '#3 · 79分' for t in pill_texts), f'unexpected pills: {pill_texts}'
+    assert not any('红雀' in t or '非本地' in t or '疑似' in t or '待确认' in t for t in pill_texts)
+    win.close()
+
 
 
 
