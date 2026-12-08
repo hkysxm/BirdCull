@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import faulthandler
+import gc
 import json
 import math
 import os
 import sys
+import threading
 import time
+import traceback
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -20,11 +25,12 @@ from PySide6.QtCore import (
     QRunnable,
     QStandardPaths,
     QStringListModel,
-    QThread,
     QThreadPool,
     QTimer,
     Qt,
+    QtMsgType,
     Signal,
+    qInstallMessageHandler,
 )
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
@@ -84,6 +90,21 @@ from .filmstrip import FilmStrip
 from .theme import STYLE
 from .viewer import Viewer
 
+_CRASH_LOG_FH = None
+
+
+def _set_win_thread_below_normal(enabled: bool) -> bool:
+    """Lower OS priority of the current worker thread on Windows without wrapping QThreadPoolThread."""
+    if sys.platform != 'win32':
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetCurrentThread()
+        # THREAD_PRIORITY_BELOW_NORMAL = -1, THREAD_PRIORITY_NORMAL = 0
+        return bool(kernel32.SetThreadPriority(handle, -1 if enabled else 0))
+    except Exception:
+        return False
+
 
 class Signals(QObject):
     done = Signal(object)
@@ -97,19 +118,16 @@ class Signals(QObject):
 class Job(QRunnable):
     def __init__(self, work, pass_item_done: bool = False, low_priority: bool = False):
         super().__init__()
+        # Python owns Job lifetime via Window.jobs; disabling C++ autoDelete prevents Shiboken
+        # use-after-free / heap corruption crashes when QThreadPoolThread finishes on Windows.
+        self.setAutoDelete(False)
         self.work = work
         self.pass_item_done = pass_item_done
         self.low_priority = low_priority
         self.signals = Signals()
 
     def run(self) -> None:
-        cur_thread = QThread.currentThread()
-        prev_prio = cur_thread.priority() if (self.low_priority and cur_thread is not None) else None
-        if prev_prio is not None:
-            try:
-                cur_thread.setPriority(QThread.Priority.LowPriority)
-            except Exception:
-                prev_prio = None
+        lowered = _set_win_thread_below_normal(True) if self.low_priority else False
         try:
             if self.pass_item_done:
                 result = self.work(self.signals.progress, self.signals.item_done)
@@ -121,11 +139,8 @@ class Job(QRunnable):
         except Exception as exc:
             self.signals.error.emit(f'{type(exc).__name__}: {exc}')
         finally:
-            if prev_prio is not None and cur_thread is not None:
-                try:
-                    cur_thread.setPriority(prev_prio)
-                except Exception:
-                    pass
+            if lowered:
+                _set_win_thread_below_normal(False)
             self.signals.finished.emit()
 
 
@@ -3195,6 +3210,16 @@ class Window(QMainWindow):
                     self.library.save_analysis_fields(copy)
                     results.append(copy)
                     item_done.emit(copy)
+                    # Periodically release cached CUDA blocks on laptop GPUs during long sessions
+                    if (
+                        (n + 1) % 25 == 0
+                        and hasattr(self.engine, 'torch')
+                        and str(getattr(self.engine, 'device', '')).startswith('cuda')
+                    ):
+                        try:
+                            self.engine.torch.cuda.empty_cache()
+                        except Exception:
+                            pass
                 except InterruptedError:
                     break
                 except Exception as exc:
@@ -3205,6 +3230,15 @@ class Window(QMainWindow):
                     1000,
                     f'已完成 {n + 1}/{total} · {name} · {self.engine.device}',
                 )
+            if (
+                results
+                and hasattr(self.engine, 'torch')
+                and str(getattr(self.engine, 'device', '')).startswith('cuda')
+            ):
+                try:
+                    self.engine.torch.cuda.empty_cache()
+                except Exception:
+                    pass
             return results, errors
 
         def done(res):
@@ -3261,19 +3295,29 @@ class Window(QMainWindow):
 
         self.run_job(lambda progress: trash_photos(targets), done, blocking=True)
 
+    def _stop_timers_and_flush(self) -> None:
+        for attr in ('_layout_timer', '_grp_flush_timer'):
+            t = getattr(self, attr, None)
+            if t is not None and t.isActive():
+                t.stop()
+        self._flush_dirty()
+        try:
+            self.save_preferences()
+        except OSError:
+            pass
+
     def closeEvent(self, event) -> None:
         # Invalidate any non-blocking background preview decodes so they never delay closing
         self.load_token += 1
         if self._task_jobs:
             if self._close_after_cancel:
-                # Second close click: force immediate clean exit without waiting further
+                # Second close click: save state, briefly wait for active C++/CUDA thread,
+                # and mark forced clean exit if a native call is still blocked.
                 self.cancelled = True
                 self.pool.clear()
-                self._flush_dirty()
-                try:
-                    self.save_preferences()
-                except OSError:
-                    pass
+                self._stop_timers_and_flush()
+                drained = self.pool.waitForDone(800)
+                self._force_exit_needed = not drained
                 event.accept()
                 return
             self.cancelled = True
@@ -3285,11 +3329,10 @@ class Window(QMainWindow):
 
         self.cancelled = True
         self.pool.clear()
-        self._flush_dirty()
-        try:
-            self.save_preferences()
-        except OSError:
-            pass
+        self._stop_timers_and_flush()
+        # Drain any short in-flight preview decode cleanly before QApplication/Python teardown
+        drained = self.pool.waitForDone(3000)
+        self._force_exit_needed = not drained
         event.accept()
 
     def showEvent(self, event) -> None:
@@ -3312,11 +3355,77 @@ class Window(QMainWindow):
             self._layout_timer.start()
 
 
+def _default_log_dir() -> Path:
+    if sys.platform == 'win32':
+        base = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local')
+        return Path(base) / 'BirdCull' / 'logs'
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library' / 'Application Support' / 'BirdCull' / 'logs'
+    xdg = os.environ.get('XDG_DATA_HOME')
+    if xdg:
+        return Path(xdg) / 'BirdCull' / 'logs'
+    return Path.home() / '.local' / 'share' / 'BirdCull' / 'logs'
+
+
+def _install_crash_handlers(log_dir: Path | None = None) -> Path | None:
+    """Enable faulthandler (native segfault/access-violation stack traces) and Python/Qt exception logging."""
+    global _CRASH_LOG_FH
+    try:
+        target_dir = log_dir or _default_log_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        crash_path = target_dir / 'crash.log'
+        fh = crash_path.open('a', encoding='utf-8', buffering=1)
+        _CRASH_LOG_FH = fh
+        fh.write(f'\n=== BirdCull session start {datetime.now().isoformat(timespec="seconds")} (pid={os.getpid()}) ===\n')
+        fh.flush()
+        faulthandler.enable(file=fh, all_threads=True)
+
+        def _log_block(header: str, body: str) -> None:
+            stamp = datetime.now().isoformat(timespec='seconds')
+            msg = f'[{stamp}] {header}\n{body}\n'
+            try:
+                fh.write(msg)
+                fh.flush()
+            except Exception:
+                pass
+            try:
+                sys.stderr.write(msg)
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+        orig_excepthook = sys.excepthook
+
+        def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+            _log_block('UNHANDLED PYTHON EXCEPTION', ''.join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+            orig_excepthook(exc_type, exc_value, exc_tb)
+
+        sys.excepthook = _sys_hook
+
+        def _thread_hook(args) -> None:
+            _log_block(
+                f'UNHANDLED THREAD EXCEPTION ({getattr(args.thread, "name", "worker")})',
+                ''.join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)),
+            )
+
+        threading.excepthook = _thread_hook
+
+        def _qt_msg_handler(mode, context, message) -> None:
+            if mode in (QtMsgType.QtFatalMsg, QtMsgType.QtCriticalMsg):
+                _log_block(f'QT {mode.name}', str(message))
+
+        qInstallMessageHandler(_qt_msg_handler)
+        return crash_path
+    except Exception:
+        return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument('--cache-dir', default=None)
     known, remaining = parser.parse_known_args(sys.argv[1:])
 
+    _install_crash_handlers()
     app = QApplication([sys.argv[0], *remaining])
     app.setApplicationName('BirdCull')
     app.setOrganizationName('BirdCull')
@@ -3327,4 +3436,13 @@ def main() -> None:
     inputs = [Path(arg) for arg in remaining if not arg.startswith('-') and Path(arg).exists()]
     if inputs:
         window.import_paths(inputs)
-    sys.exit(app.exec())
+    rc = app.exec()
+    if getattr(window, '_force_exit_needed', False):
+        os._exit(rc)
+    try:
+        window.pool.waitForDone(5000)
+        window.engine = None
+        gc.collect()
+    except Exception:
+        pass
+    sys.exit(rc)

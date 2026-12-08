@@ -296,9 +296,15 @@ try {
         }
         $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
         if ($launcher) {
-            foreach ($version in @('3.12','3.11','3.13','3.10')) {
-                try { $candidate = & $launcher.Source "-$version" -c 'import sys;print(sys.executable)' 2>$null } catch { continue }
-                if ($LASTEXITCODE -eq 0 -and "$candidate") { $candidates.Add("$candidate") }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                foreach ($version in @('3.12','3.11','3.13','3.10')) {
+                    try { $candidate = & $launcher.Source "-$version" -c 'import sys;print(sys.executable)' 2>$null } catch { continue }
+                    if ($LASTEXITCODE -eq 0 -and "$candidate") { $candidates.Add("$candidate") }
+                }
+            } finally {
+                $ErrorActionPreference = $prevEap
             }
         }
         $pathPy = Get-Command python.exe -ErrorAction SilentlyContinue

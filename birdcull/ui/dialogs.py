@@ -57,6 +57,7 @@ class _IPSignals(QObject):
 class _IPLocateJob(QRunnable):
     def __init__(self):
         super().__init__()
+        self.setAutoDelete(False)
         self.signals = _IPSignals()
 
     def run(self) -> None:
@@ -77,6 +78,7 @@ class _OnlineSearchSignals(QObject):
 class _OnlineSearchJob(QRunnable):
     def __init__(self, query: str, limit: int = 10):
         super().__init__()
+        self.setAutoDelete(False)
         self.query = query
         self.limit = limit
         self.signals = _OnlineSearchSignals()
@@ -91,6 +93,10 @@ class _OnlineSearchJob(QRunnable):
             self.signals.finished.emit()
 
 
+# Module-level holder keeps in-flight QRunnable objects alive even if the parent modal dialog closes early.
+_ACTIVE_DIALOG_JOBS: set[QRunnable] = set()
+
+
 class LocationSearchWidget(QWidget):
     """Unified global country/province offline search + free online county/wetland search + IP lookup."""
 
@@ -99,7 +105,9 @@ class LocationSearchWidget(QWidget):
     def __init__(self, initial_location: dict | None = None, parent=None):
         super().__init__(parent)
         self._ip_jobs: set[QRunnable] = set()
-        self._ip_pool = QThreadPool(self)
+        self._ip_pool = QThreadPool.globalInstance()
+        self._alive = True
+        self.destroyed.connect(self._mark_destroyed)
         self._online_entries: dict[str, dict] = {}
         self._loc: dict = normalize_location(initial_location)
 
@@ -218,6 +226,19 @@ class LocationSearchWidget(QWidget):
         self.search_input.blockSignals(False)
         self._update_resolved_label()
 
+    def _mark_destroyed(self, *_args) -> None:
+        self._alive = False
+
+    def _is_alive(self) -> bool:
+        if not self._alive:
+            return False
+        try:
+            import shiboken6
+
+            return bool(shiboken6.isValid(self))
+        except Exception:
+            return self._alive
+
     def location_payload(self) -> dict:
         return dict(normalize_location(self._loc))
 
@@ -232,8 +253,11 @@ class LocationSearchWidget(QWidget):
         self.resolved_label.setText(f'正在联网搜索全球地点「{query}」…')
         job = _OnlineSearchJob(query, limit=10)
         self._ip_jobs.add(job)
+        _ACTIVE_DIALOG_JOBS.add(job)
 
         def on_done(q: str, results: list):
+            if not self._is_alive():
+                return
             if not results:
                 self.resolved_label.setText(f'未在线找到「{q}」，可缩短关键词重试或直接点击「省级列表 ▾」选择。')
                 return
@@ -255,10 +279,15 @@ class LocationSearchWidget(QWidget):
                 self._completer.complete()
 
         def on_err(msg: str):
+            if not self._is_alive():
+                return
             self._update_resolved_label()
             QMessageBox.warning(self, '在线搜索未完成', msg)
 
         def on_fin():
+            _ACTIVE_DIALOG_JOBS.discard(job)
+            if not self._is_alive():
+                return
             self._ip_jobs.discard(job)
             self.online_button.setEnabled(True)
             self.online_button.setText('在线搜索')
@@ -274,16 +303,24 @@ class LocationSearchWidget(QWidget):
         self.resolved_label.setText('正在通过 IP 查询所在地区…')
         job = _IPLocateJob()
         self._ip_jobs.add(job)
+        _ACTIVE_DIALOG_JOBS.add(job)
 
         def on_done(loc: dict):
+            if not self._is_alive():
+                return
             self.set_location(loc)
             self.location_changed.emit(dict(self._loc))
 
         def on_err(msg: str):
+            if not self._is_alive():
+                return
             self._update_resolved_label()
             QMessageBox.warning(self, 'IP 定位未完成', msg)
 
         def on_fin():
+            _ACTIVE_DIALOG_JOBS.discard(job)
+            if not self._is_alive():
+                return
             self._ip_jobs.discard(job)
             self.ip_button.setEnabled(True)
             self.ip_button.setText('IP 定位')

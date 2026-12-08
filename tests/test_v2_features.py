@@ -3012,3 +3012,107 @@ def test_v26_nonblocking_worker_sqlite_save_cooperative_cancel_and_responsive_cl
     bg_gate.set()
 
 
+def test_v261_native_crash_hardening_and_diagnostics(tmp_path, monkeypatch, capsys):
+    """Verify QRunnable autoDelete=False, Viewer parent-child overlay removal, rawpy serialization, dialog teardown safety, and NTSTATUS reporting."""
+    import importlib.util
+    import threading
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    import birdcull.raw_io as raw_io_mod
+    from birdcull.models import Photo
+    from birdcull.ui.dialogs import LocationSearchWidget, _IPLocateJob, _OnlineSearchJob
+    from birdcull.ui.main_window import Job, _install_crash_handlers
+    from birdcull.ui.viewer import Viewer
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1. All QRunnable subclasses MUST disable C++ autoDelete so Python ownership never double-frees
+    assert Job(lambda p: None).autoDelete() is False
+    assert _IPLocateJob().autoDelete() is False
+    assert _OnlineSearchJob('杭州').autoDelete() is False
+
+    # 2. Viewer.redraw_overlays() must only remove top-level items cleanly across many iterations
+    viewer = Viewer()
+    im = Image.new('RGB', (400, 300), (60, 80, 70))
+    photo = Photo(
+        path=str(tmp_path / 'a.jpg'),
+        signature='sig-crash-test',
+        timestamp=1700000000.0,
+        preview='',
+        time_source='',
+        camera='',
+        feature=[],
+        width=400,
+        height=300,
+        preview_width=400,
+        preview_height=300,
+    )
+    photo.exif = {'af_point': {'u': 0.5, 'v': 0.5, 'source': 'Sony AF'}}
+    photo.birds = [
+        {'box': [40, 40, 180, 180], 'category': 'bird', 'species': '普通翠鸟 / Common Kingfisher', 'score': 90.0, 'focus_point': [100, 100]},
+        {'box': [200, 50, 340, 200], 'category': 'bird', 'species': '大白鹭 / Great Egret', 'score': 85.0, 'focus_point': [260, 110]},
+    ]
+    viewer.show_image(im, photo, full=False)
+    base_count = len(viewer.scene().items())
+    for _ in range(30):
+        viewer.redraw_overlays()
+    assert len(viewer.scene().items()) == base_count
+    # Must survive show_image() after redraw_overlays() without Shiboken double-free segfault
+    viewer.show_image(im, photo, full=False)
+    assert len(viewer.scene().items()) == base_count
+    viewer.close()
+
+    # 3. _decode_raw_native serializes concurrent calls via _RAWPY_LOCK (never overlaps LibRaw calls!)
+    active = 0
+    max_concurrent = 0
+    state_lock = threading.Lock()
+
+    def _fake_unlocked(path, full=False):
+        nonlocal active, max_concurrent
+        with state_lock:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        _time.sleep(0.03)
+        with state_lock:
+            active -= 1
+        return Image.new('RGB', (16, 16), (0, 0, 0))
+
+    monkeypatch.setattr(raw_io_mod, '_decode_raw_native_unlocked', _fake_unlocked)
+    threads = [threading.Thread(target=lambda: raw_io_mod._decode_raw_native(tmp_path / 'x.arw', full=True).close()) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert max_concurrent == 1
+
+    # 4. Closing LocationSearchWidget while an async IP lookup is in flight must not crash
+    gate = threading.Event()
+    import birdcull.ui.dialogs as dlg_mod
+    monkeypatch.setattr(dlg_mod, 'detect_location_by_ip', lambda: (gate.wait(2.0), {'region': '中国·浙江省', 'place': '杭州', 'source': 'IP'})[1])
+    w = LocationSearchWidget()
+    w.locate_by_ip()
+    w.deleteLater()
+    app.processEvents()
+    gate.set()
+    _time.sleep(0.05)
+    app.processEvents()
+
+    # 5. Crash handler writes crash.log and bootstrap decodes Win64 NTSTATUS 0xC0000005 cleanly (never -1)
+    log_dir = tmp_path / 'logs'
+    crash_file = _install_crash_handlers(log_dir=log_dir)
+    assert crash_file is not None and crash_file.is_file()
+    assert 'BirdCull session start' in crash_file.read_text('utf-8')
+
+    spec = importlib.util.spec_from_file_location('bootstrap_diag', Path(__file__).parents[1] / 'bootstrap.py')
+    bs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bs)
+    monkeypatch.setattr(bs, 'prepare_environment', lambda *a, **k: Path('python'))
+    monkeypatch.setattr(bs.subprocess, 'call', lambda cmd: 0xC0000005)
+    monkeypatch.setattr(bs.sys, 'argv', ['bootstrap.py'])
+    rc = bs.main()
+    err_out = capsys.readouterr().err
+    assert rc == 1
+    assert '0xC0000005' in err_out and 'STATUS_ACCESS_VIOLATION' in err_out
+
+
+

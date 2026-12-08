@@ -750,7 +750,27 @@ def main() -> int:
         if chosen_cache is not None:
             cmd += ['--cache-dir', str(chosen_cache)]
         cmd += args.photos
-        return subprocess.call(cmd)
+        rc = subprocess.call(cmd)
+        if rc != 0:
+            code_u32 = rc & 0xFFFFFFFF
+            ntstatus_names = {
+                0xC0000005: 'STATUS_ACCESS_VIOLATION (内存访问冲突)',
+                0xC0000409: 'STATUS_STACK_BUFFER_OVERRUN (堆栈/Qt 致命中止)',
+                0xC0000374: 'STATUS_HEAP_CORRUPTION (原生堆损坏)',
+                0xC00000FD: 'STATUS_STACK_OVERFLOW (栈溢出)',
+                0xE06D7363: 'MSVC C++ 未捕获异常',
+            }
+            hint = ntstatus_names.get(code_u32, '')
+            hex_tag = f'0x{code_u32:08X}' + (f' {hint}' if hint else '')
+            crash_log = _app_data_root() / 'logs' / 'crash.log'
+            print(
+                f'\nBirdCull exited abnormally: code={rc} ({hex_tag}).\n'
+                f'Crash log (if captured): {crash_log}',
+                file=sys.stderr,
+                flush=True,
+            )
+            return rc if 0 < rc <= 0x7FFFFFFF else 1
+        return 0
     except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         print('\nBirdCull startup failed: ' + str(exc), file=sys.stderr)
         return 1

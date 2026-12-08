@@ -18,11 +18,19 @@ MAX_ZOOM = 2.0  # Strict 200% original-pixel zoom ceiling per photographer culli
 
 def pil_to_pixmap(image: Image.Image) -> QPixmap:
     """Convert a PIL RGB image to QPixmap safely without ImageQt memory/stride quirks."""
-    rgb = image.convert('RGB') if image.mode != 'RGB' else image
-    w, h = rgb.size
-    raw = rgb.tobytes('raw', 'RGB')
-    qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
-    return QPixmap.fromImage(qimg)
+    converted = image.mode != 'RGB'
+    rgb = image.convert('RGB') if converted else image
+    try:
+        w, h = rgb.size
+        raw = rgb.tobytes('raw', 'RGB')
+        qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        del raw
+        pix = QPixmap.fromImage(qimg)
+        del qimg
+        return pix
+    finally:
+        if converted:
+            rgb.close()
 
 
 class Viewer(QGraphicsView):
@@ -69,6 +77,7 @@ class Viewer(QGraphicsView):
         self._roi_mode = False
         self._roi_origin: QPointF | None = None
         self._roi_item: QGraphicsRectItem | None = None
+        self._overlay_items: list = []
         self._press_viewport_pos: QPoint | None = None
 
     def _set_base_image(self, image: Image.Image) -> Image.Image:
@@ -91,10 +100,14 @@ class Viewer(QGraphicsView):
         finally:
             adjusted.close()
 
-    def clear_view(self) -> None:
-        self.scene().clear()
+    def _clear_scene_safely(self) -> None:
+        self._overlay_items.clear()
         self._roi_item = None
         self.pixmap = None
+        self.scene().clear()
+
+    def clear_view(self) -> None:
+        self._clear_scene_safely()
         self.photo = None
         self.full = False
         if self._base_image is not None:
@@ -120,7 +133,8 @@ class Viewer(QGraphicsView):
         self._roi_mode = bool(enabled)
         self._roi_origin = None
         if self._roi_item is not None:
-            self.scene().removeItem(self._roi_item)
+            if self._roi_item.scene() is self.scene():
+                self.scene().removeItem(self._roi_item)
             self._roi_item = None
         if self._roi_mode:
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
@@ -189,8 +203,7 @@ class Viewer(QGraphicsView):
         return min((vw * dpr) / self._orig_w, (vh * dpr) / self._orig_h)
 
     def show_image(self, image: Image.Image, photo, full: bool = False) -> None:
-        self.scene().clear()
-        self._roi_item = None
+        self._clear_scene_safely()
         base = self._set_base_image(image)
         self._exposure_ev = clamp_ev(getattr(photo, 'exposure_ev', 0.0))
         self.pixmap = self.scene().addPixmap(self._render_display_pixmap(base, self._exposure_ev))
@@ -218,8 +231,7 @@ class Viewer(QGraphicsView):
         pending_anchor = self.zoom_anchor
         self.zoom_anchor = None
 
-        self.scene().clear()
-        self._roi_item = None
+        self._clear_scene_safely()
         base = self._set_base_image(image)
         self._exposure_ev = clamp_ev(getattr(photo, 'exposure_ev', self._exposure_ev))
         self.pixmap = self.scene().addPixmap(self._render_display_pixmap(base, self._exposure_ev))
@@ -252,9 +264,13 @@ class Viewer(QGraphicsView):
     def redraw_overlays(self) -> None:
         if not self.pixmap:
             return
-        for item in list(self.scene().items()):
-            if item is not self.pixmap and item is not self._roi_item:
-                self.scene().removeItem(item)
+        scene = self.scene()
+        # Remove only explicitly tracked TOP-LEVEL overlay items (never call item.parentItem()
+        # which triggers a PySide6/Shiboken6 ownership-flip bug, and never remove child text separately).
+        for item in self._overlay_items:
+            if item.scene() is scene:
+                scene.removeItem(item)
+        self._overlay_items.clear()
         self.draw_boxes()
 
     def draw_boxes(self) -> None:
@@ -304,9 +320,11 @@ class Viewer(QGraphicsView):
                     QBrush(QColor(color.red(), color.green(), color.blue(), 26 if selected else 12)),
                 )
                 poly_item.setZValue(1)
+                self._overlay_items.append(poly_item)
 
             rect_item = self.scene().addRect(a * sx, b * sy, (c - a) * sx, (d - b) * sy, pen)
             rect_item.setZValue(2)
+            self._overlay_items.append(rect_item)
 
             # Draw peak-focus hotspot crosshair (bird eye/head or camera AF point)
             fp = subj.get('focus_point')
@@ -319,6 +337,8 @@ class Viewer(QGraphicsView):
                 l2 = self.scene().addLine(fx, fy - arm, fx, fy + arm, cross_pen)
                 l1.setZValue(3)
                 l2.setZValue(3)
+                self._overlay_items.append(l1)
+                self._overlay_items.append(l2)
 
             # Compact high-contrast non-scaling pill badge at top-left of box.
             # Never stamp suspect (疑似 / 非本地 / 待确认) species names onto the photo itself;
@@ -356,6 +376,7 @@ class Viewer(QGraphicsView):
             text_item.setPos(5, 2)
             text_item.setData(Qt.ItemDataRole.UserRole, n)
             self.scene().addItem(pill)
+            self._overlay_items.append(pill)
 
         # Draw camera's real shooting AF point reticle when enabled (linked/camera_af mode)
         # or when a subject used camera AF or user explicitly jumped to AF via shortcut A.
@@ -385,6 +406,7 @@ class Viewer(QGraphicsView):
                 af_pen.setCosmetic(True)
                 af_rect = self.scene().addRect(ax - rw * 0.5, ay - rh * 0.5, rw, rh, af_pen)
                 af_rect.setZValue(5)
+                self._overlay_items.append(af_rect)
                 dot_pen = QPen(af_color, 1.8)
                 dot_pen.setCosmetic(True)
                 arm = max(5.0, min(14.0, rw * 0.2))
@@ -392,6 +414,8 @@ class Viewer(QGraphicsView):
                 c2 = self.scene().addLine(ax, ay - arm, ax, ay + arm, dot_pen)
                 c1.setZValue(5)
                 c2.setZValue(5)
+                self._overlay_items.append(c1)
+                self._overlay_items.append(c2)
 
                 af_text = QGraphicsSimpleTextItem('◎ 拍摄对焦点')
                 af_font = QFont()
@@ -409,6 +433,7 @@ class Viewer(QGraphicsView):
                 af_text.setParentItem(af_pill)
                 af_text.setPos(4, 1)
                 self.scene().addItem(af_pill)
+                self._overlay_items.append(af_pill)
 
     def fit(self) -> None:
         self.fitted = True

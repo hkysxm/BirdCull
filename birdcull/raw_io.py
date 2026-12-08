@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,9 @@ from typing import Any
 from PIL import Image, ImageOps
 
 from .location import infer_region_from_coords
+
+# LibRaw (rawpy) postprocess/demosaic on Windows is not guaranteed re-entrant across concurrent threads.
+_RAWPY_LOCK = threading.RLock()
 
 RAW_EXTENSIONS = {
     '.arw', '.cr2', '.cr3', '.nef', '.nrw', '.raf', '.rw2',
@@ -165,6 +169,11 @@ def embedded_preview(path: Path, min_edge: int = 0) -> Image.Image:
 
 
 def _decode_raw_native(path: Path, full: bool = False) -> Image.Image:
+    with _RAWPY_LOCK:
+        return _decode_raw_native_unlocked(path, full=full)
+
+
+def _decode_raw_native_unlocked(path: Path, full: bool = False) -> Image.Image:
     import rawpy
 
     with rawpy.imread(str(path)) as raw:

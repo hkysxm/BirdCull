@@ -821,12 +821,15 @@ class BirdAnalysisEngine:
         import torch
         from ultralytics import YOLO
 
-        # Leave CPU headroom for the Qt GUI thread so recognition never triggers OS "Not Responding"
-        try:
-            cpu_n = os.cpu_count() or 4
-            torch.set_num_threads(max(1, cpu_n - 2))
-        except Exception:
-            pass
+        # Leave CPU headroom for the Qt GUI thread so recognition never triggers OS "Not Responding".
+        # Configure at most once per process to avoid Windows OpenMP runtime re-init issues.
+        if not getattr(BirdAnalysisEngine, '_torch_threads_configured', False):
+            BirdAnalysisEngine._torch_threads_configured = True
+            try:
+                cpu_n = os.cpu_count() or 4
+                torch.set_num_threads(max(1, cpu_n - 2))
+            except Exception:
+                pass
 
         self.torch = torch
         self.device = choose_device(torch)
