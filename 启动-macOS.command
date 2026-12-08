@@ -2,14 +2,16 @@
 cd "$(dirname "$0")" || exit 1
 
 # ============================================================================
-# BirdCull 自定义依赖与模型缓存安装位置（系统盘空间不足时，可直接填写外接 SSD 等路径）
+# BirdCull 自定义依赖与模型缓存安装位置 / 环境隔离模式
 # 示例：BIRDCULL_INSTALL_ROOT="/Volumes/SSD/BirdCullData"
-# 留空则使用已保存的配置或默认目录；可传 --install-root / --env-dir / --cache-dir 覆盖
+#       BIRDCULL_RUNTIME_MODE="system"   (复用本地/系统环境，默认) 或 "isolated" (独立隔离环境)
+# 留空则使用已保存的配置或默认设置；可传 --runtime-mode / --switch-mode / --check-reuse 覆盖
 # ============================================================================
 : "${BIRDCULL_INSTALL_ROOT:=}"
 : "${BIRDCULL_ENV_DIR:=}"
 : "${BIRDCULL_CACHE_DIR:=}"
-export BIRDCULL_INSTALL_ROOT BIRDCULL_ENV_DIR BIRDCULL_CACHE_DIR
+: "${BIRDCULL_RUNTIME_MODE:=}"
+export BIRDCULL_INSTALL_ROOT BIRDCULL_ENV_DIR BIRDCULL_CACHE_DIR BIRDCULL_RUNTIME_MODE
 
 # Finder does not inherit the terminal's Homebrew or Conda PATH.
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/miniforge3/bin:$HOME/miniconda3/bin:$HOME/anaconda3/bin:$PATH"
@@ -49,6 +51,9 @@ else
   fi
   if [[ -n "$BIRDCULL_CACHE_DIR" ]]; then
     extra_args+=(--cache-dir "$BIRDCULL_CACHE_DIR")
+  fi
+  if [[ -n "$BIRDCULL_RUNTIME_MODE" ]]; then
+    extra_args+=(--runtime-mode "$BIRDCULL_RUNTIME_MODE")
   fi
   "$python_cmd" bootstrap.py "${extra_args[@]}" "$@" 2>&1 | tee "$log_file"
   result=${pipestatus[1]}

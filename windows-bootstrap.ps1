@@ -1,5 +1,6 @@
 ﻿# Windows 10/11 x64 bootstrap. Reuses existing system/conda Python components when present,
-# lets users interactively pick a custom non-C: install directory on first run (or via -InstallRoot / -EnvDir / -ChooseDir),
+# lets users interactively pick a custom non-C: install directory AND runtime isolation mode
+# (system reuse vs isolated venv) on first run (or via -InstallRoot / -RuntimeMode / -SwitchMode / -ChooseDir),
 # and redirects managed Python, venv, pip cache, temp unpacking, and AI model caches off C:.
 param(
     [switch]$InstallOnly,
@@ -10,6 +11,11 @@ param(
     [string]$CacheDir = '',
     [string]$MoveEnv = '',
     [string]$MoveCache = '',
+    [ValidateSet('auto', 'system', 'isolated')][string]$RuntimeMode = 'auto',
+    [switch]$Isolated,
+    [ValidateSet('', 'system', 'isolated')][string]$SwitchMode = '',
+    [string]$BasePython = '',
+    [switch]$CheckReuse,
     [switch]$ChooseDir,
     [switch]$ForceManagedPython,
     [Parameter(ValueFromRemainingArguments=$true)][string[]]$PhotoArguments
@@ -43,6 +49,24 @@ try {
         $tmpFile = $filePath + '.tmp-' + [Guid]::NewGuid().ToString('N')
         [System.IO.File]::WriteAllText($tmpFile, $json, $utf8NoBom)
         Move-Item -LiteralPath $tmpFile -Destination $filePath -Force
+    }
+
+    function Update-JsonFields([string]$filePath, [hashtable]$updates) {
+        $merged = @{}
+        if (Test-Path -LiteralPath $filePath) {
+            try {
+                $existing = Get-Content -Raw -LiteralPath $filePath -Encoding UTF8 | ConvertFrom-Json
+                if ($existing) {
+                    foreach ($prop in $existing.PSObject.Properties) {
+                        $merged[$prop.Name] = $prop.Value
+                    }
+                }
+            } catch {}
+        }
+        foreach ($key in $updates.Keys) {
+            $merged[$key] = $updates[$key]
+        }
+        Write-JsonNoBom $filePath $merged
     }
 
     function Read-JsonField([string]$filePath, [string]$fieldName) {
@@ -176,18 +200,52 @@ try {
         }
     }
 
+    function Select-RuntimeModeInteractive([string]$defaultMode = 'system') {
+        $defNum = if ($defaultMode -eq 'isolated') { '2' } else { '1' }
+        Write-Host ''
+        Write-Host '--------------------------------------------------------------------' -ForegroundColor Cyan
+        Write-Host ' 选择依赖环境模式（安装后随时可在「设置 -> 依赖与缓存路径」切换/迁移）' -ForegroundColor Green
+        Write-Host '--------------------------------------------------------------------' -ForegroundColor Cyan
+        Write-Host '  [1] 复用本地 / 系统环境（默认推荐）'
+        Write-Host '      自动探测本机 Python / Conda 中已装的 PyTorch、PySide6 等组件，免重复下载'
+        Write-Host '  [2] 独立隔离环境（完全独立）'
+        Write-Host '      完全隔离系统/Conda 包，互不干扰，避免其他 Python 项目依赖冲突'
+        Write-Host ''
+        while ($true) {
+            $ans = Read-Host "请选择环境模式 [1=复用本地 / 2=独立隔离，直接回车 = ${defNum}]"
+            if (-not $ans -or -not $ans.Trim()) { return $defaultMode }
+            $t = $ans.Trim().ToLowerInvariant()
+            if ($t -in @('1', 'system', 'sys', 'reuse', 'local')) { return 'system' }
+            if ($t -in @('2', 'isolated', 'iso', 'venv', 'standalone')) { return 'isolated' }
+            Write-Host '无效输入，请输入 1 或 2（或直接按回车）。' -ForegroundColor Red
+        }
+    }
+
     $runtimeCfg = Join-Path $runtimeRoot 'runtime-location.json'
     $cacheCfg = Join-Path $runtimeRoot 'cache-location.json'
     $savedEnvDir = Read-JsonField $runtimeCfg 'runtime_directory'
     $savedCacheDir = Read-JsonField $cacheCfg 'cache_directory'
+    $savedRuntimeMode = Read-JsonField $runtimeCfg 'runtime_mode'
 
     $explicitRoot = Normalize-CustomPath ($(if ($InstallRoot) { $InstallRoot } else { $env:BIRDCULL_INSTALL_ROOT })) -AsRoot
     $explicitEnv = Normalize-CustomPath ($(if ($EnvDir) { $EnvDir } else { $env:BIRDCULL_ENV_DIR }))
     $explicitCache = Normalize-CustomPath ($(if ($CacheDir) { $CacheDir } else { $env:BIRDCULL_CACHE_DIR }))
 
+    $envRuntimeMode = if ($env:BIRDCULL_RUNTIME_MODE) { $env:BIRDCULL_RUNTIME_MODE.Trim().ToLowerInvariant() } else { '' }
+    $explicitMode = ''
+    if ($SwitchMode) {
+        $explicitMode = $SwitchMode.ToLowerInvariant()
+    } elseif ($Isolated -or $env:BIRDCULL_ISOLATED -eq '1') {
+        $explicitMode = 'isolated'
+    } elseif ($RuntimeMode -in @('system', 'isolated')) {
+        $explicitMode = $RuntimeMode.ToLowerInvariant()
+    } elseif ($envRuntimeMode -in @('system', 'isolated')) {
+        $explicitMode = $envRuntimeMode
+    }
+
     $inputRedirected = $false
     try { $inputRedirected = [Console]::IsInputRedirected } catch { $inputRedirected = $true }
-    $isInteractive = (-not $InstallOnly) -and (-not $env:CI) -and (-not $env:GITHUB_ACTIONS) -and (-not $inputRedirected) -and ([Environment]::UserInteractive)
+    $isInteractive = (-not $InstallOnly) -and (-not $CheckReuse) -and (-not $env:CI) -and (-not $env:GITHUB_ACTIONS) -and (-not $inputRedirected) -and ([Environment]::UserInteractive)
 
     $defaultEnv = Join-Path $runtimeRoot 'venv'
     $defaultCache = Join-Path $runtimeRoot 'cache'
@@ -196,22 +254,29 @@ try {
 
     $needPrompt = $isInteractive -and (
         $ChooseDir -or (
-            (-not $explicitRoot) -and (-not $explicitEnv) -and (-not $savedEnvDir) -and (-not $MoveEnv) -and (-not $hasInstalledDefault) -and (-not $hasInstalledSaved)
+            (-not $explicitRoot) -and (-not $explicitEnv) -and (-not $savedEnvDir) -and (-not $MoveEnv) -and (-not $SwitchMode) -and (-not $hasInstalledDefault) -and (-not $hasInstalledSaved)
         )
     )
 
     $userPickedCustom = $false
+    $userPickedMode = $false
     if ($needPrompt) {
         $chosenRoot = Select-InstallRootInteractive $runtimeRoot
         $explicitRoot = $chosenRoot
         $explicitEnv = Join-Path $chosenRoot 'venv'
         $explicitCache = Join-Path $chosenRoot 'cache'
         $userPickedCustom = $true
+        if (-not $explicitMode) {
+            $defaultModeForPrompt = if ($savedRuntimeMode -in @('system', 'isolated')) { $savedRuntimeMode } else { 'system' }
+            $explicitMode = Select-RuntimeModeInteractive $defaultModeForPrompt
+            $userPickedMode = $true
+        }
     } elseif ($explicitRoot) {
         if (-not $explicitEnv) { $explicitEnv = Join-Path $explicitRoot 'venv' }
         if (-not $explicitCache) { $explicitCache = Join-Path $explicitRoot 'cache' }
     }
 
+    $effectiveMode = if ($explicitMode) { $explicitMode } elseif ($savedRuntimeMode -in @('system', 'isolated')) { $savedRuntimeMode } else { 'system' }
     $effectiveEnvDir = if ($explicitEnv) { $explicitEnv } elseif ($savedEnvDir) { $savedEnvDir } else { $defaultEnv }
     $envParent = Split-Path -Parent $effectiveEnvDir
     if (-not $envParent) { $envParent = $effectiveEnvDir }
@@ -234,18 +299,27 @@ try {
     New-Item -ItemType Directory -Force -Path $envParent | Out-Null
     New-Item -ItemType Directory -Force -Path $effectiveCacheDir | Out-Null
 
+    $runtimeUpdates = @{}
     if ($userPickedCustom -or $explicitRoot -or $explicitEnv) {
-        Write-JsonNoBom $runtimeCfg @{ runtime_directory = $effectiveEnvDir }
+        $runtimeUpdates['runtime_directory'] = $effectiveEnvDir
+    }
+    if ($userPickedMode -or ($explicitMode -and -not $SwitchMode)) {
+        $runtimeUpdates['runtime_mode'] = $effectiveMode
+    }
+    if ($runtimeUpdates.Count -gt 0) {
+        Update-JsonFields $runtimeCfg $runtimeUpdates
     }
     if ($userPickedCustom -or $explicitRoot -or $explicitCache -or $autoOffCCache) {
-        Write-JsonNoBom $cacheCfg @{ cache_directory = $effectiveCacheDir }
+        Update-JsonFields $cacheCfg @{ cache_directory = $effectiveCacheDir }
     }
 
     # Check free disk space on the target drive and print active paths clearly
     try {
         $targetDriveInfo = New-Object System.IO.DriveInfo($envDrive)
         $freeGB = [Math]::Round($targetDriveInfo.AvailableFreeSpace / 1GB, 1)
+        $modeLabel = if ($effectiveMode -eq 'isolated') { '独立隔离环境 (isolated)' } else { '复用本地/系统环境 (system)' }
         Write-Host "BirdCull 依赖环境位置：${effectiveEnvDir}（所在盘剩余 ${freeGB} GB）" -ForegroundColor Cyan
+        Write-Host "BirdCull 环境隔离模式：${modeLabel}" -ForegroundColor Cyan
         Write-Host "BirdCull 模型缓存位置：${effectiveCacheDir}" -ForegroundColor Cyan
         if ((-not (Test-Path -LiteralPath (Join-Path $effectiveEnvDir 'birdcull-install.json'))) -and (-not $BaseOnly) -and $freeGB -lt 8.0) {
             Write-Host "提示：${envDrive} 剩余空间仅 ${freeGB} GB，安装完整 AI 依赖可能空间不足；可运行 '启动-Windows.cmd -ChooseDir' 改选其他磁盘。" -ForegroundColor Yellow
@@ -273,25 +347,87 @@ try {
     }
     function Get-ReuseScore([string]$exe) {
         try {
-            $s = & $exe -c "import importlib.util as u; w={'torch':4,'PySide6':3,'rawpy':2,'ultralytics':2,'transformers':2,'open_clip':2,'timm':2}; print(sum(v for k,v in w.items() if u.find_spec(k) is not None))" 2>$null
+            $s = & $exe -c "import importlib.util as u; w={'torch':4,'PySide6':3,'rawpy':2,'ultralytics':2,'transformers':2,'open_clip':2,'timm':2,'onnxruntime':1,'torchvision':1,'PIL':1,'numpy':1}; print(sum(v for k,v in w.items() if u.find_spec(k) is not None))" 2>$null
             if ($LASTEXITCODE -eq 0 -and $s -match '^\d+$') { return [int]$s }
         } catch {}
         return 0
     }
+    function Add-EnvPythonCandidates([System.Collections.Generic.List[string]]$list, [string]$envRoot) {
+        if (-not $envRoot -or -not (Test-Path -LiteralPath $envRoot)) { return }
+        foreach ($rel in @('python.exe', 'Scripts\python.exe')) {
+            $p = Join-Path $envRoot $rel
+            if (Test-Path -LiteralPath $p) { $list.Add($p); break }
+        }
+    }
+
     $python = $null
-    if ($env:BIRDCULL_PYTHON) {
+    $userPinnedPython = $false
+    if ($BasePython) {
+        if (-not (Test-Python $BasePython)) { throw "BasePython must point to 64-bit Python 3.10-3.13: $BasePython" }
+        $python = [System.IO.Path]::GetFullPath($BasePython)
+        $userPinnedPython = $true
+    } elseif ($env:BIRDCULL_PYTHON) {
         if (-not (Test-Python $env:BIRDCULL_PYTHON)) { throw 'BIRDCULL_PYTHON must point to 64-bit Python 3.10-3.13.' }
         $python = $env:BIRDCULL_PYTHON
+        $userPinnedPython = $true
     }
     if (-not $python -and -not $ForceManagedPython) {
-        # Discover system, conda, py-launcher, and managed Pythons and prefer one with pre-installed components
+        # Discover system, Conda (base + envs/* + environments.txt), py-launcher, python.org, and managed Pythons
         $candidates = New-Object System.Collections.Generic.List[string]
         foreach ($envVar in @($env:CONDA_PREFIX, $env:VIRTUAL_ENV)) {
-            if ($envVar) {
-                $p1 = Join-Path $envVar 'python.exe'
-                $p2 = Join-Path $envVar 'Scripts\python.exe'
-                if (Test-Path -LiteralPath $p1) { $candidates.Add($p1) }
-                if (Test-Path -LiteralPath $p2) { $candidates.Add($p2) }
+            if ($envVar) { Add-EnvPythonCandidates $candidates $envVar }
+        }
+        $condaRoots = New-Object System.Collections.Generic.List[string]
+        foreach ($baseDir in @($env:USERPROFILE, $env:ProgramData, $env:LOCALAPPDATA)) {
+            if ($baseDir) {
+                foreach ($name in @('miniconda3', 'anaconda3', 'miniforge3', 'mambaforge', 'conda')) {
+                    $r = Join-Path $baseDir $name
+                    if (Test-Path -LiteralPath $r) { $condaRoots.Add($r) }
+                }
+            }
+        }
+        if ($env:LOCALAPPDATA) {
+            $cont = Join-Path $env:LOCALAPPDATA 'Continuum\anaconda3'
+            if (Test-Path -LiteralPath $cont) { $condaRoots.Add($cont) }
+        }
+        foreach ($r in ($condaRoots | Select-Object -Unique)) {
+            Add-EnvPythonCandidates $candidates $r
+            $envsSub = Join-Path $r 'envs'
+            if (Test-Path -LiteralPath $envsSub) {
+                try {
+                    Get-ChildItem -LiteralPath $envsSub -Directory -ErrorAction SilentlyContinue | Select-Object -First 20 | ForEach-Object {
+                        Add-EnvPythonCandidates $candidates $_.FullName
+                    }
+                } catch {}
+            }
+        }
+        if ($env:USERPROFILE) {
+            $dotCondaEnvs = Join-Path $env:USERPROFILE '.conda\envs'
+            if (Test-Path -LiteralPath $dotCondaEnvs) {
+                try {
+                    Get-ChildItem -LiteralPath $dotCondaEnvs -Directory -ErrorAction SilentlyContinue | Select-Object -First 20 | ForEach-Object {
+                        Add-EnvPythonCandidates $candidates $_.FullName
+                    }
+                } catch {}
+            }
+            $condaEnvTxt = Join-Path $env:USERPROFILE '.conda\environments.txt'
+            if (Test-Path -LiteralPath $condaEnvTxt) {
+                try {
+                    Get-Content -LiteralPath $condaEnvTxt -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -First 30 | ForEach-Object {
+                        $line = $_.Trim()
+                        if ($line) { Add-EnvPythonCandidates $candidates $line }
+                    }
+                } catch {}
+            }
+        }
+        foreach ($minor in @('12', '11', '13', '10')) {
+            if ($env:LOCALAPPDATA) {
+                $userPy = Join-Path $env:LOCALAPPDATA ("Programs\Python\Python3$minor\python.exe")
+                if (Test-Path -LiteralPath $userPy) { $candidates.Add($userPy) }
+            }
+            if ($env:ProgramFiles) {
+                $sysPy = Join-Path $env:ProgramFiles ("Python3$minor\python.exe")
+                if (Test-Path -LiteralPath $sysPy) { $candidates.Add($sysPy) }
             }
         }
         $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
@@ -315,6 +451,10 @@ try {
         $bestScore = -1
         foreach ($cand in ($candidates | Select-Object -Unique)) {
             if (Test-Python $cand) {
+                if ($effectiveMode -eq 'isolated') {
+                    $python = $cand
+                    break
+                }
                 $score = Get-ReuseScore $cand
                 if ($score -gt $bestScore) {
                     $bestScore = $score
@@ -358,14 +498,29 @@ try {
         Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
         $python = $managed
     }
-    $env:BIRDCULL_PYTHON = $python
+
+    # Pass auto-discovered launcher Python via BIRDCULL_LAUNCHER_PYTHON so bootstrap.py can still score all Conda/system envs;
+    # keep BIRDCULL_PYTHON strictly for explicit user overrides (-BasePython or pre-set BIRDCULL_PYTHON).
+    $env:BIRDCULL_LAUNCHER_PYTHON = $python
+    if ($userPinnedPython) {
+        $env:BIRDCULL_PYTHON = $python
+    }
     $env:BIRDCULL_ENV_DIR = $effectiveEnvDir
     $env:BIRDCULL_CACHE_DIR = $effectiveCacheDir
 
     $env:PYTHONUTF8 = '1'
     $bootstrapArguments = @((Join-Path $PSScriptRoot 'bootstrap.py'), '--accelerator', $Accelerator)
+    if ($CheckReuse) { $bootstrapArguments += '--check-reuse' }
     if ($InstallOnly) { $bootstrapArguments += '--install-only' }
     if ($BaseOnly) { $bootstrapArguments += '--base-only' }
+    if ($SwitchMode) {
+        $bootstrapArguments += @('--switch-mode', $SwitchMode)
+    } elseif ($Isolated) {
+        $bootstrapArguments += '--isolated'
+    } elseif ($explicitMode -or $userPickedMode) {
+        $bootstrapArguments += @('--runtime-mode', $effectiveMode)
+    }
+    if ($BasePython) { $bootstrapArguments += @('--base-python', $python) }
     if ($userPickedCustom -or $explicitRoot -or $explicitEnv) { $bootstrapArguments += @('--env-dir', $effectiveEnvDir) }
     if ($userPickedCustom -or $explicitRoot -or $explicitCache -or $autoOffCCache) { $bootstrapArguments += @('--cache-dir', $effectiveCacheDir) }
     if ($MoveEnv) { $bootstrapArguments += @('--move-env', $MoveEnv) }

@@ -45,6 +45,13 @@ from ..location import (
     search_locations_online,
 )
 from ..models import PRESETS, model_spec
+from ..runtime import (
+    RUNTIME_MODES,
+    detect_runtime_mode,
+    inspect_runtime_status,
+    load_runtime_config,
+    normalize_runtime_mode,
+)
 from ..taxonomy import bilingual, is_species_in_realm, search_bird_taxonomy
 
 
@@ -797,11 +804,59 @@ class Settings(QDialog):
         grp_form.addRow(grp_note)
         tabs.addTab(grp_tab, '连拍分组')
 
-        # ---- Tab 4: Dependency Runtime & Software Cache Location ----
+        # ---- Tab 4: Dependency Runtime, System Reuse Diagnostics & Software Cache ----
         cache_tab = QWidget()
-        cache_form = QFormLayout(cache_tab)
+        cache_layout = QVBoxLayout(cache_tab)
+        cache_layout.setSpacing(10)
 
         current_runtime = str(getattr(parent, 'runtime_dir', ''))
+        rt_status = inspect_runtime_status(current_runtime or None)
+        rt_cfg = load_runtime_config(getattr(parent, 'runtime_config', None))
+        active_mode = rt_status.get('mode', 'system')
+        configured_mode = normalize_runtime_mode(
+            getattr(parent, 'runtime_mode', rt_cfg.get('runtime_mode', active_mode)),
+            default=active_mode,
+        )
+
+        # Live reuse diagnostic panel (instant in-process find_spec check — zero UI blocking)
+        diag_group = QGroupBox('当前环境与本地复用状态（实时检测）')
+        diag_layout = QVBoxLayout(diag_group)
+        diag_layout.setSpacing(4)
+        mode_zh = '复用本地 / 系统环境 (system)' if active_mode == 'system' else '独立隔离环境 (isolated)'
+        if configured_mode != active_mode:
+            next_zh = '复用本地 / 系统环境' if configured_mode == 'system' else '独立隔离环境'
+            mode_zh += f'  →  已预约下次启动切换为：{next_zh}'
+        sys_reused = rt_status.get('system_reused') or []
+        venv_local = rt_status.get('venv_installed') or []
+        missing_mods = rt_status.get('missing') or []
+        reused_str = '、'.join(sys_reused) if sys_reused else (
+            '无（当前为完全独立隔离环境）' if active_mode == 'isolated' else '无（全部组件当前位于 BirdCull 虚拟环境内）'
+        )
+        venv_str = '、'.join(venv_local) if venv_local else '无'
+        diag_lines = [
+            f'当前隔离模式：{mode_zh}',
+            f'基础 Python：{rt_status.get("base_python") or "未知"}',
+            f'✓ 已从本地/系统复用（{len(sys_reused)} 项）：{reused_str}',
+            f'• 虚拟环境内安装（{len(venv_local)} 项）：{venv_str}',
+        ]
+        if missing_mods:
+            diag_lines.append(f'⚠ 未检测到的组件（{len(missing_mods)} 项）：{"、".join(missing_mods)}')
+        self.runtime_status_label = QLabel('\n'.join(diag_lines))
+        self.runtime_status_label.setWordWrap(True)
+        self.runtime_status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        diag_layout.addWidget(self.runtime_status_label)
+        cache_layout.addWidget(diag_group)
+
+        cache_form = QFormLayout()
+        cache_form.setSpacing(8)
+
+        self.runtime_mode = QComboBox()
+        for label, value in RUNTIME_MODES:
+            self.runtime_mode.addItem(label, value)
+        mode_idx = self.runtime_mode.findData(configured_mode)
+        if mode_idx >= 0:
+            self.runtime_mode.setCurrentIndex(mode_idx)
+
         self.runtime_path = QLineEdit(current_runtime)
         runtime_row = QHBoxLayout()
         runtime_row.addWidget(self.runtime_path, 1)
@@ -815,8 +870,26 @@ class Settings(QDialog):
         browse_runtime.clicked.connect(choose_runtime)
         runtime_row.addWidget(browse_runtime)
 
-        self.migrate_runtime = QCheckBox('迁移现有 Python 依赖环境到新位置（保留旧环境备份，下次启动生效）')
+        self.migrate_runtime = QCheckBox('迁移/保留已有依赖包到目标环境（原目录保留备份，下次启动生效）')
         self.migrate_runtime.setChecked(True)
+
+        self.base_python = QLineEdit(str(rt_cfg.get('base_python') or ''))
+        self.base_python.setPlaceholderText('可选：留空自动探测本机 Python/Conda（切换复用特定 Conda 环境时可指定 python.exe）')
+        base_py_row = QHBoxLayout()
+        base_py_row.addWidget(self.base_python, 1)
+        browse_base_py = QPushButton('选择解释器…')
+
+        def choose_base_python():
+            picked, _ = QFileDialog.getOpenFileName(
+                self,
+                '选择基础 Python / Conda 解释器（64 位 3.10–3.13）',
+                self.base_python.text() or str(Path(rt_status.get('base_python') or '').parent),
+            )
+            if picked:
+                self.base_python.setText(picked)
+
+        browse_base_py.clicked.connect(choose_base_python)
+        base_py_row.addWidget(browse_base_py)
 
         self.cache_path = QLineEdit(str(parent.library.cache))
         cache_row = QHBoxLayout()
@@ -834,18 +907,25 @@ class Settings(QDialog):
         self.migrate_cache = QCheckBox('迁移旧缓存（含预览、缩略图、目录库、标记及模型缓存）；保留旧目录备份')
         self.migrate_cache.setChecked(True)
 
+        cache_form.addRow('环境隔离模式', self.runtime_mode)
         cache_form.addRow('依赖安装位置', runtime_row)
         cache_form.addRow(self.migrate_runtime)
+        cache_form.addRow('指定基础 Python', base_py_row)
         cache_form.addRow('软件缓存目录', cache_row)
         cache_form.addRow(self.migrate_cache)
+        cache_layout.addLayout(cache_form)
+
         cache_note = QLabel(
-            '• 安装前即可通过启动脚本或环境变量 BIRDCULL_INSTALL_ROOT / BIRDCULL_ENV_DIR / BIRDCULL_CACHE_DIR 指定任意磁盘（如 D:\\BirdCullData）。\n'
-            '• 若系统或 Conda 环境已安装 PyTorch / PySide6 / rawpy 等组件，启动器会自动直接复用，避免重复下载。\n'
-            '• 安装后可在此安全迁移依赖目录或缓存目录：目标须为空或尚不存在，旧目录保留为备份，原始 RAW 照片绝不移动。'
+            '• 安装前切换：首次双击启动器可交互选择，或在启动脚本设置 BIRDCULL_RUNTIME_MODE=system / isolated，'
+            '或运行「启动-Windows.cmd -RuntimeMode isolated / -ChooseDir」。\n'
+            '• 安装后切换/迁移：直接修改上方「环境隔离模式」即可原地切换（自动更新 pyvenv.cfg，下次启动自动补齐缺失组件）；'
+            '同时修改「依赖安装位置」则一步完成迁移与模式切换，旧目录保留备份。\n'
+            '• 命令行快速切换与诊断：启动-Windows.cmd -SwitchMode isolated / -SwitchMode system / -CheckReuse。'
         )
         cache_note.setWordWrap(True)
         cache_note.setObjectName('muted')
-        cache_form.addRow(cache_note)
+        cache_layout.addWidget(cache_note)
+        cache_layout.addStretch(1)
         tabs.addTab(cache_tab, '依赖与缓存路径')
 
         update_selector()

@@ -326,27 +326,41 @@ def test_launcher_scripts_encoding_and_custom_install_vars():
     win_ps1 = repo / 'windows-bootstrap.ps1'
     mac_cmd = repo / '启动-macOS.command'
 
-    # Windows .cmd MUST NOT have UTF-8 BOM (cmd.exe chokes on BOM), and MUST expose custom path variables
+    # Windows .cmd MUST NOT have UTF-8 BOM (cmd.exe chokes on BOM), and MUST expose custom path & runtime mode variables
     cmd_bytes = win_cmd.read_bytes()
     assert not cmd_bytes.startswith(b'\xef\xbb\xbf')
     cmd_text = cmd_bytes.decode('utf-8')
     assert 'BIRDCULL_INSTALL_ROOT' in cmd_text
     assert 'BIRDCULL_ENV_DIR' in cmd_text
     assert 'BIRDCULL_CACHE_DIR' in cmd_text
+    assert 'BIRDCULL_RUNTIME_MODE' in cmd_text
+    assert '-SwitchMode' in cmd_text
+    assert '-CheckReuse' in cmd_text
 
-    # Windows PowerShell 5.1 script with Chinese text MUST have UTF-8 BOM so any Windows locale parses it cleanly
+    # Windows PowerShell 5.1 script with Chinese text MUST have UTF-8 BOM + CRLF so any Windows locale parses it cleanly
     ps1_bytes = win_ps1.read_bytes()
     assert ps1_bytes.startswith(b'\xef\xbb\xbf')
+    assert b'\r\n' in ps1_bytes
     ps1_text = ps1_bytes.decode('utf-8-sig')
     assert '[string]$InstallRoot' in ps1_text
     assert '[switch]$ChooseDir' in ps1_text
+    assert '[string]$RuntimeMode' in ps1_text
+    assert '[switch]$Isolated' in ps1_text
+    assert '[string]$SwitchMode' in ps1_text
+    assert '[switch]$CheckReuse' in ps1_text
     assert 'Select-InstallRootInteractive' in ps1_text
+    assert 'Select-RuntimeModeInteractive' in ps1_text
+    assert 'Update-JsonFields' in ps1_text
     assert 'Write-JsonNoBom' in ps1_text
+    assert 'BIRDCULL_LAUNCHER_PYTHON' in ps1_text
 
-    # macOS launcher must expose BIRDCULL_INSTALL_ROOT and use LF line endings
+    # macOS launcher must expose BIRDCULL_INSTALL_ROOT & BIRDCULL_RUNTIME_MODE and use LF line endings
     mac_bytes = mac_cmd.read_bytes()
     assert b'\r\n' not in mac_bytes
-    assert 'BIRDCULL_INSTALL_ROOT' in mac_bytes.decode('utf-8')
+    mac_text = mac_bytes.decode('utf-8')
+    assert 'BIRDCULL_INSTALL_ROOT' in mac_text
+    assert 'BIRDCULL_RUNTIME_MODE' in mac_text
+    assert '--runtime-mode' in mac_text
 
 
 def test_setuptools_pinned_below_82_for_torch_compatibility(tmp_path, monkeypatch):
@@ -361,7 +375,7 @@ def test_setuptools_pinned_below_82_for_torch_compatibility(tmp_path, monkeypatc
     (tmp_path / 'bootstrap.py').write_text('bootstrap')
     pkg = tmp_path / 'birdcull'
     pkg.mkdir()
-    (pkg / '__init__.py').write_text('__version__ = "2.6.0"')
+    (pkg / '__init__.py').write_text('__version__ = "2.7.0"')
     env = tmp_path / 'env'
     env.mkdir()
     monkeypatch.setattr(bootstrap, 'ROOT', tmp_path)
@@ -399,6 +413,207 @@ def test_setuptools_pinned_below_82_for_torch_compatibility(tmp_path, monkeypatc
     assert any(bootstrap.SETUPTOOLS_SPEC in c for c in calls)
     assert any('--no-deps' in c for c in calls)
     assert not any('--force-reinstall' in c for c in calls)
+
+
+def test_conda_envs_and_launcher_python_discovery_preserve_reuse_scoring(tmp_path, monkeypatch):
+    """Ensure Conda base, envs/*, and ~/.conda/environments.txt are all discovered and not masked by BIRDCULL_LAUNCHER_PYTHON."""
+    fake_home = tmp_path / 'home'
+    py_sub = Path('python.exe') if bootstrap.sys.platform == 'win32' else Path('bin/python3')
+
+    # Create fake Conda base + envs/pytorch + external env registered in ~/.conda/environments.txt
+    conda_base_py = fake_home / 'miniconda3' / py_sub
+    conda_base_py.parent.mkdir(parents=True)
+    conda_base_py.write_text('py', encoding='utf-8')
+
+    conda_sub_py = fake_home / 'miniconda3' / 'envs' / 'pytorch' / py_sub
+    conda_sub_py.parent.mkdir(parents=True)
+    conda_sub_py.write_text('py', encoding='utf-8')
+
+    ext_env = tmp_path / 'D_Conda' / 'envs' / 'bird_ai'
+    ext_py = ext_env / py_sub
+    ext_py.parent.mkdir(parents=True)
+    ext_py.write_text('py', encoding='utf-8')
+
+    env_txt = fake_home / '.conda' / 'environments.txt'
+    env_txt.parent.mkdir(parents=True)
+    env_txt.write_text(str(ext_env) + '\n', encoding='utf-8')
+
+    launcher_py = tmp_path / 'plain_python' / py_sub
+    launcher_py.parent.mkdir(parents=True)
+    launcher_py.write_text('py', encoding='utf-8')
+
+    monkeypatch.setattr(bootstrap.Path, 'home', staticmethod(lambda: fake_home))
+    monkeypatch.delenv('CONDA_PREFIX', raising=False)
+    monkeypatch.delenv('VIRTUAL_ENV', raising=False)
+    monkeypatch.delenv('BIRDCULL_PYTHON', raising=False)
+    monkeypatch.delenv('BIRDCULL_ISOLATED', raising=False)
+    monkeypatch.setenv('BIRDCULL_LAUNCHER_PYTHON', str(launcher_py))
+    monkeypatch.setenv('BIRDCULL_RUNTIME_MODE', 'system')
+
+    discovered = bootstrap._conda_and_env_candidates()
+    assert str(conda_base_py) in discovered
+    assert str(conda_sub_py) in discovered
+    assert str(ext_py) in discovered
+
+    # find_python in 'system' mode scores all candidates and selects bird_ai (score=14) over plain launcher_py (score=0)
+    monkeypatch.setattr(bootstrap.shutil, 'which', lambda name: None)
+    monkeypatch.setattr(bootstrap, 'supported', lambda exe: Path(exe).is_file())
+    monkeypatch.setattr(
+        bootstrap,
+        '_score_python_reuse',
+        lambda exe: 14 if 'bird_ai' in str(exe) else (6 if 'pytorch' in str(exe) else 0),
+    )
+    assert Path(bootstrap.find_python()).resolve() == ext_py.resolve()
+
+    # In 'isolated' mode, find_python does NOT prefer a Conda sub-env just for its packages -> picks launcher_py cleanly
+    monkeypatch.setenv('BIRDCULL_RUNTIME_MODE', 'isolated')
+    assert Path(bootstrap.find_python()).resolve() == launcher_py.resolve()
+
+
+def test_switch_runtime_mode_in_place_and_cross_directory_migration(tmp_path):
+    """Verify post-install system <-> isolated switching works both in-place and with cross-directory migration."""
+    import subprocess
+    import sys
+    from birdcull.runtime import (
+        _find_site_packages,
+        configured_runtime,
+        configured_runtime_mode,
+        detect_runtime_mode,
+        inspect_runtime_status,
+        switch_runtime_mode,
+    )
+
+    cfg = tmp_path / 'runtime-location.json'
+    src_env = tmp_path / 'birdcull-venv'
+    subprocess.run(
+        [sys.executable, '-m', 'venv', '--without-pip', '--system-site-packages', str(src_env)],
+        check=True,
+    )
+    sp = _find_site_packages(src_env)
+    assert sp is not None
+    (sp / 'local_probe_mod.py').write_text('FLAG = "ok"\n', encoding='utf-8')
+    stamp = src_env / 'birdcull-install.json'
+    stamp.write_text('{"profile": "cpu", "runtime_mode": "system"}', encoding='utf-8')
+
+    assert detect_runtime_mode(src_env) == 'system'
+    st = inspect_runtime_status(src_env)
+    assert st['mode'] == 'system'
+    assert st['is_venv'] is True
+    assert st['base_python']
+
+    # 1. In-place switch: system -> isolated
+    res1 = switch_runtime_mode(src_env, 'isolated', config_file=cfg)
+    assert res1['relocated'] is False
+    assert res1['mode'] == 'isolated'
+    assert res1['needs_restart'] is True
+    assert detect_runtime_mode(src_env) == 'isolated'
+    assert 'include-system-site-packages = false' in (src_env / 'pyvenv.cfg').read_text('utf-8').lower()
+    # Stale install stamp invalidated so next launch fills missing isolated deps
+    assert not stamp.exists()
+    assert configured_runtime(cfg, tmp_path / 'fallback') == src_env.resolve()
+    assert configured_runtime_mode(cfg) == 'isolated'
+
+    # 2. In-place switch back: isolated -> system
+    stamp.write_text('{"profile": "cpu", "runtime_mode": "isolated"}', encoding='utf-8')
+    res2 = switch_runtime_mode(src_env, 'system', config_file=cfg)
+    assert res2['mode'] == 'system'
+    assert detect_runtime_mode(src_env) == 'system'
+    assert 'include-system-site-packages = true' in (src_env / 'pyvenv.cfg').read_text('utf-8').lower()
+    assert not stamp.exists()
+    assert configured_runtime_mode(cfg) == 'system'
+
+    # 3. Combined cross-directory migration + mode switch: system -> isolated at new directory
+    stamp.write_text('{"profile": "cpu", "runtime_mode": "system"}', encoding='utf-8')
+    dst_env = tmp_path / 'D_Drive' / 'isolated-venv'
+    res3 = switch_runtime_mode(src_env, 'isolated', destination=dst_env, migrate=True, config_file=cfg)
+    assert res3['relocated'] is True
+    assert res3['runtime_dir'] == dst_env.resolve()
+    assert res3['mode'] == 'isolated'
+    assert detect_runtime_mode(dst_env) == 'isolated'
+    assert 'include-system-site-packages = false' in (dst_env / 'pyvenv.cfg').read_text('utf-8').lower()
+    # Old environment preserved untouched as backup (with original stamp & mode)
+    assert detect_runtime_mode(src_env) == 'system'
+    assert stamp.is_file()
+    # New isolated env dropped stale system stamp and retained migrated site-packages module
+    assert not (dst_env / 'birdcull-install.json').exists()
+    dst_py = dst_env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+    probe = subprocess.run([str(dst_py), '-c', 'import local_probe_mod; print(local_probe_mod.FLAG)'], capture_output=True, text=True, check=True)
+    assert probe.stdout.strip() == 'ok'
+    assert configured_runtime(cfg, src_env) == dst_env.resolve()
+    assert configured_runtime_mode(cfg) == 'isolated'
+
+
+def test_prepare_environment_reconciles_existing_venv_mode_and_preserves_config(tmp_path, monkeypatch):
+    """Existing venvs must automatically reconcile pyvenv.cfg when runtime_mode changes."""
+    import subprocess
+    import sys
+
+    cfg_file = tmp_path / 'config' / 'runtime-location.json'
+    monkeypatch.setattr(bootstrap, 'runtime_config_file', lambda: cfg_file)
+    monkeypatch.delenv('BIRDCULL_ENV_DIR', raising=False)
+    monkeypatch.delenv('BIRDCULL_ISOLATED', raising=False)
+    monkeypatch.delenv('BIRDCULL_RUNTIME_MODE', raising=False)
+    monkeypatch.setattr(bootstrap, 'install_dependencies', lambda *a: None)
+
+    env = tmp_path / 'existing-venv'
+    subprocess.run(
+        [sys.executable, '-m', 'venv', '--without-pip', '--system-site-packages', str(env)],
+        check=True,
+    )
+    stamp = env / 'birdcull-install.json'
+    stamp.write_text('{"profile": "base"}', encoding='utf-8')
+    monkeypatch.setattr(bootstrap, 'supported', lambda p: True)
+
+    # Switching existing system venv to isolated updates pyvenv.cfg, clears stamp, and saves runtime_mode
+    bootstrap.prepare_environment(base_only=True, env_dir=env, runtime_mode='isolated')
+    assert bootstrap._detect_env_mode(env) == 'isolated'
+    assert not stamp.exists()
+    saved = bootstrap._read_json_dict(cfg_file)
+    assert saved['runtime_mode'] == 'isolated'
+    assert Path(saved['runtime_directory']) == env.resolve()
+
+    # Switching back to system updates pyvenv.cfg to true and persists runtime_mode='system'
+    stamp.write_text('{"profile": "base"}', encoding='utf-8')
+    bootstrap.prepare_environment(base_only=True, env_dir=env, runtime_mode='system')
+    assert bootstrap._detect_env_mode(env) == 'system'
+    assert not stamp.exists()
+    assert bootstrap._read_json_dict(cfg_file)['runtime_mode'] == 'system'
+
+
+def test_verify_pip_check_filters_unrelated_host_conflicts_in_system_mode(monkeypatch):
+    """In system-reuse mode, unrelated host/Conda conflicts warn instead of crashing; BirdCull conflicts still fail."""
+    import subprocess
+    from types import SimpleNamespace
+
+    # 1. Unrelated third-party package conflict in system mode -> non-fatal!
+    monkeypatch.setattr(
+        bootstrap.subprocess,
+        'run',
+        lambda *a, **k: SimpleNamespace(
+            returncode=1,
+            stdout='gradio 4.44.0 requires fastapi<0.110, but you have fastapi 0.115.0.\njupyter-server 2.1 requires anyio<4, which is not installed.\n',
+            stderr='',
+        ),
+    )
+    bootstrap._verify_pip_check('python', {}, 'system')
+
+    # Same conflict in isolated mode -> strict failure!
+    with pytest.raises(subprocess.CalledProcessError):
+        bootstrap._verify_pip_check('python', {}, 'isolated')
+
+    # 2. BirdCull core/AI dependency conflict (e.g. torch + setuptools) -> ALWAYS fatal even in system mode!
+    monkeypatch.setattr(
+        bootstrap.subprocess,
+        'run',
+        lambda *a, **k: SimpleNamespace(
+            returncode=1,
+            stdout='torch 2.11.0+cu128 has requirement setuptools<82, but you have setuptools 84.2.1.\n',
+            stderr='',
+        ),
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        bootstrap._verify_pip_check('python', {}, 'system')
+
 
 
 

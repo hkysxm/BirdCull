@@ -1,15 +1,19 @@
 """Cross-platform automatic dependency bootstrap for BirdCull (Windows RTX / Apple Silicon / CPU).
 
-Key capabilities in v2.1:
+Key capabilities:
 1. Automatically detects and reuses system/conda/host-installed Python components
-   (PySide6, PyTorch/CUDA/MPS, rawpy, ultralytics, transformers, open_clip, timm, etc.)
+   (PySide6, PyTorch/CUDA/MPS, rawpy, ultralytics, transformers, open_clip, timm, onnxruntime, etc.)
    via --system-site-packages and per-component probes — avoiding redundant downloads.
-2. Supports specifying & safely relocating BOTH the dependency installation directory
+2. Supports install-time AND post-install switching & migration between:
+   - ``system`` mode (reuse local/system/Conda packages)
+   - ``isolated`` mode (fully standalone virtual environment)
+   via --runtime-mode / --isolated / --switch-mode / BIRDCULL_RUNTIME_MODE / GUI Settings.
+3. Supports specifying & safely relocating BOTH the dependency installation directory
    (--env-dir / --move-env / BIRDCULL_ENV_DIR / runtime-location.json) AND the software
    cache directory (--cache-dir / --move-cache / BIRDCULL_CACHE_DIR / cache-location.json)
    both BEFORE and AFTER installation.
-3. Splits dependency fingerprint from BirdCull code fingerprint so code updates take ~1s.
-4. Multi-tier NVIDIA CUDA wheel selection (cu128 / cu126 / cu121) for Windows RTX GPUs
+4. Splits dependency fingerprint from BirdCull code fingerprint so code updates take ~1s.
+5. Multi-tier NVIDIA CUDA wheel selection (cu128 / cu126 / cu121) for Windows RTX GPUs
    and native arm64 MPS support for Apple Silicon Macs.
 """
 from __future__ import annotations
@@ -34,6 +38,45 @@ MAX_VERSION_EXCL = (3, 14)
 # PyTorch 2.11+ requires setuptools<82 (setuptools 82+ removed legacy pkg_resources APIs).
 SETUPTOOLS_SPEC = 'setuptools>=68,<82'
 
+# Core & AI package names relevant to BirdCull when filtering non-fatal host conflicts in system-reuse mode.
+BIRDCULL_CHECK_PACKAGES = frozenset(
+    {
+        'birdcull',
+        'pyside6',
+        'pyside6-essentials',
+        'pyside6-addons',
+        'shiboken6',
+        'pillow',
+        'numpy',
+        'rawpy',
+        'exifread',
+        'send2trash',
+        'torch',
+        'torchvision',
+        'ultralytics',
+        'transformers',
+        'open-clip-torch',
+        'timm',
+        'onnxruntime',
+        'setuptools',
+        'huggingface-hub',
+        'safetensors',
+        'tokenizers',
+        'scipy',
+        'opencv-python',
+        'protobuf',
+    }
+)
+
+
+def normalize_runtime_mode(mode: str | None, default: str = 'system') -> str:
+    val = str(mode or '').strip().lower()
+    if val in ('isolated', 'isolate', 'venv', 'standalone', 'private', '1', 'true'):
+        return 'isolated'
+    if val in ('system', 'reuse', 'shared', 'host', 'local', '0', 'false'):
+        return 'system'
+    return default if default in ('system', 'isolated') else 'system'
+
 
 def _app_data_root() -> Path:
     if sys.platform == 'win32':
@@ -55,9 +98,19 @@ def cache_config_file() -> Path:
     return _app_data_root() / 'cache-location.json'
 
 
+def _read_json_dict(config_file: Path) -> dict:
+    try:
+        data = json.loads(config_file.read_text('utf-8'))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
 def _read_location_json(config_file: Path, key: str, default: Path) -> Path:
     try:
-        value = json.loads(config_file.read_text('utf-8'))[key]
+        value = _read_json_dict(config_file)[key]
         if isinstance(value, str) and Path(value).is_absolute():
             return Path(value).resolve()
     except (OSError, ValueError, KeyError, TypeError):
@@ -65,19 +118,136 @@ def _read_location_json(config_file: Path, key: str, default: Path) -> Path:
     return default.resolve()
 
 
-def _write_location_json(config_file: Path, key: str, directory: str | Path) -> Path:
-    target = Path(directory).expanduser().resolve()
+def _write_json_dict(config_file: Path, payload: dict) -> None:
     config_file.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f'.{config_file.stem}-', dir=config_file.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            json.dump({key: str(target)}, f, ensure_ascii=False)
+            json.dump(payload, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(name, config_file)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def _write_location_json(config_file: Path, key: str, directory: str | Path) -> Path:
+    target = Path(directory).expanduser().resolve()
+    payload = _read_json_dict(config_file)
+    payload[key] = str(target)
+    _write_json_dict(config_file, payload)
     return target
+
+
+def _update_runtime_config(
+    config_file: Path,
+    *,
+    directory: str | Path | None = None,
+    mode: str | None = None,
+    base_python: str | Path | None = None,
+) -> dict:
+    payload = _read_json_dict(config_file)
+    if directory is not None:
+        payload['runtime_directory'] = str(Path(directory).expanduser().resolve())
+    if mode is not None:
+        payload['runtime_mode'] = normalize_runtime_mode(mode)
+    if base_python is not None:
+        cleaned = str(base_python).strip()
+        if cleaned:
+            payload['base_python'] = str(Path(cleaned).expanduser().resolve())
+        else:
+            payload.pop('base_python', None)
+    _write_json_dict(config_file, payload)
+    return payload
+
+
+def resolve_runtime_mode(cli_mode: str | None = None, isolate: bool = False) -> str:
+    """Resolve runtime isolation mode: --isolated / --runtime-mode > env vars > runtime-location.json > 'system'."""
+    if isolate:
+        return 'isolated'
+    raw_cli = str(cli_mode or '').strip().lower()
+    if raw_cli and raw_cli != 'auto':
+        return normalize_runtime_mode(raw_cli)
+    if os.environ.get('BIRDCULL_ISOLATED') == '1':
+        return 'isolated'
+    env_mode = os.environ.get('BIRDCULL_RUNTIME_MODE', '').strip().lower()
+    if env_mode and env_mode != 'auto':
+        return normalize_runtime_mode(env_mode)
+    saved = _read_json_dict(runtime_config_file()).get('runtime_mode')
+    if saved:
+        return normalize_runtime_mode(str(saved))
+    return 'system'
+
+
+def _detect_env_mode(env: Path, fallback: str | None = None) -> str:
+    cfg_path = env / 'pyvenv.cfg'
+    if cfg_path.is_file():
+        try:
+            for line in cfg_path.read_text('utf-8', errors='replace').splitlines():
+                if '=' in line and line.split('=', 1)[0].strip().lower() == 'include-system-site-packages':
+                    return 'system' if line.split('=', 1)[1].strip().lower() == 'true' else 'isolated'
+        except OSError:
+            pass
+    if fallback in ('system', 'isolated'):
+        return fallback
+    return resolve_runtime_mode()
+
+
+def _read_pyvenv_base_python(env: Path) -> str | None:
+    cfg_path = env / 'pyvenv.cfg'
+    if not cfg_path.is_file():
+        return None
+    kv: dict[str, str] = {}
+    try:
+        for line in cfg_path.read_text('utf-8', errors='replace').splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                kv[k.strip().lower()] = v.strip()
+    except OSError:
+        return None
+    exe = kv.get('executable')
+    if exe and Path(exe).is_file():
+        return str(Path(exe).resolve())
+    home = kv.get('home')
+    if home:
+        for name in ('python.exe', 'python3', 'python'):
+            cand = Path(home) / name
+            if cand.is_file():
+                return str(cand.resolve())
+    return None
+
+
+def _set_pyvenv_system_site_packages(env: Path, include_system: bool) -> bool:
+    cfg_path = env / 'pyvenv.cfg'
+    if not cfg_path.is_file():
+        return False
+    desired = 'true' if include_system else 'false'
+    lines = cfg_path.read_text('utf-8', errors='replace').splitlines()
+    found = False
+    changed = False
+    new_lines: list[str] = []
+    for line in lines:
+        if '=' in line and line.split('=', 1)[0].strip().lower() == 'include-system-site-packages':
+            found = True
+            if line.split('=', 1)[1].strip().lower() != desired:
+                changed = True
+            new_lines.append(f'include-system-site-packages = {desired}')
+        else:
+            new_lines.append(line)
+    if not found:
+        new_lines.append(f'include-system-site-packages = {desired}')
+        changed = True
+    if changed:
+        fd, tmp_name = tempfile.mkstemp(prefix='.pyvenv-', dir=cfg_path.parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(new_lines) + '\n')
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, cfg_path)
+        finally:
+            Path(tmp_name).unlink(missing_ok=True)
+    return changed
 
 
 def resolve_install_root(cli_install_root: str | Path | None = None) -> Path | None:
@@ -218,38 +388,102 @@ def _score_python_reuse(executable: str) -> int:
     return 0
 
 
+def _append_env_pythons(env_root: Path, py_rel: tuple[str, ...], out: list[str]) -> None:
+    for rel in py_rel:
+        p = env_root / rel
+        if p.is_file():
+            out.append(str(p))
+            break
+
+
 def _conda_and_env_candidates() -> list[str]:
+    """Discover local Conda base/sub-environments, active venvs, and standard per-user Pythons."""
     out: list[str] = []
     py_rel = ('python.exe', 'Scripts/python.exe') if sys.platform == 'win32' else ('bin/python3', 'bin/python')
+
     for var in ('CONDA_PREFIX', 'VIRTUAL_ENV'):
         val = os.environ.get(var)
         if val:
-            for rel in py_rel:
-                p = Path(val) / rel
-                if p.is_file():
-                    out.append(str(p))
+            _append_env_pythons(Path(val), py_rel, out)
+
     home = Path.home()
-    roots = [home / name for name in ('miniconda3', 'anaconda3', 'miniforge3', 'mambaforge')]
+    conda_roots = [home / name for name in ('miniconda3', 'anaconda3', 'miniforge3', 'mambaforge', 'conda')]
     if sys.platform == 'win32' and os.name == 'nt':
         prog = os.environ.get('ProgramData', r'C:\ProgramData')
-        roots += [Path(prog) / name for name in ('miniconda3', 'anaconda3', 'miniforge3')]
-    for r in roots:
-        for rel in py_rel:
-            p = r / rel
-            if p.is_file():
-                out.append(str(p))
+        local_app = os.environ.get('LOCALAPPDATA') or str(home / 'AppData' / 'Local')
+        for base in (Path(prog), Path(local_app)):
+            conda_roots += [base / name for name in ('miniconda3', 'anaconda3', 'miniforge3', 'mambaforge')]
+        conda_roots.append(Path(local_app) / 'Continuum' / 'anaconda3')
+        # Standard python.org per-user & machine-wide installs (even if not on PATH)
+        prog_files = os.environ.get('ProgramFiles', r'C:\Program Files')
+        for minor in ('12', '11', '13', '10'):
+            for py_cand in (
+                Path(local_app) / 'Programs' / 'Python' / f'Python3{minor}' / 'python.exe',
+                Path(prog_files) / f'Python3{minor}' / 'python.exe',
+            ):
+                if py_cand.is_file():
+                    out.append(str(py_cand))
+
+    for root in conda_roots:
+        if not root.is_dir():
+            continue
+        _append_env_pythons(root, py_rel, out)
+        envs_dir = root / 'envs'
+        if envs_dir.is_dir():
+            try:
+                subdirs = sorted((d for d in envs_dir.iterdir() if d.is_dir()), key=lambda d: d.name.lower())[:20]
+            except OSError:
+                subdirs = []
+            for sub in subdirs:
+                _append_env_pythons(sub, py_rel, out)
+
+    # Conda ~/.conda/envs and ~/.conda/environments.txt (covers custom drives like D:\Miniconda3\envs\pytorch)
+    dot_conda = home / '.conda'
+    dot_conda_envs = dot_conda / 'envs'
+    if dot_conda_envs.is_dir():
+        try:
+            subdirs = sorted((d for d in dot_conda_envs.iterdir() if d.is_dir()), key=lambda d: d.name.lower())[:20]
+        except OSError:
+            subdirs = []
+        for sub in subdirs:
+            _append_env_pythons(sub, py_rel, out)
+
+    env_txt = dot_conda / 'environments.txt'
+    if env_txt.is_file():
+        try:
+            lines = [ln.strip() for ln in env_txt.read_text('utf-8', errors='replace').splitlines() if ln.strip()][:30]
+        except OSError:
+            lines = []
+        for line in lines:
+            p = Path(line)
+            if p.is_dir():
+                _append_env_pythons(p, py_rel, out)
+
     return out
 
 
-def find_python() -> str:
-    override = os.environ.get('BIRDCULL_PYTHON')
-    if override:
-        if supported(override):
-            return override
-        raise RuntimeError(
-            'BIRDCULL_PYTHON must point to Python 3.10 or newer (64-bit, 3.10-3.13; native arm64 on Apple Silicon).'
-        )
-    candidates = [sys.executable]
+def _dedupe_executables(candidates: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for exe in candidates:
+        if not exe:
+            continue
+        try:
+            key = os.path.normcase(str(Path(exe).resolve())) if Path(exe).exists() else os.path.normcase(str(exe))
+        except OSError:
+            key = os.path.normcase(str(exe))
+        if key not in seen:
+            seen.add(key)
+            unique.append(exe)
+    return unique
+
+
+def _discover_valid_pythons() -> list[str]:
+    candidates: list[str] = []
+    launcher_py = os.environ.get('BIRDCULL_LAUNCHER_PYTHON')
+    if launcher_py:
+        candidates.append(launcher_py)
+    candidates.append(sys.executable)
     candidates += _conda_and_env_candidates()
     for name in ('python3.12', 'python3.11', 'python3.13', 'python3.10', 'python3', 'python'):
         try:
@@ -277,8 +511,18 @@ def find_python() -> str:
                     candidates.append(result.stdout.strip())
             except (OSError, subprocess.TimeoutExpired):
                 pass
+    return [exe for exe in _dedupe_executables(candidates) if supported(exe)]
 
-    valid = [exe for exe in dict.fromkeys(candidates) if supported(exe)]
+
+def find_python() -> str:
+    override = os.environ.get('BIRDCULL_PYTHON')
+    if override:
+        if supported(override):
+            return override
+        raise RuntimeError(
+            'BIRDCULL_PYTHON must point to Python 3.10 or newer (64-bit, 3.10-3.13; native arm64 on Apple Silicon).'
+        )
+    valid = _discover_valid_pythons()
     if not valid:
         raise RuntimeError(
             'Python 3.10+ is required. Please install Python 3.12 (64-bit) from '
@@ -286,8 +530,8 @@ def find_python() -> str:
             'Apple Silicon requires native arm64 Python; macOS system Python 3.9 is not supported.'
         )
 
-    # Prefer a compatible Python that already has BirdCull components (PyTorch / PySide6 / rawpy) installed
-    if len(valid) > 1:
+    # In system-reuse mode, prefer a compatible Python (e.g. Conda env) that already has BirdCull components installed.
+    if len(valid) > 1 and resolve_runtime_mode() == 'system':
         scored = [(_score_python_reuse(exe), idx, exe) for idx, exe in enumerate(valid)]
         best_score, _, best_exe = max(scored, key=lambda item: (item[0], -item[1]))
         if best_score > 0:
@@ -431,17 +675,32 @@ def _compute_fingerprints(selected: str) -> tuple[str, str]:
 
 
 def probe_environment_components(python, base_only: bool, selected: str) -> dict | None:
-    """Inspect which BirdCull components are already importable (including system site-packages)."""
+    """Inspect which BirdCull components are already importable (and whether reused from system vs in venv)."""
     modules = ['PySide6', 'PIL', 'numpy', 'rawpy', 'exifread', 'send2trash']
     if not base_only:
         modules += ['torch', 'torchvision', 'ultralytics', 'transformers', 'open_clip', 'timm', 'onnxruntime']
     probe_code = (
-        'import importlib, json; '
+        'import importlib, importlib.util, json, pathlib, sys; '
         f'mods={modules!r}; sel={selected!r}; base_only={base_only!r}; '
-        'present=[]; missing=[]; '
+        'pref=pathlib.Path(sys.prefix).resolve(); is_venv=(sys.prefix != sys.base_prefix); '
+        'present=[]; missing=[]; reused_from_system=[]; in_venv=[]; '
         'for m in mods:\n'
         '    try:\n'
         '        importlib.import_module(m); present.append(m)\n'
+        '        sp = importlib.util.find_spec(m)\n'
+        '        orig = (sp.origin if sp else None) or (list(sp.submodule_search_locations)[0] if (sp and sp.submodule_search_locations) else "")\n'
+        '        if is_venv and orig:\n'
+        '            try:\n'
+        '                if pathlib.Path(orig).resolve().is_relative_to(pref):\n'
+        '                    in_venv.append(m)\n'
+        '                else:\n'
+        '                    reused_from_system.append(m)\n'
+        '            except Exception:\n'
+        '                in_venv.append(m)\n'
+        '        elif is_venv:\n'
+        '            in_venv.append(m)\n'
+        '        else:\n'
+        '            reused_from_system.append(m)\n'
         '    except Exception:\n'
         '        missing.append(m)\n'
         'qt_ok=False\n'
@@ -471,7 +730,8 @@ def probe_environment_components(python, base_only: bool, selected: str) -> dict
         '        setuptools_ok = False\n'
         'except Exception:\n'
         '    setuptools_ok = True\n'
-        'print(json.dumps({"present": present, "missing": missing, "qt_ok": qt_ok, "torch_ok": torch_ok, "setuptools_ok": setuptools_ok, "device": device}))'
+        'print(json.dumps({"present": present, "missing": missing, "reused_from_system": reused_from_system, '
+        '"in_venv": in_venv, "qt_ok": qt_ok, "torch_ok": torch_ok, "setuptools_ok": setuptools_ok, "device": device}))'
     )
     try:
         proc = subprocess.run([str(python), '-c', probe_code], capture_output=True, text=True, timeout=30)
@@ -494,8 +754,49 @@ def _write_install_stamp(stamp: Path, record: dict) -> None:
     os.replace(temporary, stamp)
 
 
+def _verify_pip_check(python, pip_env: dict, runtime_mode: str) -> None:
+    """Run ``pip check`` strictly in isolated mode, and filter unrelated host conflicts in system-reuse mode."""
+    cmd = [str(python), '-m', 'pip', 'check']
+    proc = subprocess.run(cmd, env=pip_env, capture_output=True, text=True)
+    if proc.returncode == 0:
+        return
+    stdout = getattr(proc, 'stdout', '') or ''
+    stderr = getattr(proc, 'stderr', '') or ''
+    combined_lines = [ln.strip() for ln in (stdout + '\n' + stderr).splitlines() if ln.strip()]
+    if runtime_mode != 'system':
+        if combined_lines:
+            print('\n'.join(combined_lines), file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+
+    # In system-reuse mode, unrelated packages installed in the host/Conda environment
+    # (e.g. jupyter/gradio/tensorflow) should not abort BirdCull unless BirdCull's own deps are broken.
+    birdcull_conflicts: list[str] = []
+    unrelated_conflicts: list[str] = []
+    for line in combined_lines:
+        match = re.match(r'^([A-Za-z0-9_.-]+)\s+\S+\s+(?:requires|has requirement)\b', line)
+        if match:
+            pkg_norm = match.group(1).lower().replace('_', '-')
+            if pkg_norm in BIRDCULL_CHECK_PACKAGES:
+                birdcull_conflicts.append(line)
+            else:
+                unrelated_conflicts.append(line)
+        else:
+            birdcull_conflicts.append(line)
+
+    if birdcull_conflicts:
+        print('\n'.join(birdcull_conflicts), file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+    if unrelated_conflicts:
+        print(
+            'Note: ignoring unrelated host/system package conflict(s) in system-reuse mode:\n  '
+            + '\n  '.join(unrelated_conflicts[:8]),
+            flush=True,
+        )
+
+
 def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -> None:
     selected = 'base' if base_only else select_accelerator(accelerator)
+    env_mode = _detect_env_mode(env)
     deps_fp, code_fp = _compute_fingerprints(selected)
     stamp = env / 'birdcull-install.json'
 
@@ -522,9 +823,10 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
             current = {}
 
     probe = subprocess.run([str(python), '-c', imports], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if current.get('deps_fingerprint') == deps_fp and probe.returncode == 0:
+    mode_matches = current.get('runtime_mode', env_mode) == env_mode
+    if current.get('deps_fingerprint') == deps_fp and mode_matches and probe.returncode == 0:
         if current.get('code_fingerprint') == code_fp:
-            print('Dependencies ready (' + selected + ').', flush=True)
+            print(f'Dependencies ready ({selected}, mode={env_mode}).', flush=True)
             return
         # Fast path: only BirdCull source files changed — update package without touching PyTorch!
         print('Updating BirdCull package code (reusing installed AI/CUDA dependencies)...', flush=True)
@@ -535,14 +837,22 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
                 check=True,
             )
         current['code_fingerprint'] = code_fp
+        current['runtime_mode'] = env_mode
         _write_install_stamp(stamp, current)
-        print('BirdCull package updated (' + selected + ').', flush=True)
+        print(f'BirdCull package updated ({selected}, mode={env_mode}).', flush=True)
         return
 
     # Check whether system/host Python (via --system-site-packages) or this env already provides components!
     comp = probe_environment_components(python, base_only, selected)
     if comp is not None and comp['present']:
-        print('Detected pre-installed components (reusing directly): ' + ', '.join(comp['present']), flush=True)
+        sys_reused = comp.get('reused_from_system') or []
+        venv_local = comp.get('in_venv') or []
+        if sys_reused:
+            print('Reusing local/system components directly: ' + ', '.join(sys_reused), flush=True)
+        if venv_local:
+            print('Already installed inside BirdCull venv: ' + ', '.join(venv_local), flush=True)
+        if not sys_reused and not venv_local:
+            print('Detected pre-installed components (reusing directly): ' + ', '.join(comp['present']), flush=True)
 
     # Full reuse fast-path: ALL required components are already installed in system/host environment!
     if comp is not None and not comp['missing'] and comp['qt_ok'] and (base_only or comp['torch_ok']):
@@ -577,11 +887,13 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
             'code_fingerprint': code_fp,
             'fingerprint': deps_fp,
             'profile': selected,
+            'runtime_mode': env_mode,
             'device': comp['device'],
             'reused_components': comp['present'],
+            'reused_from_system': comp.get('reused_from_system', []),
         }
         _write_install_stamp(stamp, record)
-        print('Dependencies ready via system reuse. Inference device: ' + comp['device'], flush=True)
+        print(f'Dependencies ready via reuse (mode={env_mode}). Inference device: ' + comp['device'], flush=True)
         return
 
     pip = [str(python), '-m', 'pip']
@@ -620,7 +932,7 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
         # With --system-site-packages, pip automatically skips any already-satisfied system components.
         target = str(ROOT) if base_only else str(ROOT) + '[ai]'
         subprocess.run(pip + ['install', target], env=pip_env, check=True)
-        subprocess.run(pip + ['check'], env=pip_env, check=True)
+        _verify_pip_check(python, pip_env, env_mode)
     subprocess.run([str(python), '-c', imports], check=True)
 
     device = 'not installed'
@@ -648,11 +960,13 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
         'code_fingerprint': code_fp,
         'fingerprint': deps_fp,  # backward-compatible key
         'profile': selected,
+        'runtime_mode': env_mode,
         'device': device,
         'reused_components': comp['present'] if comp is not None else [],
+        'reused_from_system': comp.get('reused_from_system', []) if comp is not None else [],
     }
     _write_install_stamp(stamp, record)
-    print('Dependencies installed. Inference device: ' + device, flush=True)
+    print(f'Dependencies installed (mode={env_mode}). Inference device: ' + device, flush=True)
 
 
 def prepare_environment(
@@ -661,38 +975,124 @@ def prepare_environment(
     env_dir: str | Path | None = None,
     isolate: bool = False,
     install_root: str | Path | None = None,
+    runtime_mode: str = 'auto',
+    base_python: str | Path | None = None,
 ) -> Path:
     env = resolve_env_dir(env_dir, cli_install_root=install_root)
-    if env_dir is not None or install_root is not None or os.environ.get('BIRDCULL_INSTALL_ROOT'):
-        _write_location_json(runtime_config_file(), 'runtime_directory', env)
+    desired_mode = resolve_runtime_mode(cli_mode=runtime_mode, isolate=isolate)
+    explicit_mode = bool(
+        isolate
+        or str(runtime_mode or '').strip().lower() in ('system', 'isolated')
+        or os.environ.get('BIRDCULL_ISOLATED') == '1'
+        or os.environ.get('BIRDCULL_RUNTIME_MODE', '').strip().lower() in ('system', 'isolated')
+    )
+    if (
+        env_dir is not None
+        or install_root is not None
+        or os.environ.get('BIRDCULL_INSTALL_ROOT')
+        or explicit_mode
+        or base_python is not None
+    ):
+        _update_runtime_config(
+            runtime_config_file(),
+            directory=env if (env_dir is not None or install_root is not None or os.environ.get('BIRDCULL_INSTALL_ROOT')) else None,
+            mode=desired_mode if (explicit_mode or env_dir is not None or install_root is not None) else None,
+            base_python=base_python,
+        )
+
     python = env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
-    use_system_sp = not (isolate or os.environ.get('BIRDCULL_ISOLATED') == '1')
+    use_system_sp = desired_mode == 'system'
+    saved_cfg = _read_json_dict(runtime_config_file())
+    desired_base = str(base_python).strip() if base_python else (saved_cfg.get('base_python') or '')
+
     with installation_lock(env):
-        if not supported(python):
-            base_python = find_python()
+        py_ready = supported(python)
+        # If an explicit/saved base_python differs from the existing venv's base interpreter, rebuild cleanly (backup kept).
+        if py_ready and desired_base and (env / 'pyvenv.cfg').is_file():
+            cur_base = _read_pyvenv_base_python(env)
+            try:
+                resolved_desired = str(Path(desired_base).expanduser().resolve())
+            except OSError:
+                resolved_desired = desired_base
+            if cur_base and os.path.normcase(cur_base) != os.path.normcase(resolved_desired) and supported(resolved_desired):
+                print(f'Switching base Python ({cur_base} -> {resolved_desired}); preserving old env as backup...', flush=True)
+                py_ready = False
+
+        if not py_ready:
+            if desired_base and not os.environ.get('BIRDCULL_PYTHON'):
+                if not supported(desired_base):
+                    raise RuntimeError(f'Specified base Python is unsupported (requires 64-bit Python 3.10-3.13): {desired_base}')
+                chosen_base = desired_base
+            else:
+                chosen_base = find_python()
             if env.exists():
                 backup = env.with_name(env.name + '.backup-' + str(time.time_ns()))
                 env.rename(backup)
                 print('Preserved previous environment:', backup, flush=True)
-            venv_cmd = [base_python, '-m', 'venv']
+            venv_cmd = [chosen_base, '-m', 'venv']
             if use_system_sp:
                 venv_cmd.append('--system-site-packages')
             venv_cmd.append(str(env))
+            mode_label = 'system-reuse (--system-site-packages)' if use_system_sp else 'isolated (standalone)'
+            print(f'Creating BirdCull Python environment ({mode_label}) from: {chosen_base}', flush=True)
             subprocess.run(venv_cmd, check=True)
+        elif (env / 'pyvenv.cfg').is_file():
+            current_mode = _detect_env_mode(env, fallback=desired_mode)
+            if current_mode != desired_mode:
+                _set_pyvenv_system_site_packages(env, include_system=use_system_sp)
+                (env / 'birdcull-install.json').unlink(missing_ok=True)
+                print(f'Switched existing environment mode: {current_mode} -> {desired_mode}', flush=True)
         install_dependencies(python, env, base_only, accelerator)
     return python
 
 
-def _cli_move_env(destination: str) -> None:
+def _cli_move_env(destination: str, target_mode: str | None = None, base_python: str | None = None) -> None:
     sys.path.insert(0, str(ROOT))
     from birdcull.runtime import relocate_runtime
 
     current = resolve_env_dir()
     target = Path(destination).expanduser().resolve()
+    mode_arg = normalize_runtime_mode(target_mode) if (target_mode and target_mode != 'auto') else None
     print(f'Relocating BirdCull dependency environment:\n  From: {current}\n  To:   {target}', flush=True)
-    moved = relocate_runtime(current, target, migrate=current.is_dir(), progress=lambda n, t, m: print(f'  [{n}/{t}] {m}', flush=True))
-    _write_location_json(runtime_config_file(), 'runtime_directory', moved)
+    if mode_arg:
+        print(f'  Mode: {mode_arg}', flush=True)
+    moved = relocate_runtime(
+        current,
+        target,
+        migrate=current.is_dir(),
+        progress=lambda n, t, m: print(f'  [{n}/{t}] {m}', flush=True),
+        target_mode=mode_arg,
+        base_python=base_python,
+    )
+    _update_runtime_config(runtime_config_file(), directory=moved, mode=mode_arg, base_python=base_python)
     print(f'Dependency environment relocated to {moved} (old directory kept as backup).', flush=True)
+
+
+def _cli_switch_mode(target_mode: str, destination: str | None = None, base_python: str | None = None) -> Path:
+    sys.path.insert(0, str(ROOT))
+    from birdcull.runtime import switch_runtime_mode
+
+    current = resolve_env_dir()
+    mode = normalize_runtime_mode(target_mode)
+    if not current.is_dir() or not (current / 'pyvenv.cfg').is_file():
+        dst = Path(destination).expanduser().resolve() if destination else current
+        _update_runtime_config(runtime_config_file(), directory=dst, mode=mode, base_python=base_python)
+        print(f'Configured BirdCull runtime mode = {mode} at {dst} (will initialize on startup).', flush=True)
+        return dst
+
+    result = switch_runtime_mode(
+        current,
+        mode,
+        destination=destination,
+        base_python=base_python,
+        migrate=True,
+        config_file=runtime_config_file(),
+        progress=lambda n, t, m: print(f'  [{n}/{t}] {m}', flush=True),
+    )
+    final_dir = Path(result['runtime_dir'])
+    action = 'Migrated & switched' if result['relocated'] else 'Switched'
+    print(f'{action} BirdCull environment to mode={mode} at {final_dir}.', flush=True)
+    return final_dir
 
 
 def _cli_move_cache(destination: str) -> None:
@@ -708,6 +1108,33 @@ def _cli_move_cache(destination: str) -> None:
     print(f'Cache directory relocated to {moved} (old directory kept as backup).', flush=True)
 
 
+def _cli_check_reuse(env_dir: str | None = None, install_root: str | None = None) -> int:
+    sys.path.insert(0, str(ROOT))
+    from birdcull.runtime import inspect_runtime_status
+
+    env = resolve_env_dir(env_dir, cli_install_root=install_root)
+    mode_cfg = resolve_runtime_mode()
+    print('=== BirdCull Local Environment & Reuse Diagnostics ===', flush=True)
+    print(f'Configured env directory: {env}', flush=True)
+    print(f'Configured runtime mode:  {mode_cfg}', flush=True)
+    if env.is_dir():
+        st = inspect_runtime_status(env)
+        print(f'Active env mode:          {st["mode"]} (is_venv={st["is_venv"]})', flush=True)
+        print(f'Base Python interpreter:  {st["base_python"]}', flush=True)
+        print(f'Reused from system/Conda: {", ".join(st["system_reused"]) or "(none)"}', flush=True)
+        print(f'Installed inside venv:    {", ".join(st["venv_installed"]) or "(none)"}', flush=True)
+        print(f'Missing components:       {", ".join(st["missing"]) or "(none)"}', flush=True)
+    else:
+        print('Active env status:        Not yet created', flush=True)
+
+    valid = _discover_valid_pythons()
+    print(f'\nDiscovered compatible local Python interpreters ({len(valid)}):', flush=True)
+    for exe in valid:
+        score = _score_python_reuse(exe)
+        print(f'  [reuse_score={score:2d}] {exe}', flush=True)
+    return 0
+
+
 def main() -> int:
     os.chdir(ROOT)
     try:
@@ -720,15 +1147,37 @@ def main() -> int:
         parser.add_argument('--cache-dir', default=None, help='Custom software cache directory (pre/post-install)')
         parser.add_argument('--move-env', default=None, help='Safely relocate installed dependency environment to a new directory')
         parser.add_argument('--move-cache', default=None, help='Safely relocate software cache directory to a new directory')
-        parser.add_argument('--isolated', action='store_true', help='Do not inherit system site-packages')
+        parser.add_argument(
+            '--runtime-mode',
+            choices=['auto', 'system', 'isolated'],
+            default='auto',
+            help='Runtime isolation mode: system (reuse local/Conda packages) or isolated (standalone venv)',
+        )
+        parser.add_argument(
+            '--switch-mode',
+            choices=['system', 'isolated'],
+            default=None,
+            help='Switch/migrate installed environment between system-reuse and isolated mode',
+        )
+        parser.add_argument('--base-python', default=None, help='Explicit base Python/Conda executable to bind the venv to')
+        parser.add_argument('--check-reuse', action='store_true', help='Print local Python & package reuse diagnostics and exit')
+        parser.add_argument('--isolated', action='store_true', help='Do not inherit system site-packages (alias for --runtime-mode isolated)')
         parser.add_argument('photos', nargs='*')
         args = parser.parse_args()
 
-        if args.move_env:
-            _cli_move_env(args.move_env)
+        if args.check_reuse:
+            return _cli_check_reuse(env_dir=args.env_dir, install_root=args.install_root)
+
+        effective_mode = args.switch_mode or ('isolated' if args.isolated else args.runtime_mode)
+        if args.switch_mode:
+            switched_dir = _cli_switch_mode(args.switch_mode, destination=args.move_env, base_python=args.base_python)
+            if not args.env_dir:
+                args.env_dir = str(switched_dir)
+        elif args.move_env:
+            _cli_move_env(args.move_env, target_mode=effective_mode, base_python=args.base_python)
         if args.move_cache:
             _cli_move_cache(args.move_cache)
-        if (args.move_env or args.move_cache) and args.install_only and not (args.env_dir or args.install_root):
+        if (args.move_env or args.move_cache) and args.install_only and not (args.env_dir or args.install_root or args.switch_mode):
             return 0
 
         chosen_cache = resolve_cache_dir(args.cache_dir, args.install_root)
@@ -742,6 +1191,8 @@ def main() -> int:
             env_dir=args.env_dir,
             isolate=args.isolated,
             install_root=args.install_root,
+            runtime_mode=effective_mode,
+            base_python=args.base_python,
         )
         if args.install_only:
             return 0

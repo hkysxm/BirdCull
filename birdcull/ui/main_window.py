@@ -80,9 +80,13 @@ from ..os_open import open_with_default_app, open_with_dialog, reveal_in_file_ma
 from ..raw_io import SUPPORTED, discover, read_image, signature
 from ..runtime import (
     detect_current_runtime_dir,
+    detect_runtime_mode,
+    load_runtime_config,
+    normalize_runtime_mode,
     relocate_runtime,
     runtime_config_file,
     save_runtime_location,
+    switch_runtime_mode,
 )
 from ..taxonomy import bilingual, is_species_in_realm
 from .dialogs import AnalyzeConfirmDialog, SetLocationDialog, Settings, SpeciesPickerDialog
@@ -186,6 +190,7 @@ class Window(QMainWindow):
 
         self.runtime_config = runtime_config_file()
         self.runtime_dir = detect_current_runtime_dir()
+        self.runtime_mode = detect_runtime_mode(self.runtime_dir)
 
         self.photos: list[Photo] = []
         self._photo_by_sig: dict[str, Photo] = {}
@@ -1483,30 +1488,77 @@ class Window(QMainWindow):
         job = self.run_job(work, done, blocking=True)
         job.signals.finished.connect(lambda: self.setEnabled(True))
 
-    def change_runtime(self, target, migrate: bool = True) -> None:
-        """Safely relocate the Python dependency environment directory after installation."""
+    def change_runtime(
+        self,
+        target,
+        migrate: bool = True,
+        *,
+        target_mode: str | None = None,
+        base_python: str | None = None,
+    ) -> None:
+        """Safely switch runtime isolation mode (system <-> isolated) and/or relocate the Python environment."""
         target = Path(target).expanduser().resolve()
         old_root = Path(self.runtime_dir).expanduser().resolve()
-        if target == old_root:
+        old_mode = normalize_runtime_mode(getattr(self, 'runtime_mode', detect_runtime_mode(old_root)))
+        desired_mode = normalize_runtime_mode(target_mode, default=old_mode) if target_mode is not None else old_mode
+        cleaned_base = str(base_python).strip() if base_python is not None else None
+        saved_base = str(load_runtime_config(self.runtime_config).get('base_python') or '').strip()
+
+        dir_changed = target != old_root
+        mode_changed = desired_mode != old_mode
+        base_changed = cleaned_base is not None and cleaned_base != saved_base
+        if not (dir_changed or mode_changed or base_changed):
             return
         if self.jobs:
-            self.error('请等待当前后台任务结束后再迁移依赖安装位置。')
+            self.error('请等待当前后台任务结束后再更改依赖环境设置。')
             return
 
         def work(progress):
-            destination = relocate_runtime(old_root, target, migrate=migrate, progress=progress.emit)
-            save_runtime_location(self.runtime_config, destination)
-            return destination
-
-        def done(destination: Path):
-            self.runtime_dir = destination
-            self.statusBar().showMessage(f'依赖安装位置已切换到 {destination}（旧目录保留备份，下次启动自动使用新位置）')
-            QMessageBox.information(
-                self,
-                '依赖安装位置已更新',
-                f'Python 依赖环境已安全配置到：\n{destination}\n\n'
-                '旧环境保留为备份；下次启动 BirdCull 时将自动使用新位置的依赖。',
+            return switch_runtime_mode(
+                old_root,
+                desired_mode,
+                destination=target if dir_changed else None,
+                base_python=cleaned_base if base_changed else None,
+                migrate=migrate,
+                config_file=self.runtime_config,
+                progress=progress.emit,
             )
+
+        def done(result: dict):
+            destination = Path(result['runtime_dir'])
+            new_mode = str(result['mode'])
+            relocated = bool(result.get('relocated'))
+            self.runtime_dir = destination
+            self.runtime_mode = new_mode
+            mode_zh = '独立隔离环境 (isolated)' if new_mode == 'isolated' else '复用本地 / 系统环境 (system)'
+            if relocated and mode_changed:
+                status_msg = f'依赖环境已迁移至 {destination} 并切换为 {mode_zh}（下次启动生效）'
+                detail = (
+                    f'Python 依赖环境已安全迁移并切换模式：\n'
+                    f'• 新位置：{destination}\n'
+                    f'• 新模式：{mode_zh}\n\n'
+                    '旧环境保留为备份；下次启动 BirdCull 时将自动启用新环境。'
+                )
+            elif relocated:
+                status_msg = f'依赖安装位置已切换到 {destination}（旧目录保留备份，下次启动自动使用新位置）'
+                detail = (
+                    f'Python 依赖环境已安全配置到：\n{destination}\n'
+                    f'环境模式：{mode_zh}\n\n'
+                    '旧环境保留为备份；下次启动 BirdCull 时将自动使用新位置的依赖。'
+                )
+            else:
+                status_msg = f'环境隔离模式已切换为 {mode_zh}（下次启动自动生效）'
+                detail = (
+                    f'环境隔离模式已原地切换为：{mode_zh}\n'
+                    f'环境目录：{destination}\n\n'
+                    '下次启动 BirdCull 时生效。'
+                )
+            if new_mode == 'isolated' and mode_changed:
+                detail += '\n提示：切换为独立隔离环境后，下次启动会自动补齐此前从系统/Conda 复用的组件（已有包无需重复下载）。'
+            elif base_changed and cleaned_base:
+                detail += f'\n提示：已指定基础 Python（{cleaned_base}），下次启动将按新解释器重建环境并保留旧环境备份。'
+            self.statusBar().showMessage(status_msg)
+            QMessageBox.information(self, '依赖环境设置已更新', detail)
 
         self.setEnabled(False)
         job = self.run_job(work, done, blocking=True)
@@ -1548,19 +1600,35 @@ class Window(QMainWindow):
                         self._sync_engine_options()
                 new_cache = dialog.cache_path.text().strip()
                 new_runtime = dialog.runtime_path.text().strip()
+                new_mode = normalize_runtime_mode(
+                    dialog.runtime_mode.currentData(),
+                    default=getattr(self, 'runtime_mode', 'system'),
+                )
+                new_base_python = dialog.base_python.text().strip()
+                saved_base = str(load_runtime_config(self.runtime_config).get('base_python') or '').strip()
                 if not new_cache:
                     raise ValueError('缓存路径不能为空')
                 cache_changed = Path(new_cache).expanduser().resolve() != self.library.cache.resolve()
-                runtime_changed = bool(new_runtime) and (
+                runtime_dir_changed = bool(new_runtime) and (
                     Path(new_runtime).expanduser().resolve() != Path(self.runtime_dir).expanduser().resolve()
                 )
+                runtime_mode_changed = new_mode != normalize_runtime_mode(
+                    getattr(self, 'runtime_mode', detect_runtime_mode(self.runtime_dir))
+                )
+                base_python_changed = new_base_python != saved_base
+                runtime_changed = runtime_dir_changed or runtime_mode_changed or base_python_changed
                 if cache_changed and runtime_changed:
-                    self.error('请分两次保存：先迁移软件缓存目录，再迁移依赖安装位置。')
+                    self.error('请分两次保存：先迁移软件缓存目录，再更改依赖环境设置。')
                     self.change_cache(new_cache, dialog.migrate_cache.isChecked())
                 elif cache_changed:
                     self.change_cache(new_cache, dialog.migrate_cache.isChecked())
                 elif runtime_changed:
-                    self.change_runtime(new_runtime, dialog.migrate_runtime.isChecked())
+                    self.change_runtime(
+                        new_runtime or self.runtime_dir,
+                        dialog.migrate_runtime.isChecked(),
+                        target_mode=new_mode,
+                        base_python=new_base_python if base_python_changed else None,
+                    )
             except (OSError, ValueError) as exc:
                 self.error(str(exc))
 

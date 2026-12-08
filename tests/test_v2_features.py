@@ -3115,4 +3115,75 @@ def test_v261_native_crash_hardening_and_diagnostics(tmp_path, monkeypatch, caps
     assert '0xC0000005' in err_out and 'STATUS_ACCESS_VIOLATION' in err_out
 
 
+def test_v27_settings_runtime_reuse_diagnostics_and_mode_switching(tmp_path, monkeypatch):
+    """Verify Settings -> 依赖与缓存路径 shows live reuse status and switches system <-> isolated in-place and on migration."""
+    import subprocess
+    import sys
+    from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+    from birdcull.app import Window
+    from birdcull.runtime import configured_runtime, configured_runtime_mode, detect_runtime_mode
+    from birdcull.ui.dialogs import Settings
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    src_env = tmp_path / 'venv-sys'
+    subprocess.run(
+        [sys.executable, '-m', 'venv', '--without-pip', '--system-site-packages', str(src_env)],
+        check=True,
+    )
+    cfg_file = tmp_path / 'runtime-location.json'
+
+    win = Window(tmp_path / 'cache')
+    win.runtime_dir = src_env
+    win.runtime_config = cfg_file
+    win.runtime_mode = detect_runtime_mode(src_env)
+    assert win.runtime_mode == 'system'
+
+    info_messages: list[str] = []
+    monkeypatch.setattr(QMessageBox, 'information', lambda *a, **k: (info_messages.append(str(a[2] if len(a) > 2 else '')), QMessageBox.StandardButton.Ok)[1])
+
+    # 1. Settings dialog renders live reuse diagnostics and lets user switch in-place to isolated
+    def pick_isolated_in_place(self):
+        diag_text = self.runtime_status_label.text()
+        assert '复用本地' in diag_text
+        assert '基础 Python' in diag_text
+        idx = self.runtime_mode.findData('isolated')
+        assert idx >= 0
+        self.runtime_mode.setCurrentIndex(idx)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(Settings, 'exec', pick_isolated_in_place)
+    win.settings()
+    wait(app, win)
+
+    assert win.runtime_mode == 'isolated'
+    assert detect_runtime_mode(src_env) == 'isolated'
+    assert configured_runtime_mode(cfg_file) == 'isolated'
+    assert any('独立隔离环境' in m for m in info_messages)
+
+    # 2. Combined directory migration + switch back to system reuse mode
+    dst_env = tmp_path / 'venv-migrated-sys'
+
+    def pick_system_and_relocate(self):
+        self.runtime_mode.setCurrentIndex(self.runtime_mode.findData('system'))
+        self.runtime_path.setText(str(dst_env))
+        self.migrate_runtime.setChecked(True)
+        return QDialog.DialogCode.Accepted
+
+    info_messages.clear()
+    monkeypatch.setattr(Settings, 'exec', pick_system_and_relocate)
+    win.settings()
+    wait(app, win)
+
+    assert win.runtime_dir == dst_env.resolve()
+    assert win.runtime_mode == 'system'
+    assert detect_runtime_mode(dst_env) == 'system'
+    assert detect_runtime_mode(src_env) == 'isolated'  # old backup untouched
+    assert configured_runtime(cfg_file, src_env) == dst_env.resolve()
+    assert configured_runtime_mode(cfg_file) == 'system'
+    assert any('迁移并切换模式' in m for m in info_messages)
+    win.close()
+
+
+
 
