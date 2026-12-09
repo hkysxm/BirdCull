@@ -657,15 +657,70 @@ def select_accelerator(requested: str) -> str:
     return 'cpu'
 
 
+def _extract_pyproject_dependency_payload(raw_text: str) -> tuple[str, str]:
+    """Extract only dependency-affecting specs and package version from pyproject.toml.
+
+    Bumping ``project.version``, updating descriptions/dev extras, or editing unrelated
+    comments/messages in ``bootstrap.py`` must NOT invalidate ``deps_fingerprint`` and
+    trigger redundant PyTorch/CUDA re-downloads.
+    """
+    parsed: dict | None = None
+    try:
+        import tomllib  # Python 3.11+
+
+        parsed = tomllib.loads(raw_text)
+    except ModuleNotFoundError:
+        try:
+            import tomli  # type: ignore[import-not-found]
+
+            parsed = tomli.loads(raw_text)
+        except Exception:
+            parsed = None
+    except Exception:
+        parsed = None
+
+    if isinstance(parsed, dict) and ('project' in parsed or 'build-system' in parsed):
+        project = parsed.get('project') if isinstance(parsed.get('project'), dict) else {}
+        build_sys = parsed.get('build-system') if isinstance(parsed.get('build-system'), dict) else {}
+        opt_deps = project.get('optional-dependencies') if isinstance(project.get('optional-dependencies'), dict) else {}
+        runtime_opt = {k: v for k, v in sorted(opt_deps.items()) if k != 'dev'}
+        deps_payload = {
+            'build_requires': build_sys.get('requires') or [],
+            'requires_python': project.get('requires-python') or '',
+            'dependencies': project.get('dependencies') or [],
+            'optional_dependencies': runtime_opt,
+            'setuptools_spec': SETUPTOOLS_SPEC,
+        }
+        version_tag = str(project.get('version') or '')
+        return json.dumps(deps_payload, sort_keys=True, ensure_ascii=False), version_tag
+
+    # Fallback for Python 3.10 without tomli or minimal non-TOML test fixtures.
+    normalized_lines: list[str] = []
+    version_tag = ''
+    for line in raw_text.replace('\r\n', '\n').splitlines():
+        stripped = line.strip()
+        m_ver = re.match(r'^version\s*=\s*["\']([^"\']*)["\']', stripped)
+        if m_ver and not version_tag:
+            version_tag = m_ver.group(1)
+            continue
+        if re.match(r'^description\s*=\s*', stripped):
+            continue
+        normalized_lines.append(line)
+    return '\n'.join(normalized_lines) + '\n' + SETUPTOOLS_SPEC, version_tag
+
+
 def _compute_fingerprints(selected: str) -> tuple[str, str]:
+    pyproject_text = (ROOT / 'pyproject.toml').read_text('utf-8', errors='replace')
+    deps_spec, version_tag = _extract_pyproject_dependency_payload(pyproject_text)
+    channel = cuda_channel_for_accelerator(selected) or ''
     deps_hash = hashlib.sha256(
-        (ROOT / 'pyproject.toml').read_bytes()
-        + (ROOT / 'bootstrap.py').read_bytes()
-        + selected.encode('utf-8')
+        f'{deps_spec}\nselected={selected}\nchannel={channel}'.encode('utf-8')
     ).hexdigest()
 
     pkg_dir = ROOT / 'birdcull'
     code_digest = hashlib.sha256()
+    if version_tag:
+        code_digest.update(f'version={version_tag}\n'.encode('utf-8'))
     if pkg_dir.is_dir():
         for p in sorted(pkg_dir.rglob('*')):
             if p.is_file() and p.suffix in ('.py', '.json'):
@@ -680,10 +735,13 @@ def probe_environment_components(python, base_only: bool, selected: str) -> dict
     if not base_only:
         modules += ['torch', 'torchvision', 'ultralytics', 'transformers', 'open_clip', 'timm', 'onnxruntime']
     probe_code = (
-        'import importlib, importlib.util, json, pathlib, sys; '
-        f'mods={modules!r}; sel={selected!r}; base_only={base_only!r}; '
-        'pref=pathlib.Path(sys.prefix).resolve(); is_venv=(sys.prefix != sys.base_prefix); '
-        'present=[]; missing=[]; reused_from_system=[]; in_venv=[]; '
+        'import importlib, importlib.util, json, pathlib, sys\n'
+        f'mods={modules!r}\n'
+        f'sel={selected!r}\n'
+        f'base_only={base_only!r}\n'
+        'pref=pathlib.Path(sys.prefix).resolve()\n'
+        'is_venv=(sys.prefix != sys.base_prefix)\n'
+        'present=[]; missing=[]; reused_from_system=[]; in_venv=[]\n'
         'for m in mods:\n'
         '    try:\n'
         '        importlib.import_module(m); present.append(m)\n'
@@ -734,16 +792,25 @@ def probe_environment_components(python, base_only: bool, selected: str) -> dict
         '"in_venv": in_venv, "qt_ok": qt_ok, "torch_ok": torch_ok, "setuptools_ok": setuptools_ok, "device": device}))'
     )
     try:
-        proc = subprocess.run([str(python), '-c', probe_code], capture_output=True, text=True, timeout=30)
+        proc = subprocess.run([str(python), '-c', probe_code], capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
+            err = (getattr(proc, 'stderr', '') or '').strip()
+            if err:
+                print(
+                    f'Note: environment component probe exited with code {proc.returncode}: {err.splitlines()[-1]}',
+                    file=sys.stderr,
+                    flush=True,
+                )
             return None
-        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        lines = [line.strip() for line in (getattr(proc, 'stdout', '') or '').splitlines() if line.strip()]
         if not lines:
             return None
         data = json.loads(lines[-1])
         if isinstance(data, dict) and 'missing' in data and 'torch_ok' in data and 'qt_ok' in data:
             return data
-    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+    except subprocess.TimeoutExpired:
+        print('Note: environment component probe timed out after 120s.', file=sys.stderr, flush=True)
+    except (OSError, ValueError, TypeError):
         pass
     return None
 
@@ -822,25 +889,26 @@ def install_dependencies(python, env: Path, base_only: bool, accelerator: str) -
         except (ValueError, OSError):
             current = {}
 
-    probe = subprocess.run([str(python), '-c', imports], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     mode_matches = current.get('runtime_mode', env_mode) == env_mode
-    if current.get('deps_fingerprint') == deps_fp and mode_matches and probe.returncode == 0:
-        if current.get('code_fingerprint') == code_fp:
-            print(f'Dependencies ready ({selected}, mode={env_mode}).', flush=True)
+    if current.get('deps_fingerprint') == deps_fp and mode_matches:
+        probe = subprocess.run([str(python), '-c', imports], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if probe.returncode == 0:
+            if current.get('code_fingerprint') == code_fp:
+                print(f'Dependencies ready ({selected}, mode={env_mode}).', flush=True)
+                return
+            # Fast path: only BirdCull source files changed — update package without touching PyTorch!
+            print('Updating BirdCull package code (reusing installed AI/CUDA dependencies)...', flush=True)
+            with _pip_staging_env(env) as pip_env:
+                subprocess.run(
+                    [str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', str(ROOT)],
+                    env=pip_env,
+                    check=True,
+                )
+            current['code_fingerprint'] = code_fp
+            current['runtime_mode'] = env_mode
+            _write_install_stamp(stamp, current)
+            print(f'BirdCull package updated ({selected}, mode={env_mode}).', flush=True)
             return
-        # Fast path: only BirdCull source files changed — update package without touching PyTorch!
-        print('Updating BirdCull package code (reusing installed AI/CUDA dependencies)...', flush=True)
-        with _pip_staging_env(env) as pip_env:
-            subprocess.run(
-                [str(python), '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', str(ROOT)],
-                env=pip_env,
-                check=True,
-            )
-        current['code_fingerprint'] = code_fp
-        current['runtime_mode'] = env_mode
-        _write_install_stamp(stamp, current)
-        print(f'BirdCull package updated ({selected}, mode={env_mode}).', flush=True)
-        return
 
     # Check whether system/host Python (via --system-site-packages) or this env already provides components!
     comp = probe_environment_components(python, base_only, selected)

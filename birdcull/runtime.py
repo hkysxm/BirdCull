@@ -281,10 +281,10 @@ def inspect_runtime_status(env_dir: str | Path | None = None) -> dict[str, Any]:
         py = _env_python(target)
         if py.is_file():
             probe_script = (
-                'import importlib.util, json, pathlib, sys; '
-                f'mods={list(CORE_REUSE_PROBE_MODULES)!r}; '
-                'pref=pathlib.Path(sys.prefix).resolve(); '
-                'sys_r=[]; venv_r=[]; miss=[]; '
+                'import importlib.util, json, pathlib, sys\n'
+                f'mods={list(CORE_REUSE_PROBE_MODULES)!r}\n'
+                'pref=pathlib.Path(sys.prefix).resolve()\n'
+                'sys_r=[]; venv_r=[]; miss=[]\n'
                 'for m in mods:\n'
                 '    try:\n'
                 '        sp=importlib.util.find_spec(m)\n'
@@ -301,7 +301,7 @@ def inspect_runtime_status(env_dir: str | Path | None = None) -> dict[str, Any]:
                 'print(json.dumps({"system_reused": sys_r, "venv_installed": venv_r, "missing": miss}))'
             )
             try:
-                probe_kwargs: dict[str, Any] = {'capture_output': True, 'text': True, 'timeout': 15}
+                probe_kwargs: dict[str, Any] = {'capture_output': True, 'text': True, 'timeout': 30}
                 no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
                 if no_win:
                     probe_kwargs['creationflags'] = no_win

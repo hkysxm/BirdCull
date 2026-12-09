@@ -11,3 +11,6 @@ dist/
 .setup-logs/
 venv-macos/
 venv-macos.backup-*/
+.birdcull-tmp/
+.birdcull-pip-cache/
+.birdcull-env-migrate-*/

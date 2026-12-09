@@ -615,5 +615,95 @@ def test_verify_pip_check_filters_unrelated_host_conflicts_in_system_mode(monkey
         bootstrap._verify_pip_check('python', {}, 'system')
 
 
+def test_probe_environment_components_executes_real_subprocess_without_syntax_error():
+    """Real subprocess execution guards against SyntaxError in inline probe_code (regression for v2.9.1)."""
+    import sys
+
+    res = bootstrap.probe_environment_components(sys.executable, base_only=True, selected='base')
+    assert isinstance(res, dict), 'probe_environment_components must execute cleanly and return a dict'
+    expected_mods = {'PySide6', 'PIL', 'numpy', 'rawpy', 'exifread', 'send2trash'}
+    assert set(res['present']) | set(res['missing']) == expected_mods
+    assert isinstance(res['qt_ok'], bool)
+    assert res['torch_ok'] is True
+    assert isinstance(res['setuptools_ok'], bool)
+
+
+def test_inspect_runtime_status_executes_real_cross_venv_probe(tmp_path):
+    """Real cross-venv probe in runtime.inspect_runtime_status must populate module lists (no SyntaxError)."""
+    import subprocess
+    import sys
+    from birdcull.runtime import CORE_REUSE_PROBE_MODULES, inspect_runtime_status
+
+    other_venv = tmp_path / 'probe-venv'
+    subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(other_venv)], check=True)
+    st = inspect_runtime_status(other_venv)
+    probed = set(st['system_reused']) | set(st['venv_installed']) | set(st['missing'])
+    assert probed == set(CORE_REUSE_PROBE_MODULES)
+
+
+def test_deps_fingerprint_ignores_version_and_bootstrap_edits_but_tracks_dependencies(tmp_path, monkeypatch):
+    """Version bumps or bootstrap.py copy edits must keep deps_fingerprint stable and skip PyTorch downloads."""
+    from types import SimpleNamespace
+
+    pyproject_v1 = (
+        '[build-system]\n'
+        'requires = ["setuptools>=68,<82"]\n'
+        'build-backend = "setuptools.build_meta"\n\n'
+        '[project]\n'
+        'name = "birdcull"\n'
+        'version = "2.9.0"\n'
+        'description = "First description"\n'
+        'requires-python = ">=3.10"\n'
+        'dependencies = ["Pillow>=10", "numpy>=1.26,<3"]\n\n'
+        '[project.optional-dependencies]\n'
+        'ai = ["torch>=2.4", "torchvision>=0.19"]\n'
+        'dev = ["pytest>=8"]\n'
+    )
+    (tmp_path / 'pyproject.toml').write_text(pyproject_v1, encoding='utf-8')
+    (tmp_path / 'bootstrap.py').write_text('# bootstrap v1\n', encoding='utf-8')
+    pkg = tmp_path / 'birdcull'
+    pkg.mkdir()
+    (pkg / '__init__.py').write_text('__version__ = "2.9.0"\n', encoding='utf-8')
+    monkeypatch.setattr(bootstrap, 'ROOT', tmp_path)
+
+    deps_v1, code_v1 = bootstrap._compute_fingerprints('cuda')
+
+    # 1. Bump version + description + dev extra + bootstrap.py comment -> deps_fp MUST NOT change!
+    pyproject_v2 = pyproject_v1.replace('2.9.0', '2.9.1').replace('First description', 'Updated description').replace('pytest>=8', 'pytest>=8.3')
+    (tmp_path / 'pyproject.toml').write_text(pyproject_v2, encoding='utf-8')
+    (tmp_path / 'bootstrap.py').write_text('# bootstrap v2 with extra diagnostics\n', encoding='utf-8')
+    deps_v2, code_v2 = bootstrap._compute_fingerprints('cuda')
+    assert deps_v2 == deps_v1
+    assert code_v2 != code_v1  # version change still refreshes installed package metadata via fast --no-deps path
+
+    # 2. Verify install_dependencies takes fast --no-deps path on version bump (never re-downloads PyTorch)
+    env = tmp_path / 'env'
+    env.mkdir()
+    (env / 'birdcull-install.json').write_text(
+        bootstrap.json.dumps({
+            'deps_fingerprint': deps_v1,
+            'code_fingerprint': code_v1,
+            'runtime_mode': 'system',
+        }),
+        encoding='utf-8',
+    )
+    calls = []
+    monkeypatch.setattr(
+        bootstrap.subprocess,
+        'run',
+        lambda args, **k: (calls.append(args), SimpleNamespace(returncode=0, stdout='cuda'))[1],
+    )
+    bootstrap.install_dependencies('python', env, False, 'cuda')
+    assert any('--no-deps' in c for c in calls)
+    assert not any('--force-reinstall' in c for c in calls)
+
+    # 3. Real runtime dependency change MUST invalidate deps_fingerprint
+    pyproject_v3 = pyproject_v2.replace('"torchvision>=0.19"', '"torchvision>=0.20"')
+    (tmp_path / 'pyproject.toml').write_text(pyproject_v3, encoding='utf-8')
+    deps_v3, _ = bootstrap._compute_fingerprints('cuda')
+    assert deps_v3 != deps_v2
+
+
+
 
 
