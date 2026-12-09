@@ -3755,6 +3755,71 @@ def test_v281_hang_watchdog_ntstatus_exiftool_cache_and_fast_close(tmp_path, mon
     assert not win._dirty_persist_timer.isActive()
 
 
+def test_v282_predict_boxes_multi_tile_no_unbound_results():
+    """predict_boxes() must iterate all tiled YOLO results without raising UnboundLocalError on del results."""
+    import numpy as np
+    from birdcull.birdid import BirdAnalysisEngine
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self._arr = arr
+
+        def cpu(self):
+            return self
+
+        def tolist(self):
+            return list(self._arr)
+
+    class _FakeBoxes:
+        def __init__(self, xyxy, conf, cls_ids):
+            self.xyxy = _FakeTensor(xyxy)
+            self.conf = _FakeTensor(conf)
+            self.cls = _FakeTensor(cls_ids)
+
+        def __len__(self):
+            return len(self.xyxy._arr)
+
+    class _FakeMasks:
+        def __init__(self, polys):
+            self.xy = polys
+
+    class _FakeDetector:
+        def predict(self, crops, **_kwargs):
+            # Return non-empty bird detections across MULTIPLE tiles (full frame + quadrants)
+            out = []
+            for idx, crop in enumerate(crops):
+                cw, ch = crop.size
+                box = [cw * 0.25, ch * 0.25, cw * 0.65, ch * 0.65]
+                poly = np.array(
+                    [[cw * 0.25, ch * 0.25], [cw * 0.65, ch * 0.25], [cw * 0.65, ch * 0.65], [cw * 0.25, ch * 0.65]],
+                    dtype=np.float32,
+                )
+                out.append(
+                    SimpleNamespace(
+                        boxes=_FakeBoxes([box], [0.85 - idx * 0.05], [14]),
+                        masks=_FakeMasks([poly]),
+                    )
+                )
+            return out
+
+    eng = object.__new__(BirdAnalysisEngine)
+    eng.detector = _FakeDetector()
+    eng.device = 'cpu'
+    eng.min_area = 0.0003
+    eng.bird_classes = [14]
+    eng.class_names = {14: 'bird'}
+
+    # Image >= 1000px triggers full frame + 4 quadrant tiles (5 regions total)
+    img = Image.new('RGB', (2000, 1400), (60, 80, 70))
+    try:
+        boxes = eng.predict_boxes(img, classes=[14], conf=0.35)
+    finally:
+        img.close()
+    assert len(boxes) >= 1
+    assert all(b['category'] == 'bird' and 'polygon' in b for b in boxes)
+
+
+
 
 
 

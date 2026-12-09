@@ -1082,7 +1082,7 @@ class BirdAnalysisEngine:
                     )
                 boxes.append(entry)
 
-            del results
+        del results
         return filter_boxes(boxes, image.size, self.min_area)
 
     def classify_with_cache(
