@@ -168,12 +168,42 @@ def embedded_preview(path: Path, min_edge: int = 0) -> Image.Image:
     raise RuntimeError('RAW 解码不支持，且没有可读的相机内嵌 JPEG')
 
 
-def _decode_raw_native(path: Path, full: bool = False) -> Image.Image:
+def _extract_camera_thumb(raw: Any, flip: int) -> Image.Image | None:
+    """Extract the camera's own embedded JPEG/BITMAP preview from an already-open rawpy handle."""
+    import rawpy
+
+    try:
+        thumb = raw.extract_thumb()
+        if thumb.format == rawpy.ThumbFormat.JPEG:
+            with Image.open(io.BytesIO(thumb.data)) as im:
+                im.load()
+                has_inner = _has_internal_exif_orientation(im)
+                return ImageOps.exif_transpose(im).convert('RGB') if has_inner else _apply_libraw_flip(im.convert('RGB'), flip)
+        if thumb.format == rawpy.ThumbFormat.BITMAP:
+            return _apply_libraw_flip(Image.fromarray(thumb.data).convert('RGB'), flip)
+    except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError, OSError, ValueError):
+        return None
+    return None
+
+
+def _decode_raw_native(
+    path: Path,
+    full: bool = False,
+    *,
+    match_preview: Path | str | Image.Image | bool | None = None,
+) -> Image.Image:
     with _RAWPY_LOCK:
-        return _decode_raw_native_unlocked(path, full=full)
+        if match_preview is None:
+            return _decode_raw_native_unlocked(path, full=full)
+        return _decode_raw_native_unlocked(path, full=full, match_preview=match_preview)
 
 
-def _decode_raw_native_unlocked(path: Path, full: bool = False) -> Image.Image:
+def _decode_raw_native_unlocked(
+    path: Path,
+    full: bool = False,
+    *,
+    match_preview: Path | str | Image.Image | bool | None = None,
+) -> Image.Image:
     import rawpy
 
     with rawpy.imread(str(path)) as raw:
@@ -182,28 +212,84 @@ def _decode_raw_native_unlocked(path: Path, full: bool = False) -> Image.Image:
         flip = int(getattr(sizes, 'flip', 0) or 0)
 
         if not full:
+            img = _extract_camera_thumb(raw, flip)
+            if img is not None:
+                # Avoid tiny 160px/640px thumbnails when a larger display preview is needed
+                if max(img.size) >= 1200:
+                    img.info['decode_source'] = 'RAW 内嵌预览'
+                    img.info['orig_size'] = (orig_w or img.width, orig_h or img.height)
+                    return img
+                img.close()
+
+        use_tone_match = bool(full and match_preview)
+        div = 1 if full else 2
+        cw = int(getattr(sizes, 'crop_width', 0) or 0)
+        ch = int(getattr(sizes, 'crop_height', 0) or 0)
+        cl = int(getattr(sizes, 'crop_left_margin', 0) or 0)
+        ct = int(getattr(sizes, 'crop_top_margin', 0) or 0)
+
+        if use_tone_match:
+            from .exposure import apply_lut16_rgb, build_base_curve_lut16, build_preview_matched_lut16
+
+            rgb16 = raw.postprocess(
+                use_camera_wb=True,
+                no_auto_bright=True,
+                output_bps=16,
+                half_size=False,
+                user_flip=0,
+            )
             try:
-                thumb = raw.extract_thumb()
-                if thumb.format == rawpy.ThumbFormat.JPEG:
-                    with Image.open(io.BytesIO(thumb.data)) as im:
-                        im.load()
-                        has_inner = _has_internal_exif_orientation(im)
-                        img = ImageOps.exif_transpose(im).convert('RGB') if has_inner else _apply_libraw_flip(im.convert('RGB'), flip)
-                    # Avoid tiny 160px/640px thumbnails when a larger preview is needed
-                    if max(img.size) >= 1200:
-                        img.info['decode_source'] = 'RAW 内嵌预览'
-                        img.info['orig_size'] = (orig_w or img.width, orig_h or img.height)
-                        return img
-                    img.close()
-                elif thumb.format == rawpy.ThumbFormat.BITMAP:
-                    img = _apply_libraw_flip(Image.fromarray(thumb.data).convert('RGB'), flip)
-                    if max(img.size) >= 1200:
-                        img.info['decode_source'] = 'RAW 内嵌预览'
-                        img.info['orig_size'] = (orig_w or img.width, orig_h or img.height)
-                        return img
-                    img.close()
-            except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError, OSError, ValueError):
-                pass
+                view16 = rgb16
+                if cw > 0 and ch > 0 and 0 <= cl < sizes.width and 0 <= ct < sizes.height:
+                    x0, y0, x1, y1 = cl, ct, cl + cw, ct + ch
+                    if x1 <= rgb16.shape[1] and y1 <= rgb16.shape[0] and x1 > x0 and y1 > y0:
+                        view16 = rgb16[y0:y1, x0:x1]
+
+                ref_im: Image.Image | None = None
+                owns_ref = False
+                if isinstance(match_preview, Image.Image):
+                    ref_im = match_preview
+                elif isinstance(match_preview, (str, Path)):
+                    ref_path = Path(match_preview)
+                    if ref_path.is_file():
+                        try:
+                            with Image.open(ref_path) as opened:
+                                ref_im = opened.convert('RGB')
+                                owns_ref = True
+                        except OSError:
+                            ref_im = None
+                if ref_im is None:
+                    ref_im = _extract_camera_thumb(raw, flip)
+                    owns_ref = ref_im is not None
+
+                try:
+                    if ref_im is not None:
+                        lut16, est_ev = build_preview_matched_lut16(view16, ref_im)
+                        decode_label = 'RAW 16-bit 机内亮度匹配'
+                    else:
+                        lut16 = build_base_curve_lut16()
+                        est_ev = 0.55
+                        decode_label = 'RAW 16-bit 基础曲线'
+                finally:
+                    if owns_ref and ref_im is not None:
+                        ref_im.close()
+
+                rgb8 = apply_lut16_rgb(view16, lut16)
+                del view16
+            finally:
+                del rgb16
+
+            image = Image.fromarray(rgb8)
+            del rgb8
+            flipped = _apply_libraw_flip(image, flip)
+            if flipped is not image:
+                image.close()
+                image = flipped
+            image.info['decode_source'] = decode_label
+            image.info['orig_size'] = (orig_w or image.width, orig_h or image.height)
+            image.info['tone_matched'] = True
+            image.info['tone_midtone_ev'] = est_ev
+            return image
 
         rgb = raw.postprocess(
             use_camera_wb=True,
@@ -214,11 +300,6 @@ def _decode_raw_native_unlocked(path: Path, full: bool = False) -> Image.Image:
         )
         image = Image.fromarray(rgb)
         del rgb
-        div = 1 if full else 2
-        cw = int(getattr(sizes, 'crop_width', 0) or 0)
-        ch = int(getattr(sizes, 'crop_height', 0) or 0)
-        cl = int(getattr(sizes, 'crop_left_margin', 0) or 0)
-        ct = int(getattr(sizes, 'crop_top_margin', 0) or 0)
         if cw > 0 and ch > 0 and 0 <= cl < sizes.width and 0 <= ct < sizes.height:
             bounds = (cl // div, ct // div, (cl + cw) // div, (ct + ch) // div)
             if bounds[2] <= image.width and bounds[3] <= image.height and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
@@ -234,8 +315,18 @@ def _decode_raw_native_unlocked(path: Path, full: bool = False) -> Image.Image:
         return image
 
 
-def read_image(path: Path, full: bool = False) -> Image.Image:
+def read_image(
+    path: Path,
+    full: bool = False,
+    *,
+    match_preview: Path | str | Image.Image | bool | None = None,
+) -> Image.Image:
     """Decode a RAW or standard image file without modifying the source file.
+
+    When ``full=True`` and ``match_preview`` is provided/truthy on a RAW file, uses a 16-bit
+    LibRaw decode with a smooth monotonic tone curve aligned to the camera's own embedded
+    preview (falling back to a gentle photographic base curve if no preview exists).
+    Focus analysis callers omit ``match_preview`` to keep raw linear-calibrated pixels untouched.
 
     Sets ``image.info['decode_source']`` and ``image.info['orig_size']``.
     """
@@ -252,7 +343,9 @@ def read_image(path: Path, full: bool = False) -> Image.Image:
             if err is not None
         )
         try:
-            return _decode_raw_native(path, full=full)
+            if match_preview is None:
+                return _decode_raw_native(path, full=full)
+            return _decode_raw_native(path, full=full, match_preview=match_preview)
         except fallback_errors:
             return embedded_preview(path)
 

@@ -3819,6 +3819,238 @@ def test_v282_predict_boxes_multi_tile_no_unbound_results():
     assert all(b['category'] == 'bird' and 'polygon' in b for b in boxes)
 
 
+def test_v29_raw_16bit_preview_tone_matching_and_base_curve_fallback(tmp_path, monkeypatch):
+    """16-bit RAW tone matching aligns dark DRO/daylight/bimodal RAWs to camera previews while keeping focus decode untouched."""
+    import io
+    import sys
+    import types
+    import numpy as np
+    from birdcull.exposure import apply_lut16_rgb, build_base_curve_lut16, build_preview_matched_lut16
+    from birdcull.raw_io import read_image
+
+    rng = np.random.default_rng(20261209)
+
+    # 1. Dark Sony DRO scene (-1.5 EV RAW + shadow lift in camera JPEG)
+    raw_lin = np.clip(rng.beta(1.5, 5.0, (240, 320)), 0.0, 1.0) * 0.45
+    raw_srgb = raw_lin ** (1.0 / 2.2)
+    rgb16 = np.repeat(np.round(raw_srgb * 65535.0).astype(np.uint16)[..., None], 3, axis=2)
+    jpg_lin = np.clip((raw_lin * 2.3) ** 0.85, 0.0, 1.0)
+    jpg_u8 = np.repeat(np.round((jpg_lin ** (1.0 / 2.2)) * 255.0).astype(np.uint8)[..., None], 3, axis=2)
+    ref_im = Image.fromarray(jpg_u8, mode='RGB')
+    lut, est_ev = build_preview_matched_lut16(rgb16, ref_im)
+    ref_im.close()
+
+    assert lut.shape == (65536,) and lut.dtype == np.uint8
+    assert lut[0] == 0 and lut[-1] == 255
+    assert np.all(np.diff(lut.astype(np.int32)) >= 0), 'tone LUT must be strictly non-decreasing'
+    assert est_ev > 0.8
+    out8 = apply_lut16_rgb(rgb16, lut)
+    assert abs(float(np.median(out8)) - float(np.median(jpg_u8))) <= 4.0
+    assert abs(float(np.percentile(out8, 95)) - float(np.percentile(jpg_u8, 95))) <= 6.0
+
+    # 2. Bimodal dark bird + bright sky: lifts dark bird WITHOUT blowing out bright sky
+    bi_raw = np.concatenate([rng.uniform(0.06, 0.18, (200, 160)), rng.uniform(0.84, 0.96, (200, 160))], axis=1)
+    bi_ref = np.concatenate([rng.uniform(0.13, 0.34, (200, 160)), rng.uniform(0.89, 0.98, (200, 160))], axis=1)
+    bi_rgb16 = np.repeat(np.round(bi_raw * 65535.0).astype(np.uint16)[..., None], 3, axis=2)
+    bi_ref_im = Image.fromarray(np.repeat(np.round(bi_ref * 255.0).astype(np.uint8)[..., None], 3, axis=2), mode='RGB')
+    bi_lut, _ = build_preview_matched_lut16(bi_rgb16, bi_ref_im)
+    bi_ref_im.close()
+    bi_out8 = apply_lut16_rgb(bi_rgb16, bi_lut)
+    assert abs(float(np.percentile(bi_out8, 25)) / 255.0 - float(np.percentile(bi_ref, 25))) < 0.025
+    assert abs(float(np.percentile(bi_out8, 90)) / 255.0 - float(np.percentile(bi_ref, 90))) < 0.025
+
+    # 3. Pitch-black lens-cap frame must NOT amplify noise; base curve fallback lifts midtones gently
+    black16 = np.full((64, 64, 3), 200, dtype=np.uint16)
+    bright_ref = Image.new('RGB', (64, 64), (160, 160, 160))
+    blk_lut, blk_ev = build_preview_matched_lut16(black16, bright_ref)
+    bright_ref.close()
+    assert blk_ev == 0.0 and int(blk_lut[200]) <= 2
+
+    base_lut = build_base_curve_lut16()
+    assert base_lut[0] == 0 and base_lut[-1] == 255
+    assert np.all(np.diff(base_lut.astype(np.int32)) >= 0)
+    assert int(base_lut[32768]) > 142  # noticeably brighter than raw 128 mid-gray
+
+    # 4. End-to-end read_image() on a fake ARW: default (focus) uses 8-bit raw; match_preview=True uses 16-bit matched/fallback
+    arw_path = tmp_path / 'sony_dro.ARW'
+    arw_path.write_bytes(b'fake-arw')
+    buf = io.BytesIO()
+    Image.fromarray(jpg_u8, mode='RGB').save(buf, format='JPEG', quality=95)
+    jpeg_bytes = buf.getvalue()
+
+    calls: list[int] = []
+    state = {'has_thumb': True}
+
+    class _NoThumb(Exception):
+        pass
+
+    class _FakeRaw:
+        sizes = SimpleNamespace(
+            width=320,
+            height=240,
+            iwidth=320,
+            iheight=240,
+            crop_width=320,
+            crop_height=240,
+            crop_left_margin=0,
+            crop_top_margin=0,
+            flip=0,
+        )
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_thumb(self):
+            if not state['has_thumb']:
+                raise _NoThumb('no thumb')
+            return SimpleNamespace(format='JPEG', data=jpeg_bytes)
+
+        def postprocess(self, **kw):
+            bps = int(kw.get('output_bps', 8))
+            calls.append(bps)
+            if bps == 16:
+                return rgb16.copy()
+            return (rgb16 >> 8).astype(np.uint8)
+
+    fake_rawpy = types.SimpleNamespace(
+        ThumbFormat=SimpleNamespace(JPEG='JPEG', BITMAP='BITMAP'),
+        LibRawNoThumbnailError=_NoThumb,
+        LibRawUnsupportedThumbnailError=_NoThumb,
+        LibRawFileUnsupportedError=type('_E1', (Exception,), {}),
+        LibRawNotImplementedError=type('_E2', (Exception,), {}),
+        LibRawDataError=type('_E3', (Exception,), {}),
+        imread=lambda _p: _FakeRaw(),
+    )
+    monkeypatch.setitem(sys.modules, 'rawpy', fake_rawpy)
+
+    # Default read_image(full=True) (used by focus engine) -> raw 8-bit, untouched
+    raw_default = read_image(arw_path, full=True)
+    try:
+        assert calls[-1] == 8
+        assert raw_default.info['decode_source'] == 'RAW 原生完整解码'
+        med_raw_default = float(np.median(np.asarray(raw_default)))
+    finally:
+        raw_default.close()
+
+    # Viewer display decode (match_preview=True) -> 16-bit matched to camera JPEG
+    raw_matched = read_image(arw_path, full=True, match_preview=True)
+    try:
+        assert calls[-1] == 16
+        assert raw_matched.info['decode_source'] == 'RAW 16-bit 机内亮度匹配'
+        assert raw_matched.info['tone_matched'] is True
+        med_matched = float(np.median(np.asarray(raw_matched)))
+        assert med_matched > med_raw_default + 25.0
+        assert abs(med_matched - float(np.median(jpg_u8))) <= 5.0
+    finally:
+        raw_matched.close()
+
+    # Fallback when RAW contains no embedded thumbnail -> 16-bit base curve
+    state['has_thumb'] = False
+    raw_fallback = read_image(arw_path, full=True, match_preview=True)
+    try:
+        assert calls[-1] == 16
+        assert raw_fallback.info['decode_source'] == 'RAW 16-bit 基础曲线'
+        assert float(np.median(np.asarray(raw_fallback))) > med_raw_default + 8.0
+    finally:
+        raw_fallback.close()
+
+
+def test_v29_ui_match_raw_preview_toggle_persists_and_refreshes_zoomed_raw(tmp_path, monkeypatch):
+    """UI checkbox defaults to True, persists across restarts, passes match_preview only for RAW, and refreshes live zoom."""
+    import birdcull.ui.main_window as mw_mod
+    from birdcull.app import Window
+    from PySide6.QtWidgets import QApplication
+    from test_ui import wait
+
+    app = QApplication.instance() or QApplication([])
+    cache = tmp_path / 'cache'
+    src = tmp_path / 'photos'
+    src.mkdir()
+    jpg_path = src / 'sample.jpg'
+    Image.new('RGB', (1600, 1200), (80, 100, 90)).save(jpg_path)
+
+    arw_path = src / 'bird.ARW'
+    arw_path.write_bytes(b'raw-bytes')
+    arw_prev = cache / 'arw_prev.jpg'
+    cache.mkdir(parents=True, exist_ok=True)
+    Image.new('RGB', (1200, 900), (140, 140, 140)).save(arw_prev)
+
+    win = Window(cache)
+    win.show()
+    assert win.match_raw_preview is True
+    assert win.match_raw_preview_cb.isChecked() is True
+
+    # Import JPEG and inject a RAW photo record cleanly
+    win.import_paths([jpg_path])
+    wait(app, win)
+    from birdcull.models import Photo
+    arw_photo = Photo(
+        signature='sig-arw-test',
+        path=str(arw_path),
+        preview=str(arw_prev),
+        thumb=str(arw_prev),
+        timestamp=win.photos[0].timestamp + 1.0,
+        time_source='EXIF',
+        camera='Sony|ILCE-7RM6',
+        feature=[],
+        width=2400,
+        height=1800,
+        preview_width=1200,
+        preview_height=900,
+        group=win.photos[0].group,
+    )
+    win.photos.append(arw_photo)
+    win._rebuild_photo_index()
+    win.refresh_groups()
+
+    recorded: list[tuple[str, object]] = []
+    orig_read = mw_mod.read_image
+
+    def fake_read(path, full=False, **kw):
+        recorded.append((Path(path).name, kw.get('match_preview', '__OMITTED__')))
+        if Path(path).suffix.lower() == '.arw':
+            val = 140 if kw.get('match_preview') else 85
+            im = Image.new('RGB', (2400, 1800), (val, val, val))
+            im.info['decode_source'] = 'RAW 16-bit 机内亮度匹配' if kw.get('match_preview') else 'RAW 原生完整解码'
+            return im
+        return orig_read(path, full=full)
+
+    monkeypatch.setattr(mw_mod, 'read_image', fake_read)
+
+    # 1. Zooming JPEG must NOT pass match_preview
+    win.film.setCurrentRow(0)
+    app.processEvents()
+    win.load_full(1.5)
+    wait(app, win)
+    assert recorded[-1] == ('sample.jpg', '__OMITTED__')
+
+    # 2. Zooming ARW with checkbox ON passes match_preview=True
+    win.film.setCurrentRow(1)
+    app.processEvents()
+    win._full_decode_timer.stop()
+    win.load_full(1.5)
+    wait(app, win)
+    assert recorded[-1] == ('bird.ARW', True)
+    assert win.viewer.full and win.current.decode_source == 'RAW 16-bit 机内亮度匹配'
+
+    # 3. Unchecking toggle while zoomed on ARW immediately re-decodes in place without match_preview
+    win.match_raw_preview_cb.setChecked(False)
+    wait(app, win)
+    assert recorded[-1] == ('bird.ARW', '__OMITTED__')
+    assert win.current.decode_source == 'RAW 原生完整解码'
+    win.close()
+
+    # 4. Preference persists across Window restarts
+    win2 = Window(cache)
+    assert win2.match_raw_preview is False
+    assert win2.match_raw_preview_cb.isChecked() is False
+    win2.close()
+
+
+
 
 
 

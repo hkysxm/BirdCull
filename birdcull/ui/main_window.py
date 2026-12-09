@@ -77,7 +77,7 @@ from ..grouping import group_photos
 from ..location import empty_location, format_location, location_to_species_realm, normalize_location
 from ..models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo
 from ..os_open import open_with_default_app, open_with_dialog, reveal_in_file_manager
-from ..raw_io import SUPPORTED, discover, read_image, signature
+from ..raw_io import RAW_EXTENSIONS, SUPPORTED, discover, read_image, signature
 from ..runtime import (
     detect_current_runtime_dir,
     detect_runtime_mode,
@@ -346,6 +346,7 @@ class Window(QMainWindow):
         self.api_config: dict[str, Any] = {}
         self._pref_auto_advance = True
         self._pref_keep_zoom = True
+        self.match_raw_preview = True
         self.load_preferences()
         self.engine = None
         self._engine_sig: tuple | None = None
@@ -699,6 +700,16 @@ class Window(QMainWindow):
         self.ev_reset_button.setToolTip('将当前照片预览曝光重置为 0.00 EV（快捷键 \\）')
         self.ev_group_button = self.button('应用到同组', self.apply_exposure_to_group, ev_bar)
         self.ev_group_button.setToolTip('将当前预览曝光同步应用到同一连拍组的所有照片（仅影响预览，不改动原文件）')
+
+        self.match_raw_preview_cb = QCheckBox('RAW匹配机内亮度')
+        self.match_raw_preview_cb.setChecked(self.match_raw_preview)
+        self.match_raw_preview_cb.setToolTip(
+            '放大至 1:1 解码 RAW 时，以 16-bit 影调曲线自动对齐相机机内预览亮度'
+            '（还原 Sony DRO / Nikon ADL / Canon ALO 等暗部提亮，不影响测焦评分，绝不改动原文件）；'
+            '取消勾选可查看原始未提亮 RAW 曝光'
+        )
+        self.match_raw_preview_cb.toggled.connect(self._on_match_raw_preview_toggled)
+        ev_bar.addWidget(self.match_raw_preview_cb)
         ev_bar.addStretch()
 
         ev_hint = QLabel('仅预览生效 · 绝不改动原文件')
@@ -1143,6 +1154,23 @@ class Window(QMainWindow):
             f'已将预览曝光 {_format_ev(ev)} 同步应用到同组 {len(targets)} 张照片（仅预览，未改动任何原文件）'
         )
 
+    def _on_match_raw_preview_toggled(self, checked: bool) -> None:
+        """Toggle 16-bit camera-preview brightness matching for 1:1 RAW display (originals & focus scoring untouched)."""
+        self.match_raw_preview = bool(checked)
+        self.save_preferences()
+        mode_desc = '已开启 1:1 RAW 机内亮度匹配（16-bit 平滑影调对齐）' if self.match_raw_preview else '已切换为 1:1 原始线性 RAW 曝光'
+        self.statusBar().showMessage(mode_desc)
+        if (
+            self.current is not None
+            and self.viewer.full
+            and Path(self.current.path).suffix.lower() in RAW_EXTENSIONS
+        ):
+            zoom = max(0.1, self.viewer.current_true_zoom())
+            center = self.viewer.current_normalized_center()
+            self.load_token += 1
+            self.full_pending = None
+            self.load_full(zoom, center)
+
     def jump_to_camera_af(self) -> None:
         if not self.current:
             return
@@ -1350,6 +1378,7 @@ class Window(QMainWindow):
             self.api_config = dict(config.get('api_config', {})) if isinstance(config.get('api_config'), dict) else {}
             self._pref_auto_advance = bool(config.get('auto_advance', True))
             self._pref_keep_zoom = bool(config.get('keep_zoom', True))
+            self.match_raw_preview = bool(config.get('match_raw_preview', True))
         except (OSError, ValueError, TypeError):
             pass
 
@@ -1370,6 +1399,11 @@ class Window(QMainWindow):
             'api_config': self.api_config,
             'auto_advance': self.auto_advance.isChecked() if hasattr(self, 'auto_advance') else self._pref_auto_advance,
             'keep_zoom': self.keep_zoom.isChecked() if hasattr(self, 'keep_zoom') else self._pref_keep_zoom,
+            'match_raw_preview': (
+                self.match_raw_preview_cb.isChecked()
+                if hasattr(self, 'match_raw_preview_cb')
+                else self.match_raw_preview
+            ),
             'model_selection_version': 2,
             'imported_models': self.imported_models,
         }
@@ -2641,13 +2675,20 @@ class Window(QMainWindow):
             return
         self.full_pending = (token, factor, center)
         ev_snapshot = float(photo.exposure_ev)
+        match_raw = bool(self.match_raw_preview) and (Path(photo.path).suffix.lower() in RAW_EXTENSIONS)
         self.statusBar().showMessage('正在后台解码完整分辨率…')
 
         def work(_progress):
             # Abort immediately if user already flipped away or closed the window before queued decode started
             if token != self.load_token or self._close_after_cancel:
                 return None
-            image = read_image(Path(photo.path), full=True)
+            if match_raw:
+                try:
+                    image = read_image(Path(photo.path), full=True, match_preview=True)
+                except TypeError:
+                    image = read_image(Path(photo.path), full=True)
+            else:
+                image = read_image(Path(photo.path), full=True)
             if token != self.load_token or self._close_after_cancel:
                 image.close()
                 return None
