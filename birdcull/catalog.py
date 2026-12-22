@@ -74,6 +74,10 @@ class Library:
         with self._lock:
             changed: dict[str, dict] = {}
             for sig, mark_val, group_val, ev_val, fallback in edits:
+                # An empty fallback means the record existed when queued. A
+                # subsequent forget() must not be undone by a late edit.
+                if sig not in self.records and not fallback:
+                    continue
                 base = dict(self.records.get(sig) or fallback)
                 if (
                     sig in self.records
@@ -151,7 +155,7 @@ class Library:
                 pass
 
     def load_existing(self) -> list[Photo]:
-        """Load previously cataloged photos whose original files and previews still exist."""
+        """Restore only the record matching the file currently at each path."""
         with self._lock:
             snapshot = list(self.records.values())
         photos: list[Photo] = []
@@ -163,7 +167,7 @@ class Library:
                     continue
                 orig = Path(photo.path)
                 prev = Path(photo.preview) if photo.preview else None
-                if orig.is_file() and prev is not None and prev.is_file():
+                if orig.is_file() and signature(orig) == photo.signature and prev is not None and prev.is_file():
                     # Ensure fast thumbnail exists or backfill lazily
                     if not photo.thumb or not Path(photo.thumb).is_file():
                         thumb_path = self.thumbs_dir / (photo.signature + '.jpg')

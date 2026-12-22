@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import faulthandler
 import gc
+import inspect
 import json
 import math
 import os
@@ -226,8 +227,19 @@ def photo_date_key(photo: Photo) -> str:
     return datetime.fromtimestamp(float(photo.timestamp)).strftime('%Y-%m-%d')
 
 
+def _supported_kwargs(func, **options) -> dict:
+    """Adapt to older engines before invoking them. Never retry an internal TypeError."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return options
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return options
+    return {k: v for k, v in options.items() if k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY}
+
+
 class Window(QMainWindow):
-    def __init__(self, cache=None):
+    def __init__(self, cache=None, *, initial_paths=None):
         super().__init__()
         self._base_window_title = 'BirdCull · 鸟类与通用摄影快速选片'
         self.setWindowTitle(self._base_window_title)
@@ -262,6 +274,10 @@ class Window(QMainWindow):
         self._photo_by_sig: dict[str, Photo] = {}
         self._film_row_by_sig: dict[str, int] = {}
         self._dirty_sigs: set[str] = set()
+        self._full_save_sigs: set[str] = set()
+        self._save_job: Job | None = None
+        self._save_pool = QThreadPool(self)
+        self._save_pool.setMaxThreadCount(1)
         self.current: Photo | None = None
         self.mode = '@all'
         self.selected_date = ''
@@ -271,6 +287,7 @@ class Window(QMainWindow):
         self._task_jobs: set[Job] = set()
         self._bg_jobs: set[Job] = set()
         self._close_after_cancel = False
+        self._force_close_requested = False
         self.busy = False
         self.analyzing = False
         self.cancelled = False
@@ -354,13 +371,12 @@ class Window(QMainWindow):
 
         self._build_ui()
         self._bind_shortcuts()
+        self._save_warning = QLabel('照片库保存失败，正在重试…')
+        self._save_warning.hide()
+        self.statusBar().addPermanentWidget(self._save_warning)
 
         # Automatically restore previously imported photos whose files still exist
-        restored = self.library.load_existing()
-        if restored:
-            self.photos = restored
-            if any(not p.group for p in self.photos):
-                group_photos(self.photos, self.gap * 60, self.distance, self.burst_gap)
+        self.photos = self.library.load_existing()
         self._rebuild_photo_index()
         self.refresh_groups()
         self.statusBar().showMessage(
@@ -368,6 +384,10 @@ class Window(QMainWindow):
             if self.photos
             else '准备就绪 · 支持导入文件夹 / 选择部分照片 / 一键导入并识别 · 绝不复制原件'
         )
+        if initial_paths:
+            self.import_paths(initial_paths)
+        elif any(not p.group for p in self.photos):
+            self.regroup(preserve_existing=True)
 
     def _build_ui(self) -> None:
         base = QWidget()
@@ -1075,6 +1095,7 @@ class Window(QMainWindow):
         ev = clamp_ev(raw_val / 100.0)
         self.current.exposure_ev = ev
         self._dirty_sigs.add(self.current.signature)
+        self._schedule_dirty_persist_async()
         self.ev_label.setText(_format_ev(ev))
         # On 45-61MP full-res images, coalesce continuous slider drags so GUI thread stays responsive
         base = getattr(self.viewer, '_base_image', None)
@@ -1100,11 +1121,7 @@ class Window(QMainWindow):
             self._ev_render_timer.stop()
         self._apply_pending_ev_render()
         if self.current:
-            if self.analyzing:
-                self._dirty_sigs.add(self.current.signature)
-                self._schedule_dirty_persist_async()
-            else:
-                self.persist([self.current])
+            self._persist_edits([self.current])
             self.statusBar().showMessage(
                 f'预览曝光已调整为 {_format_ev(self.current.exposure_ev)}（仅预览，绝不改动原文件）'
             )
@@ -1118,10 +1135,7 @@ class Window(QMainWindow):
         self._sync_exposure_controls(self.current)
         self.viewer.set_exposure_ev(ev)
         if persist:
-            if self.analyzing:
-                self._schedule_dirty_persist_async()
-            else:
-                self.persist([self.current])
+            self._persist_edits([self.current])
         if self.is_fullscreen:
             self._update_fullscreen_hud()
         self.statusBar().showMessage(f'预览曝光：{_format_ev(ev)}（仅软件预览，未改动原文件）')
@@ -1143,12 +1157,7 @@ class Window(QMainWindow):
             targets = self.selected_photos() or [self.current]
         for photo in targets:
             photo.exposure_ev = ev
-        if self.analyzing:
-            for photo in targets:
-                self._dirty_sigs.add(photo.signature)
-            self._schedule_dirty_persist_async()
-        else:
-            self.persist(targets)
+        self._persist_edits(targets)
         self.viewer.set_exposure_ev(ev)
         self.statusBar().showMessage(
             f'已将预览曝光 {_format_ev(ev)} 同步应用到同组 {len(targets)} 张照片（仅预览，未改动任何原文件）'
@@ -1162,11 +1171,14 @@ class Window(QMainWindow):
         self.statusBar().showMessage(mode_desc)
         if (
             self.current is not None
-            and self.viewer.full
+            and (self.viewer.full or self.full_pending is not None)
             and Path(self.current.path).suffix.lower() in RAW_EXTENSIONS
         ):
-            zoom = max(0.1, self.viewer.current_true_zoom())
-            center = self.viewer.current_normalized_center()
+            if self.full_pending is not None:
+                _, zoom, center = self.full_pending
+            else:
+                zoom = max(0.1, self.viewer.current_true_zoom())
+                center = self.viewer.current_normalized_center()
             self.load_token += 1
             self.full_pending = None
             self.load_full(zoom, center)
@@ -1206,8 +1218,9 @@ class Window(QMainWindow):
         self.jobs.discard(job)
         self._task_jobs.discard(job)
         self._bg_jobs.discard(job)
-        if self._close_after_cancel and not self._task_jobs:
-            QTimer.singleShot(0, self.close)
+        can_stop = not self._task_jobs or (self._force_close_requested and not self._full_save_sigs)
+        if self._close_after_cancel and not self._save_job and can_stop:
+            QTimer.singleShot(0, lambda: self._close_after_cancel and self.close())
 
     def _on_job_cancelled(self) -> None:
         if not self._close_after_cancel:
@@ -1315,6 +1328,8 @@ class Window(QMainWindow):
             self._last_report_ts = 0.0
             self._last_report_pct = -10.0
             self.report(0, 1000, '正在准备识别…')
+        elif self._full_save_sigs:
+            self._schedule_dirty_persist_async()
         self._sync_action_enabled_state()
 
     def cancel(self) -> None:
@@ -1322,7 +1337,6 @@ class Window(QMainWindow):
         self.statusBar().showMessage('正在安全停止当前任务…')
 
     def error(self, message: str) -> None:
-        self.full_pending = None
         if not self._close_after_cancel:
             QMessageBox.warning(self, '处理未完成', message)
 
@@ -1610,7 +1624,8 @@ class Window(QMainWindow):
         if self.jobs:
             self.error('请等待当前导入、预览或识别任务结束后再迁移缓存。')
             return
-        self.library.save(self.photos)
+        if not self.persist():
+            return
         active_ids = [p.signature for p in self.photos]
         old_root = self.library.cache.resolve()
 
@@ -1629,6 +1644,7 @@ class Window(QMainWindow):
             )
             self._rebuild_photo_index()
             self._dirty_sigs.clear()
+            self._full_save_sigs.clear()
             self.current = None
             self.load_token += 1
             self.full_pending = None
@@ -1904,7 +1920,11 @@ class Window(QMainWindow):
         self.import_paths(root)
 
     def import_paths(self, sources, *, auto_analyze_plan: dict[str, Any] | None = None) -> None:
+        if self.busy or self.analyzing:
+            return
         existing = {p.path: p.signature for p in self.photos}
+        snapshots = [replace(p) for p in self.photos]
+        grouping = (self.gap * 60, self.distance, self.burst_gap)
         default_loc = dict(self.location)
         if auto_analyze_plan is not None and not auto_analyze_plan.get('focus_only'):
             plan_loc = auto_analyze_plan.get('location')
@@ -1932,35 +1952,33 @@ class Window(QMainWindow):
                 except Exception as exc:
                     errors.append(f'{path.name}: {exc}')
                 progress.emit(n + 1, max(1, len(paths)), f'导入 {n + 1}/{len(paths)} · {path.name}')
-            return added, errors, resolved_strs
+            replaced_paths = {p.path for p in added}
+            kept = [p for p in snapshots if p.path not in replaced_paths]
+            if added or any(not p.group for p in kept):
+                progress.emit(1, 1, f'正在为 {len(kept) + len(added)} 张照片分组…')
+                self._group_snapshots(kept + added, grouping, preserve_existing=True)
+            # Only newly imported records belong to this worker. Existing photos
+            # may have live GUI edits and must never be replaced by their snapshots.
+            save_error = None
+            if added:
+                try:
+                    self.library.save(added)
+                except Exception as exc:
+                    save_error = str(exc)
+            return added, kept, errors, resolved_strs, save_error
 
         def done(result):
-            added, errors, resolved_strs = result
+            added, kept, errors, resolved_strs, save_error = result
             replaced_paths = {p.path for p in added}
             self.photos = [p for p in self.photos if p.path not in replaced_paths] + added
             self._rebuild_photo_index()
-
-            old_groups = {p.signature: p.group for p in self.photos if p.group}
-            group_photos(self.photos, self.gap * 60, self.distance, self.burst_gap)
-            retained: dict[str, set[str]] = {}
-            for p in self.photos:
-                if p.signature in old_groups:
-                    retained.setdefault(p.group, set()).add(old_groups[p.signature])
-            for p in self.photos:
-                if p.signature in old_groups:
-                    p.group = old_groups[p.signature]
-                elif len(retained.get(p.group, set())) == 1:
-                    p.group = next(iter(retained[p.group]))
-
-            added_sigs = {p.signature for p in added}
-            to_save = [
-                p for p in self.photos
-                if p.signature in added_sigs or old_groups.get(p.signature) != p.group
-            ]
-            if to_save:
-                self.persist(to_save)
+            self._dirty_sigs.intersection_update(self._photo_by_sig)
+            self._full_save_sigs.intersection_update(self._photo_by_sig)
+            self._apply_groups(kept)
             self.refresh_groups()
             self.statusBar().showMessage(f'已导入 {len(added)} 张（原件未复制），失败 {len(errors)} 张')
+            if save_error is not None:
+                self._save_failed({p.signature for p in added}, save_error, full=True)
             if errors:
                 self.error('\n'.join(errors[:20]))
 
@@ -1976,54 +1994,115 @@ class Window(QMainWindow):
 
         self.run_job(work, done, blocking=True)
 
-    def persist(self, photos: list[Photo] | None = None) -> None:
+    def persist(self, photos: list[Photo] | None = None) -> bool:
         batch = self.photos if photos is None else photos
         if not batch:
-            return
+            return True
+        sigs = {p.signature for p in batch}
+        if self._save_job or self.analyzing:
+            # Never let a synchronous full-row save overtake an older edit or
+            # overwrite recognition fields whose GUI notification is still queued.
+            self._dirty_sigs.update(sigs)
+            self._full_save_sigs.update(sigs)
+            self._schedule_dirty_persist_async()
+            return False
         try:
             self.library.save(batch)
-            if photos is None:
-                self._dirty_sigs.clear()
-            else:
-                for p in batch:
-                    self._dirty_sigs.discard(p.signature)
         except Exception as exc:
-            self.error(f'保存照片库失败：{exc}')
+            self._save_failed(sigs, str(exc), full=True)
+            return False
+        self._dirty_sigs.difference_update(sigs)
+        self._full_save_sigs.difference_update(sigs)
+        if not self._dirty_sigs:
+            self._save_warning.hide()
+        return True
+
+    def _save_failed(self, sigs: set[str], message: str, *, full: bool = False) -> None:
+        self._dirty_sigs.update(sigs)
+        if full:
+            self._full_save_sigs.update(sigs)
+        self._save_warning.setToolTip(message)
+        self._save_warning.show()
+        self._dirty_persist_timer.start(2000)
+        if self._close_after_cancel:
+            self._close_after_cancel = self._force_close_requested = False
+            self.setWindowTitle(self._base_window_title)
+            self.statusBar().showMessage(f'保存失败，已取消关闭。请检查磁盘后重试：{message}')
 
     def _schedule_dirty_persist_async(self) -> None:
         if self._dirty_sigs and not self._dirty_persist_timer.isActive():
-            self._dirty_persist_timer.start()
+            self._dirty_persist_timer.start(220)
+
+    def _persist_edits(self, photos: list[Photo]) -> None:
+        if self.analyzing or self.busy or self._save_job:
+            self._dirty_sigs.update(p.signature for p in photos)
+            self._schedule_dirty_persist_async()
+        else:
+            self.persist(photos)
 
     def _flush_dirty_async(self) -> None:
-        """Persist queued live mark/EV edits off the GUI thread so culling stays instant during AI runs."""
-        if not self._dirty_sigs or self._close_after_cancel:
+        """One edit batch in flight. Coalesce subsequent edits until it commits."""
+        if not self._dirty_sigs or self._save_job:
             return
-        sigs = set(self._dirty_sigs)
-        edits = []
-        for p in self.photos:
-            if p.signature in sigs:
-                edits.append((p.signature, p.mark, p.group, float(p.exposure_ev), p.to_dict()))
-        if not edits:
-            self._dirty_sigs.clear()
+        if self._full_save_sigs and not self.analyzing:
+            self._flush_dirty()
             return
-        self._dirty_sigs.difference_update(sigs)
+        self._dirty_persist_timer.stop()
         lib = self.library
-
-        def _bg_save(_progress):
-            lib.save_user_edits(edits)
-            return None
-
-        self.run_job(_bg_save, lambda _res: None, kind='bg_decode')
-
-    def _flush_dirty(self) -> None:
-        if self._dirty_persist_timer.isActive():
-            self._dirty_persist_timer.stop()
-        if not self._dirty_sigs:
+        edits = []
+        for sig in self._dirty_sigs:
+            p = self._photo_by_signature(sig)
+            if p is not None:
+                # Existing rows need only three fields, not a GUI-thread deep
+                # copy of every feature and classifier result in the selection.
+                fallback = {} if sig in lib.records else p.to_dict()
+                edits.append((sig, p.mark, p.group, float(p.exposure_ev), fallback))
+        if not edits:
             return
-        dirty_photos = [p for p in self.photos if p.signature in self._dirty_sigs]
-        if dirty_photos:
-            self.persist(dirty_photos)
-        self._dirty_sigs.clear()
+
+        def save(_progress):
+            lib.save_user_edits(edits)
+
+        def saved(_result):
+            self._dirty_persist_timer.stop()
+            for sig, mark, group, ev, _ in edits:
+                p = self._photo_by_signature(sig)
+                if sig not in self._full_save_sigs and p and (p.mark, p.group, p.exposure_ev) == (mark, group, ev):
+                    self._dirty_sigs.discard(sig)
+            if not self._dirty_sigs:
+                self._save_warning.hide()
+
+        def failed(message):
+            self._save_failed({e[0] for e in edits if e[0] in self._photo_by_sig}, message)
+
+        def finished():
+            completed = self._save_job
+            self._save_job = None
+            if not self._dirty_persist_timer.isActive() and self._dirty_sigs - self._full_save_sigs:
+                self._flush_dirty_async()
+            elif self._full_save_sigs and not self.analyzing:
+                self._schedule_dirty_persist_async()
+            self._on_job_finished(completed)
+
+        job = Job(save)
+        self._save_job = job
+        self.jobs.add(job)
+        job.signals.done.connect(saved)
+        job.signals.error.connect(failed)
+        job.signals.cancelled.connect(lambda: failed('照片库写入中断'))
+        job.signals.finished.connect(finished)
+        self._save_pool.start(job)
+
+    def _flush_dirty(self) -> bool:
+        self._dirty_persist_timer.stop()
+        if self._save_job:
+            return False
+        if not self._dirty_sigs:
+            return True
+        if self.analyzing:
+            self._flush_dirty_async()
+            return False
+        return self.persist([p for p in self.photos if p.signature in self._dirty_sigs])
 
     def available_dates(self) -> list[tuple[str, int]]:
         counts: dict[str, int] = {}
@@ -2682,13 +2761,13 @@ class Window(QMainWindow):
             # Abort immediately if user already flipped away or closed the window before queued decode started
             if token != self.load_token or self._close_after_cancel:
                 return None
-            if match_raw:
-                try:
-                    image = read_image(Path(photo.path), full=True, match_preview=True)
-                except TypeError:
-                    image = read_image(Path(photo.path), full=True)
-            else:
-                image = read_image(Path(photo.path), full=True)
+            options = _supported_kwargs(read_image, match_preview=True) if match_raw else {}
+            try:
+                image = read_image(Path(photo.path), full=True, **options)
+            except Exception:
+                if token != self.load_token or self._close_after_cancel:
+                    return None
+                raise
             if token != self.load_token or self._close_after_cancel:
                 image.close()
                 return None
@@ -3235,12 +3314,7 @@ class Window(QMainWindow):
         row = self.film.currentRow()
         for p in selected:
             p.mark = mark
-        if self.analyzing:
-            for p in selected:
-                self._dirty_sigs.add(p.signature)
-            self._schedule_dirty_persist_async()
-        else:
-            self.persist(selected)
+        self._persist_edits(selected)
 
         if self.mode in ('@pick', '@reject', '@unmarked'):
             self.refresh_groups(rebuild_filters=False)
@@ -3265,12 +3339,45 @@ class Window(QMainWindow):
         if self.film.count():
             self.film.setCurrentRow(max(0, min(self.film.count() - 1, self.film.currentRow() + step)))
 
-    def regroup(self) -> None:
-        if self.busy or self.analyzing:
+    def _group_snapshots(self, photos: list[Photo], grouping: tuple, preserve_existing: bool) -> None:
+        old_groups = {p.signature: p.group for p in photos if p.group} if preserve_existing else {}
+        group_photos(photos, *grouping, is_cancelled=lambda: self.cancelled)
+        if old_groups:
+            retained: dict[str, set[str]] = {}
+            for p in photos:
+                if p.signature in old_groups:
+                    retained.setdefault(p.group, set()).add(old_groups[p.signature])
+            for p in photos:
+                if p.signature in old_groups:
+                    p.group = old_groups[p.signature]
+                elif len(retained.get(p.group, ())) == 1:
+                    p.group = next(iter(retained[p.group]))
+
+    def _apply_groups(self, snapshots: list[Photo]) -> None:
+        for snapshot in snapshots:
+            p = self._photo_by_sig.get(snapshot.signature)
+            if p and p.group != snapshot.group:
+                p.group = snapshot.group
+                self._dirty_sigs.add(p.signature)
+        self._flush_dirty_async()
+
+    def regroup(self, *, preserve_existing: bool = False) -> None:
+        if self.busy or self.analyzing or not self.photos:
             return
-        group_photos(self.photos, self.gap * 60, self.distance, self.burst_gap)
-        self.persist()
-        self.refresh_groups()
+        snapshots = [replace(p) for p in self.photos]
+        grouping = (self.gap * 60, self.distance, self.burst_gap)
+
+        def work(progress):
+            progress.emit(0, 1, f'正在为 {len(snapshots)} 张照片分组…')
+            self._group_snapshots(snapshots, grouping, preserve_existing)
+            return snapshots
+
+        def done(result):
+            self._apply_groups(result)
+            self.refresh_groups()
+            self.statusBar().showMessage('分组完成')
+
+        self.run_job(work, done, blocking=True)
 
     def merge(self) -> None:
         if self.busy or self.analyzing:
@@ -3504,32 +3611,18 @@ class Window(QMainWindow):
                         progress=_init_progress,
                     )
                     if focus_only:
-                        try:
-                            self.engine = BirdAnalysisEngine(
-                                **engine_kwargs, load_classifier=False, is_cancelled=cancel_check
-                            )
-                        except TypeError:
-                            try:
-                                self.engine = BirdAnalysisEngine(**engine_kwargs, load_classifier=False)
-                            except TypeError:
-                                self.engine = BirdAnalysisEngine(**engine_kwargs)
-                    else:
-                        try:
-                            self.engine = BirdAnalysisEngine(**engine_kwargs, is_cancelled=cancel_check)
-                        except TypeError:
-                            self.engine = BirdAnalysisEngine(**engine_kwargs)
+                        engine_kwargs['load_classifier'] = False
+                    self.engine = BirdAnalysisEngine(
+                        **_supported_kwargs(BirdAnalysisEngine, **engine_kwargs, is_cancelled=cancel_check)
+                    )
                     self._engine_sig = expected_full_sig
                     self._engine_det_sig = expected_det_sig
                     ready_verb = '开始极速测焦…' if focus_only else '开始逐张识别…'
                     progress.emit(init_weight, 1000, f'模型已加载并常驻 ({self.engine.device})，{ready_verb}')
                 elif need_upgrade_cls:
                     progress.emit(5, 1000, '复用已常驻检测模型，按需补加载鸟种分类模型…')
-                    try:
-                        self.engine.ensure_classifier_loaded(
-                            progress=_init_progress, is_cancelled=cancel_check
-                        )
-                    except TypeError:
-                        self.engine.ensure_classifier_loaded(progress=_init_progress)
+                    load = self.engine.ensure_classifier_loaded
+                    load(**_supported_kwargs(load, progress=_init_progress, is_cancelled=cancel_check))
                     self._sync_engine_options(focus_mode=chosen_focus_mode)
                     progress.emit(init_weight, 1000, f'分类模型加载完成 ({self.engine.device})，开始逐张识别…')
                 else:
@@ -3577,31 +3670,15 @@ class Window(QMainWindow):
                         )
                     ):
                         copy.location = dict(chosen_loc)
-                    try:
-                        self.engine.analyze(
-                            copy,
-                            sub_progress=_sub_progress,
-                            focus_mode=chosen_focus_mode,
-                            classify_species=not focus_only,
-                            is_cancelled=cancel_check,
-                        )
-                    except TypeError:
-                        try:
-                            self.engine.analyze(
-                                copy,
-                                sub_progress=_sub_progress,
-                                focus_mode=chosen_focus_mode,
-                                classify_species=not focus_only,
-                            )
-                        except TypeError:
-                            try:
-                                self.engine.analyze(copy, sub_progress=_sub_progress, focus_mode=chosen_focus_mode)
-                            except TypeError:
-                                try:
-                                    self.engine.analyze(copy, sub_progress=_sub_progress)
-                                except TypeError:
-                                    # Backward compatibility for custom/mocked engines
-                                    self.engine.analyze(copy)
+                    analyze = self.engine.analyze
+                    options = _supported_kwargs(
+                        analyze,
+                        sub_progress=_sub_progress,
+                        focus_mode=chosen_focus_mode,
+                        classify_species=not focus_only,
+                        is_cancelled=cancel_check,
+                    )
+                    analyze(copy, **options)
                     self.library.save_analysis_fields(copy)
                     results.append(copy)
                     item_done.emit(copy)
@@ -3674,6 +3751,9 @@ class Window(QMainWindow):
         dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if dialog.exec() != QMessageBox.StandardButton.Yes:
             return
+        if not self._flush_dirty():
+            self.statusBar().showMessage('照片库尚未保存，请保存完成后再移入回收站。')
+            return
 
         def done(result):
             removed, errors = result
@@ -3681,6 +3761,7 @@ class Window(QMainWindow):
             self.photos = [p for p in self.photos if p.signature not in ids]
             self._rebuild_photo_index()
             self._dirty_sigs.difference_update(ids)
+            self._full_save_sigs.difference_update(ids)
             self.library.forget(ids, remove_cache_files=True)
             self._flush_dirty()
             self.refresh_groups()
@@ -3690,7 +3771,7 @@ class Window(QMainWindow):
 
         self.run_job(lambda progress: trash_photos(targets), done, blocking=True)
 
-    def _stop_timers_and_flush(self) -> None:
+    def _stop_timers(self) -> None:
         for attr in (
             '_layout_timer',
             '_grp_flush_timer',
@@ -3705,7 +3786,6 @@ class Window(QMainWindow):
         watchdog = getattr(self, '_hang_watchdog', None)
         if watchdog is not None:
             watchdog.stop()
-        self._flush_dirty()
         try:
             self.save_preferences()
         except OSError:
@@ -3715,29 +3795,28 @@ class Window(QMainWindow):
         # Invalidate any non-blocking background preview decodes so they never delay closing
         self.load_token += 1
         self._pending_full_args = None
-        if self._task_jobs:
-            if self._close_after_cancel:
-                # Second close click: save state, briefly wait for active C++/CUDA thread,
-                # and mark forced clean exit if a native call is still blocked.
-                self.cancelled = True
-                self.pool.clear()
-                self._stop_timers_and_flush()
-                drained = self.pool.waitForDone(150)
-                self._force_exit_needed = not drained
-                event.accept()
-                return
-            self.cancelled = True
-            self._close_after_cancel = True
+        self.cancelled = True
+        if self._task_jobs and self._close_after_cancel:
+            self._force_close_requested = True
+        self._close_after_cancel = True
+        if self._task_jobs and not self._force_close_requested:
+            self._flush_dirty_async()
             self.setWindowTitle(f'{self._base_window_title}（正在安全停止…）')
-            self.statusBar().showMessage('正在停止后台任务，停止后将自动关闭窗口（再次点击 × 立即退出）…')
+            self.statusBar().showMessage('正在停止后台任务，保存完成后将自动关闭窗口…')
             event.ignore()
             return
 
-        self.cancelled = True
+        # A second close may abandon a blocked decoder, never an uncommitted edit.
+        # Keep processing Qt events until the writer confirms the latest batch.
+        if not self._flush_dirty():
+            if self._close_after_cancel:
+                self.statusBar().showMessage('正在保存选片操作，完成后将自动关闭窗口…')
+            event.ignore()
+            return
         self.pool.clear()
-        self._stop_timers_and_flush()
+        self._stop_timers()
         # Keep GUI-thread drain brief so clicking × never triggers Windows Not Responding (0xCFFFFFFF)
-        drained = self.pool.waitForDone(250)
+        drained = self.pool.waitForDone(150 if self._force_close_requested else 250)
         self._force_exit_needed = not drained
         event.accept()
 
@@ -3837,11 +3916,9 @@ def main() -> None:
     app.setOrganizationName('BirdCull')
     app.setStyle('Fusion')
     app.setStyleSheet(STYLE)
-    window = Window(cache=known.cache_dir)
-    window.show()
     inputs = [Path(arg) for arg in remaining if not arg.startswith('-') and Path(arg).exists()]
-    if inputs:
-        window.import_paths(inputs)
+    window = Window(cache=known.cache_dir, initial_paths=inputs)
+    window.show()
     rc = app.exec()
     if getattr(window, '_force_exit_needed', False):
         os._exit(rc)

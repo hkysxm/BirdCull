@@ -2,7 +2,7 @@
 
 Solves both real-world wildlife shooting patterns:
 1. High-speed continuous burst / panning (飞版连拍): consecutive shots from the
-   same camera body within ``burst_gap`` seconds (default 2.5s) are grouped
+   same camera body within ``burst_gap`` seconds (default 0.65s) are grouped
    together even as the background pans rapidly across sky/trees/water.
 2. Repeated bursts from the same perch / hide (同机位多次连拍): separate bursts
    taken within ``gap`` seconds (default 20 min) using the same body and
@@ -11,10 +11,14 @@ Solves both real-world wildlife shooting patterns:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 from PIL import Image
 
 from .models import Photo
+
+CameraParts = tuple[str, str, float | None]
 
 
 def scene_feature(image: Image.Image) -> list[float]:
@@ -29,7 +33,7 @@ def scene_distance(a: list[float], b: list[float]) -> float:
     return float(np.mean(np.abs(np.asarray(a, dtype=np.float32) - np.asarray(b, dtype=np.float32))))
 
 
-def _camera_parts(photo: Photo) -> tuple[str, str, float | None]:
+def _camera_parts(photo: Photo) -> CameraParts:
     """Extract ``(body_key, lens_key, focal_mm)`` tolerating legacy pipe strings."""
     parts = (photo.camera or '').split('|')
     body = '|'.join(p.strip() for p in parts[:2])
@@ -48,17 +52,16 @@ def _camera_parts(photo: Photo) -> tuple[str, str, float | None]:
     return body, lens, focal_mm
 
 
-def _cameras_compatible(a: Photo, b: Photo, strict_focal: bool = False) -> bool:
-    body_a, lens_a, focal_a = _camera_parts(a)
-    body_b, lens_b, focal_b = _camera_parts(b)
+def _cameras_compatible(a: CameraParts, b: CameraParts) -> bool:
+    body_a, lens_a, focal_a = a
+    body_b, lens_b, focal_b = b
     if body_a != body_b:
         return False
     if lens_a and lens_b and lens_a != lens_b:
         return False
     if focal_a is not None and focal_b is not None and focal_a > 0 and focal_b > 0:
         ratio = max(focal_a, focal_b) / min(focal_a, focal_b)
-        max_ratio = 1.05 if strict_focal else 1.25
-        if ratio > max_ratio:
+        if ratio > 1.25:
             return False
     return True
 
@@ -68,6 +71,8 @@ def group_photos(
     gap: float = 1200.0,
     threshold: float = 0.09,
     burst_gap: float = 0.65,
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> None:
     """Assign ``photo.group`` in-place using two-stage burst + same-perch clustering."""
     if not photos:
@@ -77,46 +82,57 @@ def group_photos(
 
     # Stage 1: link high-speed continuous shutter bursts (e.g. 2-30 fps panning BIF)
     # where consecutive frames are <= burst_gap seconds apart from the same camera body.
+    cameras: list[CameraParts] = []
     bursts: list[list[Photo]] = []
+    previous = None
     for photo in ordered:
-        if bursts:
-            prev_burst = bursts[-1]
-            prev_photo = prev_burst[-1]
-            dt = photo.timestamp - prev_photo.timestamp
-            if 0.0 <= dt <= burst_gap and _cameras_compatible(photo, prev_photo):
-                prev_burst.append(photo)
-                continue
-        bursts.append([photo])
+        camera = _camera_parts(photo)
+        if (
+            previous is not None
+            and photo.timestamp - bursts[-1][-1].timestamp <= burst_gap
+            and _cameras_compatible(camera, previous)
+        ):
+            bursts[-1].append(photo)
+        else:
+            bursts.append([photo])
+            cameras.append(camera)
+        previous = camera
 
     # Stage 2: merge same-perch bursts across longer gap using anchor comparison (no drift!)
-    groups: list[dict] = []
-    for burst in bursts:
-        b_start = burst[0].timestamp
-        b_end = burst[-1].timestamp
-        anchor_candidate = burst[0]
+    anchors = [burst[0] for burst in bursts]
+    last = [burst[-1].timestamp for burst in bursts]
+    # Convert descriptors once. Only materialize distances to the active anchors,
+    # never an N x N distance matrix. Legacy catalogs can have missing features.
+    lengths = np.array([len(p.feature) for p in anchors])
+    matrix = np.zeros((len(anchors), lengths.max()), dtype=np.float32)
+    for i, p in enumerate(anchors):
+        matrix[i, :lengths[i]] = p.feature
 
-        groups = [g for g in groups if b_start - g['last'] <= gap]
-        candidates: list[tuple[float, dict]] = []
-        for group in reversed(groups):
-            if b_start - group['last'] > gap:
-                continue
-            g_anchor: Photo = group['anchor']
-            if not _cameras_compatible(anchor_candidate, g_anchor):
-                continue
-            dist = scene_distance(anchor_candidate.feature, g_anchor.feature)
-            if dist <= threshold:
-                candidates.append((dist, group))
-
+    active: list[int] = []
+    for i, burst in enumerate(bursts):
+        if is_cancelled and is_cancelled():
+            raise InterruptedError('分组已取消')
+        start = anchors[i].timestamp
+        active = [j for j in active if start - last[j] <= gap]
+        # Preserve the newest-anchor tie break and compare to the original anchor.
+        candidates = [j for j in reversed(active) if _cameras_compatible(cameras[i], cameras[j])]
+        target = i
         if candidates:
-            target = min(candidates, key=lambda item: item[0])[1]
-            target['last'] = max(target['last'], b_end)
+            size = lengths[i]
+            if size:
+                delta = matrix[candidates, :size]
+                delta -= matrix[i, :size]
+                distances = np.abs(delta, out=delta).mean(axis=1)
+                distances[lengths[candidates] != size] = 1.0
+            else:
+                distances = np.ones(len(candidates), dtype=np.float32)
+            distances[~np.isfinite(distances)] = np.inf
+            best = int(distances.argmin())
+            if float(distances[best]) <= threshold:
+                target = candidates[best]
+        if target == i:
+            active.append(i)
         else:
-            target = {
-                'id': anchor_candidate.signature[:12],
-                'last': b_end,
-                'anchor': anchor_candidate,
-            }
-            groups.append(target)
-
+            last[target] = last[i]
         for photo in burst:
-            photo.group = target['id']
+            photo.group = anchors[target].signature[:12]

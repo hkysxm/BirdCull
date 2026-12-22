@@ -384,10 +384,18 @@ class CustomBirdIDAPIProvider:
         raw_list = payload.get('candidates', payload.get('results', [])) if isinstance(payload, dict) else payload
         out: list[dict[str, Any]] = []
         if isinstance(raw_list, list):
-            for item in raw_list[:3]:
+            for item in raw_list:
                 if not isinstance(item, dict):
                     continue
-                conf = float(item.get('confidence', item.get('score', 0.0)))
+                value = item.get('confidence')
+                if value is None or value == '':
+                    value = item.get('score')
+                try:
+                    conf = float(value)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if not math.isfinite(conf):
+                    continue
                 if conf > 1.0:
                     conf /= 100.0
                 label = item.get('scientific') or item.get('name_en') or item.get('label') or item.get('name') or ''
@@ -396,6 +404,8 @@ class CustomBirdIDAPIProvider:
                     info['name_zh'] = str(item['name_zh'])
                     info['name'] = f'{info["name_zh"]} / {info["name_en"]}'
                 out.append({**info, 'confidence': min(1.0, max(0.0, conf)), 'score_type': 'api'})
+                if len(out) == 3:
+                    break
         return out
 
 
