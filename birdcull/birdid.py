@@ -333,13 +333,26 @@ class DongniaoAPIProvider:
             candidates: list[dict[str, Any]] = []
             if isinstance(payload, list):
                 for entry in payload:
-                    for row in entry.get('list', [])[:3]:
-                        if isinstance(row, list) and len(row) >= 2:
+                    if not isinstance(entry, dict):
+                        continue
+                    rows = entry.get('list', [])
+                    if not isinstance(rows, list):
+                        continue
+                    for row in rows:
+                        if not isinstance(row, list) or len(row) < 2:
+                            continue
+                        try:
                             conf = float(row[0])
-                            if conf > 1.0:
-                                conf = conf / 100.0
-                            info = bilingual(str(row[1]))
-                            candidates.append({**info, 'confidence': min(1.0, max(0.0, conf)), 'score_type': 'api'})
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        if not math.isfinite(conf):
+                            continue
+                        if conf > 1.0:
+                            conf = conf / 100.0
+                        info = bilingual(str(row[1]))
+                        candidates.append({**info, 'confidence': min(1.0, max(0.0, conf)), 'score_type': 'api'})
+                        if len(candidates) == 3:
+                            break
                     if candidates:
                         break
             return candidates[:3]

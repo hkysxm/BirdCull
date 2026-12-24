@@ -45,10 +45,15 @@ class Library:
             pass
         return conn
 
-    def save(self, photos: list[Photo]) -> None:
-        if not photos:
+    def has_record(self, sig: str) -> bool:
+        """Thread-safe membership check against the in-memory catalog index."""
+        with self._lock:
+            return sig in self.records
+
+    def save_dicts(self, updated: dict[str, dict]) -> None:
+        """Persist pre-serialized ``{signature: record_dict}`` snapshots safely from any thread."""
+        if not updated:
             return
-        updated = {p.signature: p.to_dict() for p in photos}
         with self._lock:
             changed = {
                 sig: data for sig, data in updated.items()
@@ -62,6 +67,11 @@ class Library:
                     [(sig, json.dumps(data, ensure_ascii=False)) for sig, data in changed.items()],
                 )
             self.records.update(changed)
+
+    def save(self, photos: list[Photo]) -> None:
+        if not photos:
+            return
+        self.save_dicts({p.signature: p.to_dict() for p in photos})
 
     def save_user_edits(self, edits: list[tuple[str, str, str, float, dict]]) -> None:
         """Persist lightweight user edits ``(sig, mark, group, exposure_ev, fallback_dict)`` off the GUI thread.

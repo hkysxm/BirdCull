@@ -1938,8 +1938,10 @@ class Window(QMainWindow):
             resolved_strs = [str(p) for p in paths]
             added: list[Photo] = []
             errors: list[str] = []
+            cancelled_mid_import = False
             for n, path in enumerate(paths):
                 if self.cancelled:
+                    cancelled_mid_import = True
                     break
                 try:
                     if existing.get(str(path.resolve())) != signature(path):
@@ -1954,9 +1956,23 @@ class Window(QMainWindow):
                 progress.emit(n + 1, max(1, len(paths)), f'导入 {n + 1}/{len(paths)} · {path.name}')
             replaced_paths = {p.path for p in added}
             kept = [p for p in snapshots if p.path not in replaced_paths]
-            if added or any(not p.group for p in kept):
+            if added:
                 progress.emit(1, 1, f'正在为 {len(kept) + len(added)} 张照片分组…')
-                self._group_snapshots(kept + added, grouping, preserve_existing=True)
+                try:
+                    self._group_snapshots(
+                        kept + added,
+                        grouping,
+                        preserve_existing=True,
+                        cancellable=not cancelled_mid_import,
+                    )
+                except InterruptedError:
+                    # Keep already-imported photos valid instead of discarding them & orphaning cache files.
+                    for p in added:
+                        if not p.group:
+                            p.group = p.signature[:12]
+            elif not self.cancelled and any(not p.group for p in kept):
+                progress.emit(1, 1, f'正在为 {len(kept)} 张照片分组…')
+                self._group_snapshots(kept, grouping, preserve_existing=True)
             # Only newly imported records belong to this worker. Existing photos
             # may have live GUI edits and must never be replaced by their snapshots.
             save_error = None
@@ -1965,25 +1981,40 @@ class Window(QMainWindow):
                     self.library.save(added)
                 except Exception as exc:
                     save_error = str(exc)
-            return added, kept, errors, resolved_strs, save_error
+            return added, kept, errors, resolved_strs, save_error, cancelled_mid_import
 
         def done(result):
-            added, kept, errors, resolved_strs, save_error = result
+            added, kept, errors, resolved_strs, save_error, cancelled_mid_import = result
             replaced_paths = {p.path for p in added}
+            added_sigs = {p.signature for p in added}
+            replaced_old_sigs = [
+                p.signature for p in self.photos
+                if p.path in replaced_paths and p.signature not in added_sigs
+            ]
             self.photos = [p for p in self.photos if p.path not in replaced_paths] + added
             self._rebuild_photo_index()
             self._dirty_sigs.intersection_update(self._photo_by_sig)
             self._full_save_sigs.intersection_update(self._photo_by_sig)
+            if save_error is None and replaced_old_sigs:
+                self.library.forget(replaced_old_sigs, remove_cache_files=True)
             self._apply_groups(kept)
             self.refresh_groups()
-            self.statusBar().showMessage(f'已导入 {len(added)} 张（原件未复制），失败 {len(errors)} 张')
+            if cancelled_mid_import:
+                self.statusBar().showMessage(f'已停止导入（已保留已导入的 {len(added)} 张，失败 {len(errors)} 张）')
+            else:
+                self.statusBar().showMessage(f'已导入 {len(added)} 张（原件未复制），失败 {len(errors)} 张')
             if save_error is not None:
-                self._save_failed({p.signature for p in added}, save_error, full=True)
+                self._save_failed(added_sigs, save_error, full=True)
             if errors:
                 self.error('\n'.join(errors[:20]))
 
             # Seamlessly chain into recognition inside done() before finished clears self.jobs
-            if auto_analyze_plan is not None and not self.cancelled and not self._close_after_cancel:
+            if (
+                auto_analyze_plan is not None
+                and save_error is None
+                and not self.cancelled
+                and not self._close_after_cancel
+            ):
                 target_set = set(resolved_strs)
                 targets = sorted(
                     (p for p in self.photos if p.path in target_set),
@@ -2040,8 +2071,10 @@ class Window(QMainWindow):
         else:
             self.persist(photos)
 
-    def _flush_dirty_async(self) -> None:
+    def _flush_dirty_async(self, *, allow_full_during_force_close: bool = False) -> None:
         """One edit batch in flight. Coalesce subsequent edits until it commits."""
+        self._dirty_sigs.intersection_update(self._photo_by_sig)
+        self._full_save_sigs.intersection_update(self._photo_by_sig)
         if not self._dirty_sigs or self._save_job:
             return
         if self._full_save_sigs and not self.analyzing:
@@ -2049,39 +2082,63 @@ class Window(QMainWindow):
             return
         self._dirty_persist_timer.stop()
         lib = self.library
+        commit_full = bool((allow_full_during_force_close or self._force_close_requested) and self._full_save_sigs)
+        full_rows: dict[str, dict] = {}
+        full_marks: dict[str, tuple[str, str, float]] = {}
         edits = []
         for sig in self._dirty_sigs:
             p = self._photo_by_signature(sig)
-            if p is not None:
+            if p is None:
+                continue
+            if commit_full and sig in self._full_save_sigs:
+                full_rows[sig] = p.to_dict()
+                full_marks[sig] = (p.mark, p.group, float(p.exposure_ev))
+            else:
                 # Existing rows need only three fields, not a GUI-thread deep
                 # copy of every feature and classifier result in the selection.
-                fallback = {} if sig in lib.records else p.to_dict()
+                fallback = {} if lib.has_record(sig) else p.to_dict()
                 edits.append((sig, p.mark, p.group, float(p.exposure_ev), fallback))
-        if not edits:
+        if not full_rows and not edits:
             return
 
         def save(_progress):
-            lib.save_user_edits(edits)
+            if full_rows:
+                lib.save_dicts(full_rows)
+            if edits:
+                lib.save_user_edits(edits)
 
         def saved(_result):
             self._dirty_persist_timer.stop()
+            for sig, snap in full_marks.items():
+                self._full_save_sigs.discard(sig)
+                p = self._photo_by_signature(sig)
+                if p is None or (p.mark, p.group, float(p.exposure_ev)) == snap:
+                    self._dirty_sigs.discard(sig)
             for sig, mark, group, ev, _ in edits:
                 p = self._photo_by_signature(sig)
-                if sig not in self._full_save_sigs and p and (p.mark, p.group, p.exposure_ev) == (mark, group, ev):
+                if sig not in self._full_save_sigs and p and (p.mark, p.group, float(p.exposure_ev)) == (mark, group, ev):
                     self._dirty_sigs.discard(sig)
             if not self._dirty_sigs:
                 self._save_warning.hide()
 
         def failed(message):
-            self._save_failed({e[0] for e in edits if e[0] in self._photo_by_sig}, message)
+            failed_full = {sig for sig in full_rows if sig in self._photo_by_sig}
+            failed_edits = {e[0] for e in edits if e[0] in self._photo_by_sig}
+            if failed_full:
+                self._save_failed(failed_full, message, full=True)
+            if failed_edits:
+                self._save_failed(failed_edits, message, full=False)
 
         def finished():
             completed = self._save_job
             self._save_job = None
-            if not self._dirty_persist_timer.isActive() and self._dirty_sigs - self._full_save_sigs:
-                self._flush_dirty_async()
-            elif self._full_save_sigs and not self.analyzing:
-                self._schedule_dirty_persist_async()
+            if not self._dirty_persist_timer.isActive():
+                if self._force_close_requested and self._full_save_sigs:
+                    self._flush_dirty_async(allow_full_during_force_close=True)
+                elif self._dirty_sigs - self._full_save_sigs:
+                    self._flush_dirty_async()
+                elif self._full_save_sigs and not self.analyzing:
+                    self._schedule_dirty_persist_async()
             self._on_job_finished(completed)
 
         job = Job(save)
@@ -2095,12 +2152,14 @@ class Window(QMainWindow):
 
     def _flush_dirty(self) -> bool:
         self._dirty_persist_timer.stop()
+        self._dirty_sigs.intersection_update(self._photo_by_sig)
+        self._full_save_sigs.intersection_update(self._photo_by_sig)
         if self._save_job:
             return False
         if not self._dirty_sigs:
             return True
         if self.analyzing:
-            self._flush_dirty_async()
+            self._flush_dirty_async(allow_full_during_force_close=self._force_close_requested)
             return False
         return self.persist([p for p in self.photos if p.signature in self._dirty_sigs])
 
@@ -3339,9 +3398,16 @@ class Window(QMainWindow):
         if self.film.count():
             self.film.setCurrentRow(max(0, min(self.film.count() - 1, self.film.currentRow() + step)))
 
-    def _group_snapshots(self, photos: list[Photo], grouping: tuple, preserve_existing: bool) -> None:
+    def _group_snapshots(
+        self,
+        photos: list[Photo],
+        grouping: tuple,
+        preserve_existing: bool,
+        *,
+        cancellable: bool = True,
+    ) -> None:
         old_groups = {p.signature: p.group for p in photos if p.group} if preserve_existing else {}
-        group_photos(photos, *grouping, is_cancelled=lambda: self.cancelled)
+        group_photos(photos, *grouping, is_cancelled=(lambda: self.cancelled) if cancellable else None)
         if old_groups:
             retained: dict[str, set[str]] = {}
             for p in photos:
@@ -3814,9 +3880,11 @@ class Window(QMainWindow):
             event.ignore()
             return
         self.pool.clear()
+        self._save_pool.clear()
         self._stop_timers()
         # Keep GUI-thread drain brief so clicking × never triggers Windows Not Responding (0xCFFFFFFF)
-        drained = self.pool.waitForDone(150 if self._force_close_requested else 250)
+        drain_ms = 150 if self._force_close_requested else 250
+        drained = self._save_pool.waitForDone(drain_ms) and self.pool.waitForDone(drain_ms)
         self._force_exit_needed = not drained
         event.accept()
 
@@ -3923,7 +3991,7 @@ def main() -> None:
     if getattr(window, '_force_exit_needed', False):
         os._exit(rc)
     try:
-        drained = window.pool.waitForDone(2000)
+        drained = window._save_pool.waitForDone(2000) and window.pool.waitForDone(2000)
         if not drained:
             os._exit(rc)
         window._release_engine()

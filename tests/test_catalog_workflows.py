@@ -295,3 +295,171 @@ def test_internal_type_error_is_reported_once(window, monkeypatch):
     spin_until(lambda: not window.jobs)
     assert calls == [window.current.signature]
     assert len(errors) == 1 and 'bad detector output' in errors[0]
+
+
+def test_cancel_mid_import_preserves_imported_photos_and_avoids_orphan_cache(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    src = tmp_path / 'src'
+    src.mkdir()
+    paths = []
+    for i in range(4):
+        p = src / f'img_{i}.jpg'
+        Image.new('RGB', (200, 150), (30 * i, 80, 120)).save(p)
+        paths.append(p)
+
+    cache = tmp_path / 'cache'
+    win = mw.Window(cache)
+    orig_import_one = win.library.import_one
+    imported = 0
+
+    def cancelling_import_one(path):
+        nonlocal imported
+        res = orig_import_one(path)
+        imported += 1
+        if imported == 2:
+            win.cancel()
+        return res
+
+    win.library.import_one = cancelling_import_one
+    win.import_paths(paths)
+    spin_until(lambda: not win.jobs)
+    assert imported == 2
+    assert len(win.photos) == 2
+    assert all(p.group for p in win.photos)
+
+    reloaded = Library(cache).load_existing()
+    assert len(reloaded) == 2
+    assert {p.signature for p in reloaded} == {p.signature for p in win.photos}
+    cached_previews = list(cache.glob('*.jpg'))
+    assert len(cached_previews) == 2
+    win.close()
+    app.processEvents()
+
+
+def test_reimport_replaced_path_prunes_old_record_and_preview_cache(window):
+    old = window.current
+    old_sig = old.signature
+    old_preview = Path(old.preview)
+    assert old_preview.is_file()
+
+    path = Path(old.path)
+    Image.new('RGB', (340, 240), 'blue').save(path)
+    window.import_paths([path])
+    spin_until(lambda: not window.jobs)
+
+    assert len(window.photos) == 1
+    assert window.photos[0].signature != old_sig
+    assert not window.library.has_record(old_sig)
+    assert not old_preview.exists()
+
+
+def test_import_save_failure_skips_auto_analyze_and_force_close_commits_full_save(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    p1 = tmp_path / 'p1.jpg'
+    Image.new('RGB', (200, 150), (80, 90, 70)).save(p1)
+    cache = tmp_path / 'cache'
+    win = mw.Window(cache)
+    win.show()
+
+    # 1. Import save failure must NOT chain into auto-analyze
+    orig_save = win.library.save
+    monkeypatch.setattr(win.library, 'save', lambda _photos: (_ for _ in ()).throw(OSError('disk full')))
+    analyzed = []
+
+    class FakeEng:
+        device = 'cpu'
+
+        def analyze(self, photo):
+            analyzed.append(photo.signature)
+
+    win.engine = FakeEng()
+    win.import_paths(
+        [p1],
+        auto_analyze_plan={'location': {}, 'focus_mode': 'detected', 'override_loc': False, 'focus_only': True},
+    )
+    spin_until(lambda: not win._task_jobs)
+    assert analyzed == []
+    assert len(win._full_save_sigs) == 1
+    assert win._save_warning.isVisible()
+
+    # Restore disk, then simulate hung analysis worker while _full_save_sigs is still pending
+    monkeypatch.setattr(win.library, 'save', orig_save)
+    sig = win.photos[0].signature
+    win.photos[0].mark = 'pick'
+    win.photos[0].location = {'region': '浙江省', 'place': '西湖'}
+    win._dirty_sigs.add(sig)
+    win._full_save_sigs.add(sig)
+
+    gate = threading.Event()
+    started = threading.Event()
+
+    class HungEngine:
+        device = 'cpu'
+
+        def analyze(self, photo):
+            started.set()
+            gate.wait(5.0)
+
+    win.engine = HungEngine()
+    win._start_analyze_targets(win.photos, {})
+    assert started.wait(5.0)
+
+    # Track _save_pool drain on close
+    save_pool_waits = []
+    orig_wait = win._save_pool.waitForDone
+
+    def tracked_wait(ms=-1):
+        save_pool_waits.append(ms)
+        return orig_wait(ms)
+
+    monkeypatch.setattr(win._save_pool, 'waitForDone', tracked_wait)
+
+    try:
+        # 1st close waits for task; 2nd close (force) commits full save via _save_pool and closes without deadlock
+        assert not win.close()
+        assert win.isVisible()
+        win.close()
+        spin_until(lambda: not win.isVisible(), timeout=5.0)
+    finally:
+        gate.set()
+        win.pool.waitForDone(2000)
+        win._save_pool.waitForDone(2000)
+
+    assert save_pool_waits, '_save_pool.waitForDone must be called during closeEvent'
+    restored, = Library(cache).load_existing()
+    assert restored.mark == 'pick'
+    assert restored.location == {'region': '浙江省', 'place': '西湖'}
+
+
+def test_dongniao_api_skips_invalid_entries_and_null_or_nan_confidences(monkeypatch):
+    from birdcull.birdid import DongniaoAPIProvider
+
+    provider = DongniaoAPIProvider('fake-key')
+    responses = iter([
+        [1000, 'job-42'],
+        [
+            1000,
+            [
+                'not-a-dict',
+                {'list': 'not-a-list'},
+                {
+                    'list': [
+                        [None, 'Unknown'],
+                        ['', 'Empty'],
+                        ['nan', 'NaN Bird'],
+                        [[], 'List Conf'],
+                        [92.5, 'Alcedo atthis'],
+                        ['0.65', 'Parus major'],
+                    ]
+                },
+            ],
+        ],
+    ])
+    monkeypatch.setattr(provider, '_post', lambda _body, _ctype: next(responses))
+    monkeypatch.setattr('birdcull.birdid.time.sleep', lambda _s: None)
+    with Image.new('RGB', (64, 64), 'green') as crop:
+        cands = provider.classify(crop)
+    assert len(cands) == 2
+    assert cands[0]['confidence'] == pytest.approx(0.925)
+    assert cands[1]['confidence'] == pytest.approx(0.65)
+
