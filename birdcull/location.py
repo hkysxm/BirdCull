@@ -908,3 +908,129 @@ def detect_location_by_ip(
             errors.append(str(exc))
 
     raise RuntimeError(f'IP 定位失败（请检查网络连接或使用搜索框选择地区）：{"; ".join(errors[:2])}')
+
+
+def detect_local_location_offline(
+    *,
+    tz_name: str | None = None,
+    utc_offset_hours: float | None = None,
+    sys_locale: str | None = None,
+) -> dict[str, Any]:
+    """Infer a sensible offline default local shooting location from OS timezone and locale.
+
+    Provides an instant 0ms local default for screenshot recognition even when offline
+    or before background IP geolocation finishes refining to city/province precision.
+    """
+    import datetime as _dt
+    import locale as _locale
+    import time as _time
+
+    if tz_name is None:
+        now_local = _dt.datetime.now().astimezone()
+        tz_obj = now_local.tzinfo
+        tz_parts = [
+            str(getattr(tz_obj, 'key', '') or ''),
+            str(now_local.tzname() or ''),
+            *(_time.tzname or ()),
+        ]
+        tz_raw = ' '.join(p for p in tz_parts if p).strip()
+    else:
+        tz_raw = str(tz_name).strip()
+
+    if utc_offset_hours is None:
+        try:
+            off = _dt.datetime.now().astimezone().utcoffset()
+            utc_offset_hours = (off.total_seconds() / 3600.0) if off is not None else None
+        except Exception:
+            utc_offset_hours = None
+
+    if sys_locale is None:
+        try:
+            loc_pair = _locale.getlocale()
+            sys_locale = str((loc_pair[0] if loc_pair else '') or '')
+        except Exception:
+            sys_locale = ''
+
+    tz_low = tz_raw.lower()
+    loc_low = str(sys_locale or '').lower().replace('-', '_')
+
+    def _make(region: str, place: str, cc: str) -> dict[str, Any]:
+        return normalize_location({
+            'region': region,
+            'place': place,
+            'country_code': cc,
+            'source': '本地默认',
+        })
+
+    # Specific East Asian timezones & locales first (most accurate)
+    if any(k in tz_low for k in ('tokyo', 'osaka', 'japan', 'jst')):
+        return _make('东亚（日韩等）', '日本', 'JP')
+    if any(k in tz_low for k in ('seoul', 'korea', 'kst')):
+        return _make('东亚（日韩等）', '韩国', 'KR')
+    if any(k in tz_low for k in ('taipei', 'taiwan')) or 'zh_tw' in loc_low:
+        return _make('中国台湾', '中国台湾', 'TW')
+    if any(k in tz_low for k in ('hong_kong', 'hong kong', 'hkt')) or 'zh_hk' in loc_low:
+        return _make('中国香港', '中国香港', 'HK')
+    if any(k in tz_low for k in ('macau', 'macao')) or 'zh_mo' in loc_low:
+        return _make('中国澳门', '中国澳门', 'MO')
+    if any(k in tz_low for k in ('shanghai', 'chongqing', 'beijing', 'urumqi', 'harbin', 'china standard', '中国标准')):
+        return _make('中国大陆', '中国大陆', 'CN')
+
+    # Southeast / South Asia
+    if any(k in tz_low for k in ('singapore', 'kuala_lumpur', 'bangkok', 'ho_chi_minh', 'saigon', 'jakarta', 'manila', 'yangon')):
+        return _make('东南亚', '东南亚', '')
+    if any(k in tz_low for k in ('kolkata', 'calcutta', 'india', 'kathmandu', 'colombo', 'dhaka', 'karachi')):
+        return _make('南亚', '南亚', '')
+
+    # Oceania
+    if any(k in tz_low for k in ('australia', 'sydney', 'melbourne', 'brisbane', 'perth', 'auckland', 'aest', 'aedt', 'nzst')):
+        return _make('大洋洲', '澳大利亚' if 'auckland' not in tz_low and 'nz' not in tz_low else '新西兰', 'AU' if 'auckland' not in tz_low and 'nz' not in tz_low else 'NZ')
+
+    # Americas (distinguish South vs North America)
+    if any(k in tz_low for k in ('sao_paulo', 'buenos_aires', 'santiago', 'lima', 'bogota', 'caracas', 'montevideo', 'quito')):
+        return _make('南美洲', '南美洲', '')
+    if any(k in tz_low for k in ('america/', 'pacific standard', 'pacific daylight', 'eastern standard', 'eastern daylight', 'central standard', 'mountain standard', 'pst', 'pdt', 'est', 'edt', 'mst', 'mdt')):
+        return _make('北美洲', '北美洲', 'US')
+
+    # Europe & Africa
+    if any(k in tz_low for k in ('europe/', 'london', 'paris', 'berlin', 'madrid', 'rome', 'amsterdam', 'zurich', 'cet', 'cest', 'bst', 'wet')):
+        return _make('欧洲', '欧洲', '')
+    if 'africa/' in tz_low:
+        return _make('非洲', '非洲', '')
+
+    # Locale hints when TZ is generic (e.g. UTC or bare Windows abbreviations)
+    if 'zh_cn' in loc_low or 'chinese (simplified)' in loc_low:
+        return _make('中国大陆', '中国大陆', 'CN')
+    if 'ja_jp' in loc_low or 'japanese' in loc_low:
+        return _make('东亚（日韩等）', '日本', 'JP')
+    if 'ko_kr' in loc_low or 'korean' in loc_low:
+        return _make('东亚（日韩等）', '韩国', 'KR')
+
+    # Offset fallback
+    if utc_offset_hours is not None:
+        if abs(utc_offset_hours - 8.0) < 0.25:
+            return _make('中国大陆', '中国大陆', 'CN')
+        if abs(utc_offset_hours - 9.0) < 0.25:
+            return _make('东亚（日韩等）', '日本', 'JP')
+        if -9.0 <= utc_offset_hours <= -4.0:
+            return _make('北美洲', '北美洲', 'US')
+        if 0.0 <= utc_offset_hours <= 3.0:
+            return _make('欧洲', '欧洲', '')
+        if 9.5 <= utc_offset_hours <= 13.0:
+            return _make('大洋洲', '澳大利亚', 'AU')
+
+    return _make('中国大陆', '中国大陆', 'CN')
+
+
+def season_label_for_month(month: int, lat: float | None = None) -> str:
+    """Return a concise Chinese meteorological season label adjusted for hemisphere."""
+    m = max(1, min(12, int(month)))
+    southern = isinstance(lat, (int, float)) and float(lat) < 0.0
+    if m in (3, 4, 5):
+        return '秋季' if southern else '春季'
+    if m in (6, 7, 8):
+        return '冬季' if southern else '夏季'
+    if m in (9, 10, 11):
+        return '春季' if southern else '秋季'
+    return '夏季' if southern else '冬季'
+

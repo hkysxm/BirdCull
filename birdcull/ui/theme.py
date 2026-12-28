@@ -123,14 +123,14 @@ QListWidget::item:selected, QListView::item:selected {
 QListWidget::item:hover, QListView::item:hover {
     background: #222b30;
 }
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QDateTimeEdit {
     background: #1c2428;
     border: 1px solid #334047;
     border-radius: 5px;
     padding: 6px 8px;
     color: #e3eaee;
 }
-QComboBox::drop-down {
+QComboBox::drop-down, QDateTimeEdit::drop-down {
     border: none;
     width: 22px;
 }

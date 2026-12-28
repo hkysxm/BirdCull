@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +34,7 @@ from PySide6.QtCore import (
     Signal,
     qInstallMessageHandler,
 )
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -56,6 +57,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSplitter,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -74,8 +76,15 @@ from ..catalog import Library, trash_photos
 from ..ebird import fetch_ebird_local_species
 from ..exposure import MAX_EV, MIN_EV, apply_exposure_ev, clamp_ev
 from ..focus import aggregate_subject_scores, assess_subject_focus
-from ..grouping import group_photos
-from ..location import empty_location, format_location, location_to_species_realm, normalize_location
+from ..grouping import group_photos, scene_feature
+from ..hotkey import DEFAULT_SCREENSHOT_HOTKEY, GlobalHotkeyManager, parse_hotkey
+from ..location import (
+    detect_local_location_offline,
+    empty_location,
+    format_location,
+    location_to_species_realm,
+    normalize_location,
+)
 from ..models import DEFAULT_CLASSIFIER, DEFAULT_DETECTOR, Photo
 from ..os_open import open_with_default_app, open_with_dialog, reveal_in_file_manager
 from ..raw_io import RAW_EXTENSIONS, SUPPORTED, discover, read_image, signature
@@ -92,6 +101,7 @@ from ..runtime import (
 from ..taxonomy import bilingual, is_species_in_realm
 from .dialogs import AnalyzeConfirmDialog, SetLocationDialog, Settings, SpeciesPickerDialog
 from .filmstrip import FilmStrip
+from .screenshot import ScreenCaptureSession, ScreenshotIdentifyDialog
 from .theme import STYLE
 from .viewer import Viewer, pil_to_qimage
 
@@ -364,6 +374,16 @@ class Window(QMainWindow):
         self._pref_auto_advance = True
         self._pref_keep_zoom = True
         self.match_raw_preview = True
+        self.screenshot_hotkey: str = DEFAULT_SCREENSHOT_HOTKEY
+        self.screenshot_hotkey_enabled: bool = True
+        self._cached_local_location: dict[str, Any] | None = None
+        self._capture_session: ScreenCaptureSession | None = None
+        self._screenshot_dialog: ScreenshotIdentifyDialog | None = None
+        self._screenshot_hidden_main: bool = False
+        self._screenshot_job_token: int = 0
+        self._screenshot_fallback_shortcut: QShortcut | None = None
+        self._tray_icon: QSystemTrayIcon | None = None
+        self._tray_snip_action: QAction | None = None
         self.load_preferences()
         self.engine = None
         self._engine_sig: tuple | None = None
@@ -371,6 +391,10 @@ class Window(QMainWindow):
 
         self._build_ui()
         self._bind_shortcuts()
+        self._hotkey_manager = GlobalHotkeyManager(self)
+        self._hotkey_manager.triggered.connect(self._on_global_screenshot_hotkey)
+        self._setup_tray_icon()
+        self._apply_screenshot_hotkey()
         self._save_warning = QLabel('照片库保存失败，正在重试…')
         self._save_warning.hide()
         self.statusBar().addPermanentWidget(self._save_warning)
@@ -477,6 +501,11 @@ class Window(QMainWindow):
             self.focus_mode_actions[value] = act
 
         ai_menu.addSeparator()
+        self.act_screenshot_id = QAction(f'📷 全局截图识鸟（{self.screenshot_hotkey}）…', self)
+        self.act_screenshot_id.triggered.connect(lambda: self.start_screenshot_identify(hide_window=True))
+        ai_menu.addAction(self.act_screenshot_id)
+
+        ai_menu.addSeparator()
         act_quick_focus = QAction('普通照片前景主体测焦（无需 AI 模型）', self)
         act_quick_focus.triggered.connect(lambda: self.quick_focus_selected(use_camera_af=False))
         act_quick_af = QAction('使用相机拍摄对焦点测焦（备选 · 无需 AI 模型）', self)
@@ -487,6 +516,15 @@ class Window(QMainWindow):
         header.addWidget(self.ai_more_button)
 
         self.ai_all_button = self.button('识别当前视图', lambda: self.analyze('visible'), header)
+        self.screenshot_button = self.button(
+            '截图识鸟',
+            lambda: self.start_screenshot_identify(hide_window=True),
+            header,
+            'accent',
+        )
+        self.screenshot_button.setToolTip(
+            f'框选屏幕任意区域即时识别鸟种（默认地址为本地，可改地点与拍摄时间 · 全局快捷键：{self.screenshot_hotkey}）'
+        )
         self.settings_button = self.button('设置', self.settings, header)
         self.cancel_button = self.button('停止', self.cancel, header, 'danger')
         self.cancel_button.hide()
@@ -1291,6 +1329,7 @@ class Window(QMainWindow):
             self.import_and_analyze_button,
             self.ai_all_button,
             self.ai_more_button,
+            self.screenshot_button,
             self.import_button,
             self.ai_button,
             self.settings_button,
@@ -1393,6 +1432,18 @@ class Window(QMainWindow):
             self._pref_auto_advance = bool(config.get('auto_advance', True))
             self._pref_keep_zoom = bool(config.get('keep_zoom', True))
             self.match_raw_preview = bool(config.get('match_raw_preview', True))
+            self.screenshot_hotkey_enabled = bool(config.get('screenshot_hotkey_enabled', True))
+            raw_hk = str(config.get('screenshot_hotkey', self.screenshot_hotkey) or '').strip()
+            if raw_hk:
+                try:
+                    self.screenshot_hotkey, _, _ = parse_hotkey(raw_hk)
+                except ValueError:
+                    self.screenshot_hotkey = DEFAULT_SCREENSHOT_HOTKEY
+            cached_local = config.get('cached_local_location')
+            if isinstance(cached_local, dict):
+                norm_local = normalize_location(cached_local)
+                if norm_local.get('region', '未指定') != '未指定' or norm_local.get('place'):
+                    self._cached_local_location = norm_local
         except (OSError, ValueError, TypeError):
             pass
 
@@ -1418,6 +1469,9 @@ class Window(QMainWindow):
                 if hasattr(self, 'match_raw_preview_cb')
                 else self.match_raw_preview
             ),
+            'screenshot_hotkey': self.screenshot_hotkey,
+            'screenshot_hotkey_enabled': self.screenshot_hotkey_enabled,
+            'cached_local_location': self._cached_local_location,
             'model_selection_version': 2,
             'imported_models': self.imported_models,
         }
@@ -1755,6 +1809,9 @@ class Window(QMainWindow):
             self.set_focus_mode(chosen_focus, persist=False)
             self.multi_bird_policy = str(dialog.multi_bird_policy.currentData() or 'primary')
             self.min_bird_area = dialog.min_area.value() / 100.0
+            prev_hk = (self.screenshot_hotkey, self.screenshot_hotkey_enabled)
+            self.screenshot_hotkey_enabled = dialog.screenshot_hotkey_enabled.isChecked()
+            self.screenshot_hotkey = dialog.screenshot_hotkey_text()
             self.api_config = {
                 'ebird_api_key': dialog.ebird_api_key.text().strip(),
                 'dongniao_api_key': dialog.dongniao_api_key.text().strip(),
@@ -1763,6 +1820,9 @@ class Window(QMainWindow):
             }
             try:
                 self.save_preferences()
+                if (self.screenshot_hotkey, self.screenshot_hotkey_enabled) != prev_hk:
+                    self._apply_screenshot_hotkey()
+                    self.statusBar().showMessage(self._hotkey_manager.status_summary())
                 new_sig = self._engine_signature()
                 if self.engine is not None:
                     if new_sig != before_sig:
@@ -3795,6 +3855,480 @@ class Window(QMainWindow):
 
         self.run_job(work, done, item_done=self._apply_live_photo_result, analyzing=True)
 
+    # ---- Global Screenshot Bird Recognition & System Hotkey ----
+    def _build_tray_icon(self) -> QIcon:
+        icon = self.windowIcon()
+        if not icon.isNull():
+            return icon
+        pix = QPixmap(32, 32)
+        pix.fill(QColor('#121619'))
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor('#c9f28e'))
+        painter.drawRoundedRect(3, 3, 26, 26, 7, 7)
+        painter.setPen(QColor('#16210e'))
+        f = painter.font()
+        f.setBold(True)
+        f.setPixelSize(16)
+        painter.setFont(f)
+        painter.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, 'B')
+        painter.end()
+        return QIcon(pix)
+
+    def _setup_tray_icon(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        try:
+            tray = QSystemTrayIcon(self._build_tray_icon(), self)
+            tray.setToolTip(f'BirdCull · 截图识鸟 ({self.screenshot_hotkey})')
+            menu = QMenu(self)
+            self._tray_snip_action = QAction(f'📷 截图识鸟 ({self.screenshot_hotkey})', self)
+            self._tray_snip_action.triggered.connect(lambda: self.start_screenshot_identify(hide_window=True))
+            act_show = QAction('显示 BirdCull 主窗口', self)
+            act_show.triggered.connect(self._bring_to_front)
+            act_quit = QAction('退出 BirdCull', self)
+            act_quit.triggered.connect(self.close)
+            menu.addAction(self._tray_snip_action)
+            menu.addSeparator()
+            menu.addAction(act_show)
+            menu.addAction(act_quit)
+            tray.setContextMenu(menu)
+            tray.activated.connect(
+                lambda reason: self._bring_to_front()
+                if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+                else None
+            )
+            tray.show()
+            self._tray_icon = tray
+        except Exception:
+            self._tray_icon = None
+
+    def _bring_to_front(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _apply_screenshot_hotkey(self) -> None:
+        if self._screenshot_fallback_shortcut is not None:
+            try:
+                self._screenshot_fallback_shortcut.setEnabled(False)
+                self._screenshot_fallback_shortcut.deleteLater()
+            except Exception:
+                pass
+            self._screenshot_fallback_shortcut = None
+
+        try:
+            self._hotkey_manager.register(self.screenshot_hotkey, enabled=self.screenshot_hotkey_enabled)
+            self.screenshot_hotkey = self._hotkey_manager.hotkey
+        except ValueError:
+            self.screenshot_hotkey = DEFAULT_SCREENSHOT_HOTKEY
+            self._hotkey_manager.register(self.screenshot_hotkey, enabled=self.screenshot_hotkey_enabled)
+
+        # Avoid double-triggering when Win32 global hotkey is active; bind in-app fallback otherwise.
+        if self.screenshot_hotkey_enabled and not self._hotkey_manager.is_global:
+            sc = QShortcut(QKeySequence(self.screenshot_hotkey), self)
+            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            sc.activated.connect(lambda: self.start_screenshot_identify(hide_window=True))
+            self._screenshot_fallback_shortcut = sc
+
+        hk_label = self.screenshot_hotkey if self.screenshot_hotkey_enabled else '已停用'
+        if hasattr(self, 'screenshot_button'):
+            self.screenshot_button.setToolTip(
+                f'框选屏幕任意区域即时识别鸟种（默认地址为本地，可改地点与拍摄时间 · 快捷键：{hk_label}）'
+            )
+        if hasattr(self, 'act_screenshot_id'):
+            self.act_screenshot_id.setText(f'📷 全局截图识鸟（{hk_label}）…')
+        if self._tray_snip_action is not None:
+            self._tray_snip_action.setText(f'📷 截图识鸟 ({hk_label})')
+        if self._tray_icon is not None:
+            self._tray_icon.setToolTip(f'BirdCull · 截图识鸟 ({hk_label})')
+
+    def _on_global_screenshot_hotkey(self) -> None:
+        if self._close_after_cancel:
+            return
+        self.start_screenshot_identify(hide_window=False)
+
+    def _resolve_screenshot_default_location(self) -> tuple[dict[str, Any], bool]:
+        """Return ``(default_local_location, should_auto_ip_refine)`` for screenshot bird ID."""
+        configured = normalize_location(self.location)
+        if configured.get('region', '未指定') != '未指定' or configured.get('place'):
+            return dict(configured), False
+        if isinstance(self._cached_local_location, dict):
+            cached = normalize_location(self._cached_local_location)
+            if cached.get('region', '未指定') != '未指定' or cached.get('place'):
+                return dict(cached), False
+        return detect_local_location_offline(), True
+
+    def start_screenshot_identify(
+        self,
+        *,
+        hide_window: bool = False,
+        injected_pixmap: QPixmap | None = None,
+        test_image: Image.Image | None = None,
+        auto_ip_refine: bool | None = None,
+    ) -> None:
+        """Start global/in-app region snipping and identify birds in the captured area."""
+        if self.busy or self.analyzing:
+            self.statusBar().showMessage('当前正在执行批量任务，请等待完成或停止后再使用截图识鸟。')
+            return
+        if self._capture_session is not None:
+            return
+
+        if test_image is not None:
+            self._open_screenshot_dialog(test_image, auto_ip_refine=auto_ip_refine)
+            return
+
+        if hide_window and self.isVisible() and not self.isMinimized():
+            self._screenshot_hidden_main = True
+            self.hide()
+            QTimer.singleShot(180, lambda: self._begin_screen_capture(injected_pixmap=injected_pixmap))
+        else:
+            self._screenshot_hidden_main = False
+            self._begin_screen_capture(injected_pixmap=injected_pixmap)
+
+    def _begin_screen_capture(self, *, injected_pixmap: QPixmap | None = None) -> None:
+        if self._capture_session is not None:
+            return
+        session = ScreenCaptureSession(self)
+        session.captured.connect(self._on_screenshot_captured)
+        session.cancelled.connect(self._on_screenshot_cancelled)
+        self._capture_session = session
+        ok = session.start(injected_pixmap=injected_pixmap)
+        if not ok:
+            self._capture_session = None
+            self._restore_after_screenshot_hide()
+            self.statusBar().showMessage('未能捕获屏幕画面，请检查桌面权限后重试。')
+
+    def _restore_after_screenshot_hide(self) -> None:
+        if self._screenshot_hidden_main:
+            self._screenshot_hidden_main = False
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
+    def _on_screenshot_cancelled(self) -> None:
+        self._capture_session = None
+        self._restore_after_screenshot_hide()
+        self.statusBar().showMessage('已取消截图识鸟')
+
+    def _on_screenshot_captured(self, crop_image: Image.Image) -> None:
+        self._capture_session = None
+        self._restore_after_screenshot_hide()
+        self._open_screenshot_dialog(crop_image)
+
+    def _open_screenshot_dialog(
+        self,
+        crop_image: Image.Image,
+        *,
+        auto_ip_refine: bool | None = None,
+    ) -> ScreenshotIdentifyDialog:
+        if self._screenshot_dialog is not None:
+            try:
+                self._screenshot_dialog.close()
+            except Exception:
+                pass
+            self._screenshot_dialog = None
+
+        default_loc, default_auto_ip = self._resolve_screenshot_default_location()
+        use_auto_ip = default_auto_ip if auto_ip_refine is None else bool(auto_ip_refine)
+        # Keep dialog un-owned (top-level) when BirdCull is minimized/background so Windows displays it cleanly.
+        dlg_parent = None if (self.isMinimized() or not self.isVisible()) else self
+        dlg = ScreenshotIdentifyDialog(
+            dlg_parent,
+            crop_image,
+            owner=self,
+            initial_location=default_loc,
+            initial_datetime=datetime.now().replace(microsecond=0),
+            auto_ip_refine=use_auto_ip,
+        )
+        dlg.resnip_requested.connect(lambda: self._resnip_from_dialog(dlg))
+        dlg.reidentify_requested.connect(lambda: self._run_screenshot_identify(dlg))
+        dlg.finished.connect(lambda _code, d=dlg: self._on_screenshot_dialog_closed(d))
+        self._screenshot_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        self._run_screenshot_identify(dlg)
+        return dlg
+
+    def _resnip_from_dialog(self, dlg: ScreenshotIdentifyDialog) -> None:
+        try:
+            dlg.close()
+        except Exception:
+            pass
+        self.start_screenshot_identify(hide_window=True)
+
+    def _on_screenshot_dialog_closed(self, dlg: ScreenshotIdentifyDialog) -> None:
+        if self._screenshot_dialog is dlg:
+            self._screenshot_dialog = None
+
+    def _run_screenshot_identify(self, dialog: ScreenshotIdentifyDialog) -> None:
+        if self.busy or self.analyzing:
+            dialog.set_error('主窗口正在执行其他任务，请等待完成后点击「重新识别」。')
+            return
+
+        self._screenshot_job_token += 1
+        token = self._screenshot_job_token
+        crop_copy = dialog.current_image().copy()
+        loc = dialog.current_location()
+        obs_date = dialog.current_datetime().date()
+
+        expected_full_sig = self._engine_signature()
+        expected_det_sig = self._engine_detector_signature()
+        if self.engine is not None and self._engine_sig is not None and self._engine_sig != expected_full_sig:
+            self._release_engine()
+        if self.engine is not None:
+            self._sync_engine_options()
+
+        dialog.set_identifying(True, '正在准备 AI 模型识别截图…')
+
+        def work(progress):
+            self.configure_model_cache()
+            from ..birdid import BirdAnalysisEngine
+
+            cancel_check = lambda: self.cancelled
+            need_init = self.engine is None
+            need_upgrade_cls = (
+                (not need_init)
+                and (not getattr(self.engine, 'classifier_loaded', True))
+                and hasattr(self.engine, 'ensure_classifier_loaded')
+            )
+            init_weight = 250 if (need_init or need_upgrade_cls) else 0
+            span = 1000 - init_weight
+
+            def _init_progress(cur: int, tot: int, msg: str) -> None:
+                frac = float(cur) / float(max(1, tot))
+                val = int(round(10 + frac * max(1, init_weight - 10)))
+                progress.emit(min(init_weight, max(5, val)), 1000, msg)
+
+            try:
+                if need_init:
+                    progress.emit(5, 1000, '首次加载检测与鸟种识别模型（加载后将常驻复用）…')
+                    detector = self.detector
+                    if detector in ('yolo11n.pt', 'yolo11s-seg.pt', 'yolo11m-seg.pt', 'yolo11l-seg.pt'):
+                        detector = str(self.library.cache / detector)
+                    engine_kwargs = dict(
+                        detector=detector,
+                        classifier=self.classifier,
+                        min_area=self.min_bird_area,
+                        cache=self.library.cache / 'bioclip',
+                        detect_non_bird=False,
+                        use_regional_prior=self.use_regional_prior,
+                        multi_bird_policy=self.multi_bird_policy,
+                        focus_mode=self.focus_mode,
+                        api_config=self.api_config,
+                        progress=_init_progress,
+                    )
+                    self.engine = BirdAnalysisEngine(
+                        **_supported_kwargs(BirdAnalysisEngine, **engine_kwargs, is_cancelled=cancel_check)
+                    )
+                    self._engine_sig = expected_full_sig
+                    self._engine_det_sig = expected_det_sig
+                elif need_upgrade_cls:
+                    progress.emit(5, 1000, '复用检测模型，按需补加载鸟种分类模型…')
+                    load = self.engine.ensure_classifier_loaded
+                    load(**_supported_kwargs(load, progress=_init_progress, is_cancelled=cancel_check))
+                    self._sync_engine_options()
+                else:
+                    self._sync_engine_options()
+
+                def _sub_progress(frac: float, stage: str) -> None:
+                    val = int(round(init_weight + frac * span))
+                    progress.emit(min(1000, max(0, val)), 1000, f'截图识鸟 · {stage}')
+
+                ident_fn = getattr(self.engine, 'identify_image', None)
+                if callable(ident_fn):
+                    birds = ident_fn(
+                        crop_copy,
+                        **_supported_kwargs(
+                            ident_fn,
+                            location=loc,
+                            obs_date=obs_date,
+                            sub_progress=_sub_progress,
+                            is_cancelled=cancel_check,
+                        ),
+                    )
+                else:
+                    # Fallback for custom/mock engines implementing only classify()
+                    cands = self.engine.classify(crop_copy, location=loc)
+                    has_loc = bool(self.use_regional_prior and location_to_species_realm(loc))
+                    birds = [
+                        {
+                            'box': [0.0, 0.0, float(crop_copy.width), float(crop_copy.height)],
+                            'confidence': 1.0,
+                            'category': 'bird',
+                            'category_label': '框选区域',
+                            'whole_crop_fallback': True,
+                            'candidates': cands,
+                            'species': _decide_species_label(cands, has_location=has_loc),
+                        }
+                    ]
+                dev_label = str(getattr(self.engine, 'device', '') or '')
+                return birds, dev_label, ''
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                return [], '', f'{type(exc).__name__}: {exc}'
+            finally:
+                crop_copy.close()
+
+        def done(res) -> None:
+            birds, dev_label, err_msg = res
+            if token != self._screenshot_job_token or not dialog._is_alive():
+                return
+            if err_msg:
+                dialog.set_error(err_msg)
+                self.statusBar().showMessage(f'截图识鸟失败：{err_msg}')
+            else:
+                dialog.set_results(birds, device_label=dev_label)
+                top_sp = birds[0].get('species', '') if birds else '未检出'
+                self.statusBar().showMessage(f'截图识鸟完成：{top_sp}')
+
+        job = self.run_job(work, done, analyzing=True)
+        job.signals.progress.connect(
+            lambda _n, _t, msg, d=dialog, tok=token: d.set_progress(msg)
+            if (tok == self._screenshot_job_token and d._is_alive())
+            else None
+        )
+        job.signals.cancelled.connect(
+            lambda d=dialog, tok=token: d.set_error('识别已取消')
+            if (tok == self._screenshot_job_token and d._is_alive())
+            else None
+        )
+
+    def save_screenshot_to_library(
+        self,
+        image: Image.Image,
+        location: dict[str, Any],
+        timestamp: float,
+        birds: list[dict[str, Any]],
+        *,
+        existing_photo: Photo | None = None,
+    ) -> Photo:
+        """Save a screenshot crop with its chosen shooting location, date/time, and species to BirdCull's library."""
+        norm_loc = dict(normalize_location(location))
+        ts = float(timestamp)
+        dt = datetime.fromtimestamp(ts)
+        bird_n = sum(1 for b in (birds or []) if isinstance(b, dict) and b.get('category', 'bird') == 'bird')
+        status_text = f'截图识鸟 · 检出 {bird_n} 只鸟' if bird_n > 0 else '截图识鸟 · 待确认'
+        grp_id = f'screenshot-{dt:%Y%m%d}'
+
+        if existing_photo is not None and existing_photo.signature in self._photo_by_sig:
+            target = self._photo_by_sig[existing_photo.signature]
+            sx = target.preview_width / float(max(1, target.width)) if target.preview_width else 1.0
+            sy = target.preview_height / float(max(1, target.height)) if target.preview_height else 1.0
+            scaled_birds: list[dict[str, Any]] = []
+            for b in birds or []:
+                if not isinstance(b, dict):
+                    continue
+                entry = dict(b)
+                box = entry.get('box')
+                if isinstance(box, (list, tuple)) and len(box) == 4:
+                    entry['box'] = [
+                        round(float(box[0]) * sx, 1),
+                        round(float(box[1]) * sy, 1),
+                        round(float(box[2]) * sx, 1),
+                        round(float(box[3]) * sy, 1),
+                    ]
+                scaled_birds.append(entry)
+            target.timestamp = ts
+            target.location = norm_loc
+            target.birds = scaled_birds
+            target.ai_status = status_text
+            target.group = grp_id
+            self.library.save([target])
+            self.refresh_groups()
+            self.statusBar().showMessage(
+                f'已更新照片库截图记录：{Path(target.path).name}（{format_location(norm_loc)} · {dt:%Y-%m-%d %H:%M}）'
+            )
+            return target
+
+        shots_dir = self.library.cache / 'screenshots'
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        stem = f'screenshot_{dt:%Y%m%d_%H%M%S}'
+        dest_path = shots_dir / f'{stem}.png'
+        if dest_path.exists():
+            dest_path = shots_dir / f'{stem}_{uuid.uuid4().hex[:6]}.png'
+
+        rgb = image.convert('RGB')
+        try:
+            orig_w, orig_h = rgb.size
+            rgb.save(dest_path, format='PNG')
+            try:
+                os.utime(dest_path, (ts, ts))
+            except OSError:
+                pass
+            # Compute signature AFTER os.utime so Library.load_existing() always matches on restart!
+            sig = signature(dest_path)
+
+            preview_img = rgb.copy()
+            try:
+                preview_img.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
+                pw, ph = preview_img.size
+                preview_path = self.library.cache / f'{sig}.jpg'
+                preview_img.save(preview_path, quality=92)
+                thumb_path = self.library._ensure_thumb(preview_img, sig)
+                feat = scene_feature(preview_img)
+            finally:
+                preview_img.close()
+        finally:
+            rgb.close()
+
+        sx = pw / float(max(1, orig_w))
+        sy = ph / float(max(1, orig_h))
+        scaled_birds = []
+        for b in birds or []:
+            if not isinstance(b, dict):
+                continue
+            entry = dict(b)
+            box = entry.get('box')
+            if isinstance(box, (list, tuple)) and len(box) == 4:
+                entry['box'] = [
+                    round(float(box[0]) * sx, 1),
+                    round(float(box[1]) * sy, 1),
+                    round(float(box[2]) * sx, 1),
+                    round(float(box[3]) * sy, 1),
+                ]
+            scaled_birds.append(entry)
+
+        photo = Photo(
+            path=str(dest_path.resolve()),
+            signature=sig,
+            preview=str(preview_path),
+            thumb=thumb_path,
+            timestamp=ts,
+            time_source='截图识鸟',
+            camera='屏幕截图',
+            width=int(orig_w),
+            height=int(orig_h),
+            preview_width=int(pw),
+            preview_height=int(ph),
+            feature=feat,
+            sharpness=0.0,
+            exposure=0.0,
+            score=0.0,
+            group=grp_id,
+            mark='',
+            birds=scaled_birds,
+            ai_status=status_text,
+            score_source='全局截图识别（未测原图焦点）',
+            location=norm_loc,
+            decode_source='屏幕截图 PNG',
+            focus_status='截图识鸟',
+        )
+        self.photos.append(photo)
+        self._rebuild_photo_index()
+        self.library.save([photo])
+        self.refresh_groups()
+        self.statusBar().showMessage(
+            f'已保存截图到照片库：{dest_path.name}（{format_location(norm_loc)} · {dt:%Y-%m-%d %H:%M}）'
+        )
+        return photo
+
     def recycle(self, all_rejected: bool = False) -> None:
         if self.busy or self.analyzing:
             return
@@ -3849,6 +4383,26 @@ class Window(QMainWindow):
             t = getattr(self, attr, None)
             if t is not None and t.isActive():
                 t.stop()
+        hk = getattr(self, '_hotkey_manager', None)
+        if hk is not None:
+            hk.stop()
+        cap = getattr(self, '_capture_session', None)
+        if cap is not None:
+            cap.close_overlays()
+            self._capture_session = None
+        dlg = getattr(self, '_screenshot_dialog', None)
+        if dlg is not None:
+            try:
+                dlg.close()
+            except Exception:
+                pass
+            self._screenshot_dialog = None
+        tray = getattr(self, '_tray_icon', None)
+        if tray is not None:
+            try:
+                tray.hide()
+            except Exception:
+                pass
         watchdog = getattr(self, '_hang_watchdog', None)
         if watchdog is not None:
             watchdog.stop()

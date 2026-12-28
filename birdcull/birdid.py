@@ -1009,7 +1009,9 @@ class BirdAnalysisEngine:
         legacy = getattr(self, 'use_camera_af', None)
         return normalize_focus_mode(None, legacy_use_camera_af=legacy)
 
-    def _resolve_ebird_species(self, location: dict[str, Any] | None) -> set[str] | None:
+    def _resolve_ebird_species(self, location: dict[str, Any] | None, obs_date=None) -> set[str] | None:
+        from datetime import date as _date, datetime as _datetime
+
         if not getattr(self, 'use_regional_prior', True):
             return None
         api_cfg = getattr(self, 'api_config', None) or {}
@@ -1018,7 +1020,21 @@ class BirdAnalysisEngine:
             return None
         lat = location.get('lat')
         lon = location.get('lon')
-        key = f'{round(float(lat), 2) if isinstance(lat, (int, float)) else ""}|{round(float(lon), 2) if isinstance(lon, (int, float)) else ""}|{location.get("country_code", "")}|{location.get("region", "")}'
+        parsed_date: _date | None = None
+        if isinstance(obs_date, _datetime):
+            parsed_date = obs_date.date()
+        elif isinstance(obs_date, _date):
+            parsed_date = obs_date
+        date_tag = (
+            parsed_date.isoformat()
+            if (parsed_date is not None and (_date.today() - parsed_date).days > 30)
+            else ''
+        )
+        key = (
+            f'{round(float(lat), 2) if isinstance(lat, (int, float)) else ""}|'
+            f'{round(float(lon), 2) if isinstance(lon, (int, float)) else ""}|'
+            f'{location.get("country_code", "")}|{location.get("region", "")}|{date_tag}'
+        )
         mem = getattr(self, '_ebird_mem_cache', None)
         if mem is None:
             mem = {}
@@ -1028,6 +1044,7 @@ class BirdAnalysisEngine:
                 token,
                 location,
                 cache_dir=getattr(self, 'cache_root', None),
+                obs_date=parsed_date,
             )
         return mem[key]
 
@@ -1112,11 +1129,12 @@ class BirdAnalysisEngine:
         self,
         crop: Image.Image,
         location: dict[str, Any] | None = None,
+        obs_date=None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]] | None]:
         """Classify a bird crop and also return compact location-independent visual scores for future reranking."""
         if not getattr(self, 'classifier_loaded', True) and hasattr(self, 'ensure_classifier_loaded'):
             self.ensure_classifier_loaded()
-        local_species = self._resolve_ebird_species(location)
+        local_species = self._resolve_ebird_species(location, obs_date=obs_date)
         if getattr(self, 'bioclip', None) is not None:
             realm = location_to_species_realm(location)
             if hasattr(self.bioclip, 'classify_with_cache'):
@@ -1187,9 +1205,114 @@ class BirdAnalysisEngine:
         )
         return cands, None, raw
 
-    def classify(self, crop: Image.Image, location: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        cands, _, _ = self.classify_with_cache(crop, location=location)
+    def classify(
+        self,
+        crop: Image.Image,
+        location: dict[str, Any] | None = None,
+        obs_date=None,
+    ) -> list[dict[str, Any]]:
+        cands, _, _ = self.classify_with_cache(crop, location=location, obs_date=obs_date)
         return cands
+
+    def identify_image(
+        self,
+        image: Image.Image,
+        location: dict[str, Any] | None = None,
+        obs_date=None,
+        sub_progress: Callable[[float, str], None] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Detect and classify bird species directly from an in-memory PIL image (e.g. screen snip).
+
+        Falls back to classifying the entire snipped region when the user tightly crops a single
+        bird and YOLO returns zero bounding boxes. Populates ``raw_logits_cache`` / ``raw_candidates``
+        so subsequent shooting location or date changes re-rank instantaneously without re-running AI.
+        """
+        def _check_cancel() -> None:
+            if is_cancelled is not None and is_cancelled():
+                raise InterruptedError('任务已取消')
+
+        def _tick(frac: float, stage: str) -> None:
+            _check_cancel()
+            if sub_progress is not None:
+                sub_progress(max(0.0, min(1.0, frac)), stage)
+
+        _check_cancel()
+        if not getattr(self, 'classifier_loaded', True) and hasattr(self, 'ensure_classifier_loaded'):
+            _tick(0.05, '加载鸟种识别模型…')
+            self.ensure_classifier_loaded(is_cancelled=is_cancelled)
+
+        owns_rgb = image.mode != 'RGB'
+        rgb = image.convert('RGB') if owns_rgb else image
+        try:
+            _tick(0.15, '检测截图中的鸟类主体…')
+            bird_classes = getattr(self, 'bird_classes', None)
+            if bird_classes is not None:
+                raw_boxes = self.predict_boxes(rgb, classes=bird_classes, conf=0.25)
+            else:
+                raw_boxes = self.predict_boxes(rgb)
+            boxes = [b for b in raw_boxes if isinstance(b, dict) and b.get('category', 'bird') == 'bird']
+            _check_cancel()
+
+            if not boxes:
+                boxes = [
+                    {
+                        'box': [0.0, 0.0, float(rgb.width), float(rgb.height)],
+                        'confidence': 1.0,
+                        'category': 'bird',
+                        'category_label': '框选区域',
+                        'whole_crop_fallback': True,
+                    }
+                ]
+
+            norm_loc = normalize_location(location)
+            realm = location_to_species_realm(norm_loc)
+            ebird_species = self._resolve_ebird_species(norm_loc, obs_date=obs_date)
+            has_location = bool(
+                getattr(self, 'use_regional_prior', True) and (realm or bool(ebird_species))
+            )
+            custom_classify_override = (
+                type(self).classify is not BirdAnalysisEngine.classify
+                or (hasattr(self, '__dict__') and 'classify' in self.__dict__)
+            )
+
+            total = max(1, len(boxes))
+            for idx, subj in enumerate(boxes):
+                _check_cancel()
+                _tick(0.30 + 0.65 * (idx / total), f'辨识鸟种 {idx + 1}/{total}…')
+                a, b, c, d = subj['box']
+                bounds = (
+                    max(0, int(a)),
+                    max(0, int(b)),
+                    min(rgb.width, math.ceil(c)),
+                    min(rgb.height, math.ceil(d)),
+                )
+                pad_ratio = 0.03 if subj.get('whole_crop_fallback') else 0.18
+                cls_crop = _prepare_classifier_crop(rgb, bounds, pad_ratio=pad_ratio)
+                try:
+                    if custom_classify_override:
+                        candidates = self.classify(cls_crop, location=norm_loc)
+                        raw_logits_cache, raw_sup = None, None
+                    else:
+                        candidates, raw_logits_cache, raw_sup = self.classify_with_cache(
+                            cls_crop, location=norm_loc, obs_date=obs_date
+                        )
+                finally:
+                    cls_crop.close()
+                subj['candidates'] = candidates
+                subj['species'] = _decide_species_label(candidates, has_location=has_location)
+                subj.pop('manual_species', None)
+                if raw_logits_cache is not None:
+                    subj['raw_logits_cache'] = raw_logits_cache
+                if raw_sup is not None:
+                    subj['raw_candidates'] = raw_sup
+
+            _tick(1.0, '识别完成')
+            return boxes
+        finally:
+            if owns_rgb:
+                rgb.close()
+
 
     def analyze(
         self,

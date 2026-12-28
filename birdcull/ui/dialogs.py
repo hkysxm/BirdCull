@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from ..bioclip import apply_local_first_ordering, rerank_zeroshot_from_cache
 from ..birdid import DEFAULT_FOCUS_MODE, FOCUS_MODES, normalize_focus_mode
+from ..hotkey import DEFAULT_SCREENSHOT_HOTKEY, HOTKEY_PRESETS, parse_hotkey
 from ..location import (
     LOCATION_DISPLAY_LIST,
     detect_location_by_ip,
@@ -760,6 +761,48 @@ class Settings(QDialog):
         lg_layout.addWidget(self.use_regional_prior)
         loc_layout.addWidget(loc_group)
 
+        hotkey_group = QGroupBox('全局截图识鸟快捷键（默认照片地址为本地，可在弹窗内修改地点与拍摄日期时间）')
+        hk_layout = QVBoxLayout(hotkey_group)
+        hk_layout.setSpacing(6)
+
+        self.screenshot_hotkey_enabled = QCheckBox(
+            '启用系统全局截图识鸟快捷键（Windows 下任意窗口按下即可框选识鸟）'
+        )
+        self.screenshot_hotkey_enabled.setChecked(bool(getattr(parent, 'screenshot_hotkey_enabled', True)))
+        hk_layout.addWidget(self.screenshot_hotkey_enabled)
+
+        hk_row = QHBoxLayout()
+        hk_row.setSpacing(8)
+        hk_row.addWidget(QLabel('触发快捷键'))
+        self.screenshot_hotkey = QComboBox()
+        self.screenshot_hotkey.setEditable(True)
+        cur_hk = str(getattr(parent, 'screenshot_hotkey', DEFAULT_SCREENSHOT_HOTKEY) or DEFAULT_SCREENSHOT_HOTKEY).strip()
+        preset_values: list[str] = []
+        for _label, val in HOTKEY_PRESETS:
+            if val not in preset_values:
+                preset_values.append(val)
+                self.screenshot_hotkey.addItem(val, val)
+        if cur_hk and cur_hk not in preset_values:
+            self.screenshot_hotkey.insertItem(0, cur_hk, cur_hk)
+        self.screenshot_hotkey.setCurrentText(cur_hk or DEFAULT_SCREENSHOT_HOTKEY)
+        hk_row.addWidget(self.screenshot_hotkey, 1)
+        hk_layout.addLayout(hk_row)
+
+        hk_mgr = getattr(parent, '_hotkey_manager', None)
+        status_text = (
+            hk_mgr.status_summary()
+            if hk_mgr is not None and hasattr(hk_mgr, 'status_summary')
+            else f'默认组合键：{DEFAULT_SCREENSHOT_HOTKEY}（极低冲突；也可直接输入如 Ctrl+Alt+F9）'
+        )
+        self.hotkey_status_label = QLabel(
+            f'{status_text}\n'
+            '提示：默认 Ctrl+Alt+Shift+B 避开了系统/微信/浏览器/修图软件常用快捷键，可随时在此下拉或手动输入替换。'
+        )
+        self.hotkey_status_label.setWordWrap(True)
+        self.hotkey_status_label.setObjectName('muted')
+        hk_layout.addWidget(self.hotkey_status_label)
+        loc_layout.addWidget(hotkey_group)
+
         loc_note = QLabel(
             '• 离线地址库已统一规范至全球国家 + 完整省级/州级（含中国全部 34 个省级行政区及海外主要省/州），支持中英文与拼音联想。\n'
             '• 如需精确定位到县、市、区、湿地或保护区，点击「在线搜索」即可免费联网查询全世界任意地名并自动写入坐标。\n'
@@ -985,12 +1028,27 @@ class Settings(QDialog):
     def location_payload(self) -> dict:
         return self.location_search.location_payload()
 
+    def screenshot_hotkey_text(self) -> str:
+        raw = self.screenshot_hotkey.currentText().strip()
+        if not raw:
+            return DEFAULT_SCREENSHOT_HOTKEY
+        canonical, _, _ = parse_hotkey(raw)
+        return canonical
+
     def accept(self) -> None:
         try:
             model_spec(self.classifier.text())
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, '设置无效', str(exc))
             return
+        raw_hk = self.screenshot_hotkey.currentText().strip()
+        if self.screenshot_hotkey_enabled.isChecked() or raw_hk:
+            try:
+                canonical, _, _ = parse_hotkey(raw_hk)
+                self.screenshot_hotkey.setCurrentText(canonical)
+            except ValueError as exc:
+                QMessageBox.warning(self, '全局快捷键无效', str(exc))
+                return
         super().accept()
 
 

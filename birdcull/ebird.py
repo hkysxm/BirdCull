@@ -45,12 +45,18 @@ def fetch_ebird_local_species(
     back_days: int = 30,
     timeout: float = 10.0,
     fetcher=None,
+    obs_date=None,
 ) -> set[str] | None:
-    """Return a set of lowercase scientific names recently observed in eBird for ``location``.
+    """Return a set of lowercase scientific names observed in eBird for ``location`` (and optional ``obs_date``).
 
+    When ``obs_date`` is a historic date (> 30 days ago) and a region code is available,
+    queries eBird's historic observations endpoint for that date; otherwise uses recent 30-day
+    observations around the shooting coordinates or region.
     Returns ``None`` cleanly when ``api_key`` is empty, location is unspecified, or
     the network request fails (caller automatically falls back to offline IOC v15.2 ranges).
     """
+    from datetime import date as _date, datetime as _datetime
+
     token = (api_key or '').strip()
     if not token or not isinstance(location, dict):
         return None
@@ -59,7 +65,26 @@ def fetch_ebird_local_species(
     lon = location.get('lon')
     region_code = location_to_ebird_region(location)
 
-    if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+    parsed_date: _date | None = None
+    if isinstance(obs_date, _datetime):
+        parsed_date = obs_date.date()
+    elif isinstance(obs_date, _date):
+        parsed_date = obs_date
+
+    use_historic = (
+        parsed_date is not None
+        and bool(region_code)
+        and (_date.today() - parsed_date).days > 30
+    )
+
+    if use_historic and parsed_date is not None:
+        cache_key = f'hist_{region_code}_{parsed_date.year:04d}_{parsed_date.month:02d}_{parsed_date.day:02d}'
+        params = urllib.parse.urlencode({'cat': 'species', 'rank': 'mrec'})
+        url = (
+            f'{EBIRD_BASE_URL}/data/obs/{urllib.parse.quote(region_code)}/historic/'
+            f'{parsed_date.year}/{parsed_date.month}/{parsed_date.day}?{params}'
+        )
+    elif isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
         lat_r = round(float(lat), 2)
         lon_r = round(float(lon), 2)
         cache_key = f'geo_{lat_r:.2f}_{lon_r:.2f}_r{int(radius_km)}_b{int(back_days)}'
