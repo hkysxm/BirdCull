@@ -72,7 +72,7 @@ from ..birdid import (
     rerank_photo_for_location,
 )
 from ..cache import configured_cache, relocate_cache, save_cache_location
-from ..catalog import Library, trash_photos
+from ..catalog import Library, export_picked_photos, is_removable_path, trash_photos
 from ..ebird import fetch_ebird_local_species
 from ..exposure import MAX_EV, MIN_EV, apply_exposure_ev, clamp_ev
 from ..focus import aggregate_subject_scores, assess_subject_focus
@@ -384,6 +384,7 @@ class Window(QMainWindow):
         self._screenshot_fallback_shortcut: QShortcut | None = None
         self._tray_icon: QSystemTrayIcon | None = None
         self._tray_snip_action: QAction | None = None
+        self._last_export_dir: str = ''
         self.load_preferences()
         self.engine = None
         self._engine_sig: tuple | None = None
@@ -505,6 +506,10 @@ class Window(QMainWindow):
         self.act_screenshot_id.triggered.connect(lambda: self.start_screenshot_identify(hide_window=True))
         ai_menu.addAction(self.act_screenshot_id)
 
+        self.act_preload_model = QAction('⚡ 预加载 AI 模型到显存 / 内存（加速首次识别）', self)
+        self.act_preload_model.triggered.connect(self.preload_model)
+        ai_menu.addAction(self.act_preload_model)
+
         ai_menu.addSeparator()
         act_quick_focus = QAction('普通照片前景主体测焦（无需 AI 模型）', self)
         act_quick_focus.triggered.connect(lambda: self.quick_focus_selected(use_camera_af=False))
@@ -604,6 +609,11 @@ class Window(QMainWindow):
         self.merge_button = self.button('合并所选', self.merge, grp_row)
         self.split_button = self.button('独立分组', self.split_selected, grp_row)
         left_layout.addLayout(grp_row)
+        self.export_picked_button = self.button('导出已保留原片…', self.export_picked, left_layout, 'primary')
+        self.export_picked_button.setToolTip(
+            '将已标记「✓ 保留 (P)」的原片安全复制到本地硬盘目录（SD 卡全程只读，绝不改动或删除卡内原件，支持断点跳过已导出文件）'
+        )
+        self.export_picked_button.setEnabled(False)
         self.main_splitter.addWidget(self.left_pane)
 
         # Center workspace: Fullscreen HUD + Toolbar + Viewer + Controls/Exposure + Filmstrip
@@ -1336,6 +1346,7 @@ class Window(QMainWindow):
             self.regroup_button,
             self.merge_button,
             self.split_button,
+            self.export_picked_button,
             self.recycle_button,
             self.recycle_all_button,
             self.roi_button,
@@ -1444,6 +1455,7 @@ class Window(QMainWindow):
                 norm_local = normalize_location(cached_local)
                 if norm_local.get('region', '未指定') != '未指定' or norm_local.get('place'):
                     self._cached_local_location = norm_local
+            self._last_export_dir = str(config.get('last_export_dir', '') or '').strip()
         except (OSError, ValueError, TypeError):
             pass
 
@@ -1472,6 +1484,7 @@ class Window(QMainWindow):
             'screenshot_hotkey': self.screenshot_hotkey,
             'screenshot_hotkey_enabled': self.screenshot_hotkey_enabled,
             'cached_local_location': self._cached_local_location,
+            'last_export_dir': self._last_export_dir,
             'model_selection_version': 2,
             'imported_models': self.imported_models,
         }
@@ -1641,6 +1654,12 @@ class Window(QMainWindow):
         act_loc_day.setEnabled(not locked and day_count > 0)
         act_loc_day.triggered.connect(lambda: self.open_set_location_dialog('same_day', anchor_photo=photo))
         menu.addAction(act_loc_day)
+
+        pick_count = sum(1 for p in self.photos if p.mark == 'pick')
+        act_export_picked = QAction(f'💾 导出已保留原片到本地目录… ({pick_count} 张)', menu)
+        act_export_picked.setEnabled(not locked and pick_count > 0)
+        act_export_picked.triggered.connect(lambda: self.export_picked())
+        menu.addAction(act_export_picked)
 
         menu.addSeparator()
         act_pick = QAction('✓ 标记为保留 (P)', menu)
@@ -2061,6 +2080,10 @@ class Window(QMainWindow):
             self.refresh_groups()
             if cancelled_mid_import:
                 self.statusBar().showMessage(f'已停止导入（已保留已导入的 {len(added)} 张，失败 {len(errors)} 张）')
+            elif added and any(is_removable_path(p.path) for p in added):
+                self.statusBar().showMessage(
+                    f'已从可移动磁盘 / SD 卡只读导入 {len(added)} 张（已开启防永久删保护，选片后请点「导出已保留原片」拷到本地盘）'
+                )
             else:
                 self.statusBar().showMessage(f'已导入 {len(added)} 张（原件未复制），失败 {len(errors)} 张')
             if save_error is not None:
@@ -2661,6 +2684,7 @@ class Window(QMainWindow):
                 self._update_fullscreen_hud()
 
     def _update_trash_buttons(self) -> None:
+        locked = self.busy or self.analyzing
         in_reject = self.mode == '@reject'
         self.recycle_button.setVisible(in_reject)
         self.recycle_all_button.setVisible(in_reject)
@@ -2668,9 +2692,15 @@ class Window(QMainWindow):
             sel_count = sum(1 for p in self.selected_photos() if p.mark == 'reject')
             total_rej = sum(1 for p in self.photos if p.mark == 'reject')
             self.recycle_button.setText(f'移入回收站（所选 {sel_count} 张）')
-            self.recycle_button.setEnabled(sel_count > 0 and not (self.busy or self.analyzing))
+            self.recycle_button.setEnabled(sel_count > 0 and not locked)
             self.recycle_all_button.setText(f'一键全部移入回收站（共 {total_rej} 张）')
-            self.recycle_all_button.setEnabled(total_rej > 0 and not (self.busy or self.analyzing))
+            self.recycle_all_button.setEnabled(total_rej > 0 and not locked)
+        if hasattr(self, 'export_picked_button'):
+            pick_count = sum(1 for p in self.photos if p.mark == 'pick')
+            self.export_picked_button.setText(
+                f'导出已保留原片（{pick_count} 张）…' if pick_count > 0 else '导出已保留原片…'
+            )
+            self.export_picked_button.setEnabled(pick_count > 0 and not locked)
 
     def load_visible_icons(self) -> None:
         first = max(0, self.film.horizontalScrollBar().value() // 184 - 2)
@@ -3451,6 +3481,7 @@ class Window(QMainWindow):
                     item.setText(self._film_item_text(p))
             if self.auto_advance.isChecked() and len(selected) == 1 and self.film.count() > 0:
                 self.film.setCurrentRow(min(row + 1, self.film.count() - 1))
+        self._update_trash_buttons()
         if self.is_fullscreen:
             self._update_fullscreen_hud()
 
@@ -3744,7 +3775,18 @@ class Window(QMainWindow):
                     self._engine_sig = expected_full_sig
                     self._engine_det_sig = expected_det_sig
                     ready_verb = '开始极速测焦…' if focus_only else '开始逐张识别…'
-                    progress.emit(init_weight, 1000, f'模型已加载并常驻 ({self.engine.device})，{ready_verb}')
+                    mode_tag = {
+                        'vision_fast': ' · 视觉极速直载',
+                        'full_fast': ' · 直载模式',
+                        'onnx_opt_cache': ' · ONNX图缓存',
+                    }.get(str(getattr(self.engine, 'classifier_load_mode', '') or ''), '')
+                    sec_val = getattr(self.engine, 'load_seconds', None)
+                    sec_tag = f' · {sec_val:.1f}s' if isinstance(sec_val, (int, float)) and sec_val > 0 else ''
+                    progress.emit(
+                        init_weight,
+                        1000,
+                        f'模型已加载并常驻 ({self.engine.device}{sec_tag}{mode_tag})，{ready_verb}',
+                    )
                 elif need_upgrade_cls:
                     progress.emit(5, 1000, '复用已常驻检测模型，按需补加载鸟种分类模型…')
                     load = self.engine.ensure_classifier_loaded
@@ -4329,6 +4371,138 @@ class Window(QMainWindow):
         )
         return photo
 
+    def preload_model(self, _checked: bool = False) -> None:
+        """Warm up and keep the configured AI detection + species models resident in VRAM/RAM."""
+        if self.busy or self.analyzing:
+            return
+        expected_full_sig = self._engine_signature()
+        expected_det_sig = self._engine_detector_signature()
+        if (
+            self.engine is not None
+            and self._engine_sig == expected_full_sig
+            and getattr(self.engine, 'classifier_loaded', True)
+        ):
+            self.statusBar().showMessage(f'AI 模型已常驻就绪 ({getattr(self.engine, "device", "已加载")})，无需重复加载')
+            return
+
+        if self.engine is not None and self._engine_sig != expected_full_sig:
+            self._release_engine()
+
+        def work(progress):
+            self.configure_model_cache()
+            from ..birdid import BirdAnalysisEngine
+
+            cancel_check = lambda: self.cancelled
+
+            def _init_progress(cur: int, tot: int, msg: str) -> None:
+                frac = float(cur) / float(max(1, tot))
+                progress.emit(min(990, max(5, int(round(frac * 990)))), 1000, msg)
+
+            if self.engine is None:
+                progress.emit(5, 1000, '正在预加载检测与鸟种识别模型（离线优先直载）…')
+                detector = self.detector
+                if detector in ('yolo11n.pt', 'yolo11s-seg.pt', 'yolo11m-seg.pt', 'yolo11l-seg.pt'):
+                    detector = str(self.library.cache / detector)
+                engine_kwargs = dict(
+                    detector=detector,
+                    classifier=self.classifier,
+                    min_area=self.min_bird_area,
+                    cache=self.library.cache / 'bioclip',
+                    detect_non_bird=self.detect_non_bird,
+                    use_regional_prior=self.use_regional_prior,
+                    multi_bird_policy=self.multi_bird_policy,
+                    focus_mode=self.focus_mode,
+                    api_config=self.api_config,
+                    progress=_init_progress,
+                )
+                self.engine = BirdAnalysisEngine(
+                    **_supported_kwargs(BirdAnalysisEngine, **engine_kwargs, is_cancelled=cancel_check)
+                )
+                self._engine_sig = expected_full_sig
+                self._engine_det_sig = expected_det_sig
+            elif not getattr(self.engine, 'classifier_loaded', True) and hasattr(self.engine, 'ensure_classifier_loaded'):
+                progress.emit(5, 1000, '正在补加载鸟种识别模型…')
+                load = self.engine.ensure_classifier_loaded
+                load(**_supported_kwargs(load, progress=_init_progress, is_cancelled=cancel_check))
+                self._sync_engine_options()
+            progress.emit(1000, 1000, '模型预加载完成')
+            return (
+                str(getattr(self.engine, 'device', '') or ''),
+                getattr(self.engine, 'load_seconds', None),
+                str(getattr(self.engine, 'classifier_load_mode', '') or ''),
+            )
+
+        def done(res) -> None:
+            dev, secs, mode = res
+            mode_tag = {
+                'vision_fast': ' · 视觉极速直载',
+                'full_fast': ' · 直载模式',
+                'onnx_opt_cache': ' · ONNX图缓存',
+            }.get(mode, '')
+            sec_tag = f' · {secs:.1f}s' if isinstance(secs, (int, float)) and secs > 0 else ''
+            self.statusBar().showMessage(f'✓ AI 模型已预加载并常驻 ({dev}{sec_tag}{mode_tag})，后续识别与截图识鸟秒开')
+
+        self.run_job(work, done, analyzing=True)
+
+    def export_picked(self, _checked: bool = False, *, destination: str | Path | None = None) -> None:
+        """Safely copy all ``mark == 'pick'`` original files to a local directory without modifying SD cards."""
+        if self.busy or self.analyzing:
+            return
+        picked = [p for p in self.photos if p.mark == 'pick']
+        if not picked:
+            self.statusBar().showMessage('暂无已标记「✓ 保留 (P)」的照片可导出。')
+            return
+
+        if destination is None:
+            self._pause_watchdog()
+            try:
+                folder = QFileDialog.getExistingDirectory(
+                    self,
+                    f'选择本地目标目录 · 导出 {len(picked)} 张已保留原片（不改动原文件）',
+                    self._last_export_dir,
+                )
+            finally:
+                self._resume_watchdog()
+            if not folder:
+                return
+            dest_path = Path(folder)
+        else:
+            dest_path = Path(destination)
+
+        self._last_export_dir = str(dest_path)
+        try:
+            self.save_preferences()
+        except OSError:
+            pass
+
+        def work(progress):
+            return export_picked_photos(
+                picked,
+                dest_path,
+                progress=progress.emit,
+                is_cancelled=lambda: self.cancelled,
+            )
+
+        def done(result: dict[str, Any]) -> None:
+            exp_n = len(result.get('exported') or [])
+            skip_n = len(result.get('skipped') or [])
+            errs = result.get('errors') or []
+            dest = result.get('destination') or str(dest_path)
+            if result.get('cancelled'):
+                self.statusBar().showMessage(
+                    f'已停止导出：已完成 {exp_n} 张，已存在跳过 {skip_n} 张（未写入半截损坏文件）'
+                )
+            else:
+                self.statusBar().showMessage(
+                    f'✓ 已安全导出 {exp_n} 张保留原片到 {dest}'
+                    + (f'（已存在跳过 {skip_n} 张）' if skip_n else '')
+                    + (f'，失败 {len(errs)} 张' if errs else '')
+                )
+            if errs:
+                self.error('部分照片导出失败：\n' + '\n'.join(errs[:20]))
+
+        self.run_job(work, done, blocking=True)
+
     def recycle(self, all_rejected: bool = False) -> None:
         if self.busy or self.analyzing:
             return
@@ -4339,14 +4513,50 @@ class Window(QMainWindow):
         if not targets:
             return
 
+        local_targets = [p for p in targets if not is_removable_path(p.path)]
+        removable_targets = [p for p in targets if is_removable_path(p.path)]
+
+        if removable_targets and not local_targets:
+            warn = QMessageBox(self)
+            warn.setIcon(QMessageBox.Icon.Warning)
+            warn.setWindowTitle('SD 卡 / 可移动磁盘删除保护')
+            warn.setText(
+                f'已拦截对 {len(removable_targets)} 个可移动磁盘 / SD 卡原文件的删除操作：\n\n'
+                '• Windows 对可移动磁盘默认没有回收站，直接删除会静默永久丢失且无法找回；\n'
+                '• 直接在电脑上删卡内文件还可能导致索尼等相机提示「修复影像数据库」。\n\n'
+                '推荐做法：点击「导出已保留原片到本地…」仅把好片安全复制到本地硬盘，之后再在相机内格式化存储卡。'
+            )
+            warn.setDetailedText('\n'.join(p.path for p in removable_targets))
+            pick_n = sum(1 for p in self.photos if p.mark == 'pick')
+            btn_export = None
+            if pick_n > 0:
+                btn_export = warn.addButton(
+                    f'导出已保留原片到本地…（{pick_n} 张）',
+                    QMessageBox.ButtonRole.AcceptRole,
+                )
+            warn.addButton('知道了', QMessageBox.ButtonRole.RejectRole)
+            warn.exec()
+            if btn_export is not None and warn.clickedButton() is btn_export:
+                self.export_picked()
+            self.statusBar().showMessage(
+                f'已拦截 {len(removable_targets)} 张 SD 卡/可移动磁盘原片删除（防无回收站永久丢失）'
+            )
+            return
+
         dialog = QMessageBox(self)
         dialog.setWindowTitle('移入系统回收站')
         scope_text = '全部待删除的' if all_rejected else '选中的'
-        dialog.setText(
-            f'将{scope_text} {len(targets)} 个原文件移入系统回收站？\n'
-            'RAW 与 JPEG 各自独立，仅移动下列文件；移动失败不会永久删除，移入后可在系统回收站恢复。'
+        skip_note = (
+            f'\n注意：已自动跳过 {len(removable_targets)} 个位于 SD 卡 / 可移动磁盘的文件（受防永久删保护，不会改动卡内原件）。'
+            if removable_targets
+            else ''
         )
-        dialog.setDetailedText('\n'.join(p.path for p in targets))
+        dialog.setText(
+            f'将{scope_text} {len(local_targets)} 个本地硬盘原文件移入系统回收站？\n'
+            'RAW 与 JPEG 各自独立，仅移动下列文件；移动失败不会永久删除，移入后可在系统回收站恢复。'
+            f'{skip_note}'
+        )
+        dialog.setDetailedText('\n'.join(p.path for p in local_targets))
         dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
         dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if dialog.exec() != QMessageBox.StandardButton.Yes:
@@ -4365,11 +4575,12 @@ class Window(QMainWindow):
             self.library.forget(ids, remove_cache_files=True)
             self._flush_dirty()
             self.refresh_groups()
-            self.statusBar().showMessage(f'已移入系统回收站 {len(removed)} 个原文件并清理对应预览缓存')
+            extra = f'（已保护跳过 {len(removable_targets)} 张可移动磁盘照片）' if removable_targets else ''
+            self.statusBar().showMessage(f'已移入系统回收站 {len(removed)} 个原文件并清理对应预览缓存{extra}')
             if errors:
                 self.error('\n'.join(errors))
 
-        self.run_job(lambda progress: trash_photos(targets), done, blocking=True)
+        self.run_job(lambda progress: trash_photos(local_targets), done, blocking=True)
 
     def _stop_timers(self) -> None:
         for attr in (

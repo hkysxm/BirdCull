@@ -860,8 +860,12 @@ class BirdAnalysisEngine:
         load_classifier: bool = True,
         is_cancelled: Callable[[], bool] | None = None,
     ):
+        from concurrent.futures import ThreadPoolExecutor
+
         import torch
         from ultralytics import YOLO
+
+        t0 = time.monotonic()
 
         # Leave CPU headroom for the Qt GUI thread so recognition never triggers OS "Not Responding".
         # Configure at most once per process to avoid Windows OpenMP runtime re-init issues.
@@ -884,7 +888,7 @@ class BirdAnalysisEngine:
         self.api_config = api_config or {}
         if is_cancelled and is_cancelled():
             raise InterruptedError('已取消模型加载')
-        self.detector = YOLO(detector)
+
         self.bioclip = None
         self.birdtrace = None
         self.timm_model = None
@@ -900,14 +904,30 @@ class BirdAnalysisEngine:
         self.cache_dir = Path(cache) if cache else (Path.home() / '.cache' / 'birdcull' / 'bioclip')
         self.cache_root = self.cache_dir.parent
         self.classifier_loaded = False
+        self.classifier_load_mode = ''
 
         if load_classifier:
-            self.ensure_classifier_loaded(progress=progress, is_cancelled=is_cancelled)
+            # Overlap lightweight YOLO loading with heavier species classifier loading to shave cold-start seconds
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                det_future = pool.submit(YOLO, detector)
+                try:
+                    self.ensure_classifier_loaded(progress=progress, is_cancelled=is_cancelled)
+                finally:
+                    # Wait for YOLO thread cleanly even on cancel/error so no orphan thread touches cache
+                    try:
+                        self.detector = det_future.result()
+                    except Exception:
+                        if not (is_cancelled and is_cancelled()):
+                            raise
+                        self.detector = None
+        else:
+            self.detector = YOLO(detector)
 
         self.class_names = {int(k): str(v) for k, v in self.detector.names.items()}
         self.bird_classes = [k for k, v in self.class_names.items() if v.lower() == 'bird']
         if not self.bird_classes:
             raise ValueError('检测模型需要包含名为 bird 的类别')
+        self.load_seconds = round(time.monotonic() - t0, 2)
 
     def ensure_classifier_loaded(
         self,
@@ -933,6 +953,7 @@ class BirdAnalysisEngine:
                 progress=progress,
                 is_cancelled=is_cancelled,
             )
+            self.classifier_load_mode = str(getattr(self.bioclip, 'load_mode', 'standard') or 'standard')
         elif kind == 'birdtrace':
             from .birdtrace import BirdTraceClassifier
 
@@ -940,8 +961,12 @@ class BirdAnalysisEngine:
             self.birdtrace = BirdTraceClassifier(
                 self.device, cache_dir=model_cache, model_id=reference, progress=progress
             )
+            self.classifier_load_mode = (
+                'onnx_opt_cache' if getattr(self.birdtrace, 'used_opt_cache', False) else 'onnx'
+            )
         elif kind == 'timm':
             self.timm_model = TimmClassifier(self.device, reference)
+            self.classifier_load_mode = 'timm'
         elif kind == 'api':
             if reference == 'dongniao':
                 self.api_provider = DongniaoAPIProvider(
@@ -953,21 +978,37 @@ class BirdAnalysisEngine:
                     endpoint=str(self.api_config.get('custom_endpoint', '')),
                     api_key=str(self.api_config.get('custom_api_key', '')),
                 )
+            self.classifier_load_mode = 'api'
         else:
             from transformers import AutoImageProcessor, AutoModelForImageClassification
 
             model_cache = str(cache_dir.parent / 'huggingface' / 'hub')
-            local_only = Path(reference).is_dir()
-            self.processor = AutoImageProcessor.from_pretrained(
-                reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=local_only
-            )
-            self.classifier_model = (
-                AutoModelForImageClassification.from_pretrained(
-                    reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=local_only
+            is_local_dir = Path(reference).is_dir()
+            try:
+                self.processor = AutoImageProcessor.from_pretrained(
+                    reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=True
                 )
-                .to(self.device)
-                .eval()
-            )
+                self.classifier_model = (
+                    AutoModelForImageClassification.from_pretrained(
+                        reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=True
+                    )
+                    .to(self.device)
+                    .eval()
+                )
+            except Exception:
+                if is_local_dir:
+                    raise
+                self.processor = AutoImageProcessor.from_pretrained(
+                    reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=False
+                )
+                self.classifier_model = (
+                    AutoModelForImageClassification.from_pretrained(
+                        reference, cache_dir=model_cache, trust_remote_code=False, local_files_only=False
+                    )
+                    .to(self.device)
+                    .eval()
+                )
+            self.classifier_load_mode = 'transformers'
         self.classifier_loaded = True
 
     def update_options(

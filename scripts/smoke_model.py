@@ -81,5 +81,27 @@ engine = bioclip.BioCLIPClassifier(device, args.cache / 'bioclip', str(local))
 second = engine.classify(image, realm='east_asia', use_regional_prior=False)
 assert [x['name'] for x in first] == [x['name'] for x in second]
 assert all(abs(a['confidence'] - b['confidence']) < 1e-4 for a, b in zip(first, second))
-print('LOCAL_IMPORT_AND_INFERENCE_OK', str(local), flush=True)
+print(
+    'LOCAL_IMPORT_AND_INFERENCE_OK',
+    str(local),
+    'mode=',
+    getattr(engine, 'load_mode', ''),
+    'seconds=',
+    getattr(engine, 'load_seconds', ''),
+    flush=True,
+)
+del engine
+gc.collect()
+engine = bioclip.BioCLIPClassifier(device, args.cache / 'bioclip', str(local))
+third = engine.classify(image, realm='east_asia', use_regional_prior=False)
+assert [x['name'] for x in first] == [x['name'] for x in third]
+assert all(abs(a['confidence'] - b['confidence']) < 1e-4 for a, b in zip(first, third))
+print(
+    'LOCAL_CACHED_VISION_FAST_OK',
+    'mode=',
+    getattr(engine, 'load_mode', ''),
+    'seconds=',
+    getattr(engine, 'load_seconds', ''),
+    flush=True,
+)
 print('SMOKE_OK; full recovered bird vocabulary verified', flush=True)

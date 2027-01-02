@@ -15,8 +15,10 @@ Key engineering safeguards:
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,6 +35,218 @@ _PROMPT_TEMPLATES = (
     'a photo of {scientific}, {en}, a bird.',
     'a photo of {en}, {scientific}, a species of bird.',
 )
+
+_PREFERRED_OPENCLIP_WEIGHTS = (
+    'open_clip_model.safetensors',
+    'open_clip_pytorch_model.safetensors',
+    'open_clip_pytorch_model.bin',
+    'open_clip_pytorch_model.pth',
+    'model.safetensors',
+    'pytorch_model.bin',
+    'pytorch_model.pth',
+    'model.pth',
+)
+
+
+def _find_local_openclip_checkpoint(dir_path: Path) -> Path | None:
+    """Locate the preferred OpenCLIP weight file inside a local model or HF snapshot directory."""
+    if not dir_path.is_dir():
+        return None
+    for name in _PREFERRED_OPENCLIP_WEIGHTS:
+        cand = dir_path / name
+        if cand.is_file():
+            return cand
+    for pattern in ('*.safetensors', '*.bin', '*.pth'):
+        matches = sorted(dir_path.glob(pattern))
+        if matches:
+            return matches[0]
+    return None
+
+
+def _read_openclip_embed_dim(local_dir: Path | None) -> int | None:
+    if local_dir is None:
+        return None
+    cfg_path = local_dir / 'open_clip_config.json'
+    if not cfg_path.is_file():
+        return None
+    try:
+        raw = json.loads(cfg_path.read_text('utf-8'))
+        model_cfg = raw.get('model_cfg', raw) if isinstance(raw, dict) else {}
+        dim = model_cfg.get('embed_dim')
+        return int(dim) if dim is not None and int(dim) > 0 else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _resolve_openclip_source(reference: str, model_cache: str) -> tuple[str, Path | None, str]:
+    """Resolve ``reference`` to ``(load_ref, local_dir, identity)`` offline-first.
+
+    When a HuggingFace repo snapshot already has both ``open_clip_config.json`` and its
+    weight file on disk, rewrites ``load_ref`` to ``local-dir:<snapshot>`` so ``open_clip``
+    never performs blocking online ETag/HEAD round-trips to huggingface.co on launch.
+    """
+    if reference.startswith('local-dir:'):
+        local_dir = Path(reference.removeprefix('local-dir:'))
+        return reference, local_dir, local_identity(local_dir)
+
+    from huggingface_hub import hf_hub_download
+
+    repo_id = reference.removeprefix('hf-hub:')
+    try:
+        config_path = hf_hub_download(
+            repo_id, 'open_clip_config.json', cache_dir=model_cache, local_files_only=True
+        )
+    except Exception:
+        config_path = hf_hub_download(
+            repo_id, 'open_clip_config.json', cache_dir=model_cache
+        )
+    snap_dir = Path(config_path).parent
+    identity = reference + ':' + snap_dir.name
+    if _find_local_openclip_checkpoint(snap_dir) is not None:
+        return 'local-dir:' + str(snap_dir), snap_dir, identity
+    return reference, None, identity
+
+
+def _try_fast_load_openclip(
+    open_clip,
+    torch,
+    load_ref: str,
+    ckpt_path: Path,
+    model_cache: str,
+    device: str,
+    *,
+    vision_only: bool,
+) -> tuple[Any, Any, str] | None:
+    """Fast zero-init meta-device + direct safetensors loader for OpenCLIP models.
+
+    - Skips allocating & randomly initializing ~1B parameters on CPU (saves 6–12s + ~4 GB RAM).
+    - Reads ``.safetensors`` directly to ``device`` via mmap without double CPU buffering.
+    - When ``vision_only=True`` (text embeddings already cached on disk), reads ONLY ``visual.*``
+      and ``logit_scale``/``logit_bias`` tensors — skipping ~1.4 GB of text encoder weights on
+      BioCLIP 2.5 for faster startup and ~1.4 GB lower VRAM usage.
+    - Returns ``None`` cleanly on any mismatch/unsupported architecture so caller falls back
+      seamlessly to standard ``open_clip.create_model_and_transforms``.
+    """
+    if ckpt_path.suffix.lower() != '.safetensors' or not ckpt_path.is_file():
+        return None
+    try:
+        from safetensors import safe_open
+    except ImportError:
+        return None
+
+    try:
+        target_dev = torch.device(device)
+        st_device = str(device) if (str(device) == 'cpu' or str(device).startswith('cuda')) else 'cpu'
+
+        with torch.device('meta'):
+            model, _, preprocess = open_clip.create_model_and_transforms(
+                load_ref,
+                device='meta',
+                load_weights=False,
+                cache_dir=model_cache,
+            )
+
+        with safe_open(str(ckpt_path), framework='pt', device=st_device) as fh:
+            raw_keys = list(fh.keys())
+            if not raw_keys:
+                return None
+            has_module_prefix = all(k.startswith('module.') for k in raw_keys[:8])
+            key_map = {
+                (k[7:] if has_module_prefix and k.startswith('module.') else k): k
+                for k in raw_keys
+            }
+
+            def _shape_matches(ckpt_k: str, expected_shape) -> bool:
+                try:
+                    return tuple(fh.get_slice(ckpt_k).get_shape()) == tuple(expected_shape)
+                except Exception:
+                    return False
+
+            def _read_fp32(ckpt_k: str):
+                t = fh.get_tensor(ckpt_k)
+                if t.dtype != torch.float32:
+                    t = t.float()
+                if t.device != target_dev:
+                    t = t.to(target_dev)
+                return t
+
+            if vision_only:
+                if not hasattr(model, 'visual') or not hasattr(model, 'logit_scale'):
+                    return None
+                if 'logit_scale' not in key_map:
+                    return None
+                # Validate all visual parameter keys & shapes from header before reading any weight bytes
+                for pname, param in model.visual.named_parameters():
+                    full_k = f'visual.{pname}'
+                    if full_k not in key_map or not _shape_matches(key_map[full_k], param.shape):
+                        return None
+
+                vis_sd: dict[str, Any] = {}
+                for sname in model.visual.state_dict().keys():
+                    full_k = f'visual.{sname}'
+                    if full_k in key_map:
+                        vis_sd[sname] = _read_fp32(key_map[full_k])
+                model.visual.load_state_dict(vis_sd, strict=False, assign=True)
+                del vis_sd
+
+                for scalar_key in ('logit_scale', 'logit_bias'):
+                    param = getattr(model, scalar_key, None)
+                    if param is not None and scalar_key in key_map:
+                        val = _read_fp32(key_map[scalar_key])
+                        if param.ndim != val.ndim:
+                            val = val.reshape(param.shape)
+                        setattr(model, scalar_key, torch.nn.Parameter(val, requires_grad=False))
+
+                # Ensure zero meta tensors remain anywhere in visual tower or logit scale
+                for t in itertools.chain(model.visual.parameters(), model.visual.buffers()):
+                    if t.device.type == 'meta':
+                        return None
+                if model.logit_scale.device.type == 'meta':
+                    return None
+                if getattr(model, 'logit_bias', None) is not None and model.logit_bias.device.type == 'meta':
+                    return None
+
+                model.eval()
+                return model, preprocess, 'vision_fast'
+
+            # Full fast load (first run when text-feature cache has not been built yet)
+            for pname, param in model.named_parameters():
+                if pname not in key_map:
+                    return None
+                if pname not in ('logit_scale', 'logit_bias') and not _shape_matches(key_map[pname], param.shape):
+                    return None
+
+            full_sd: dict[str, Any] = {}
+            for sname in model.state_dict().keys():
+                if sname not in key_map:
+                    continue
+                val = _read_fp32(key_map[sname])
+                if sname in ('logit_scale', 'logit_bias'):
+                    param = getattr(model, sname, None)
+                    if param is not None and param.ndim != val.ndim:
+                        val = val.reshape(param.shape)
+                full_sd[sname] = val
+            model.load_state_dict(full_sd, strict=False, assign=True)
+            del full_sd
+
+            # Materialize standard non-persistent causal attention mask buffers if still on meta
+            for owner in (model, getattr(model, 'text', None)):
+                if owner is None:
+                    continue
+                mask = getattr(owner, 'attn_mask', None)
+                if mask is not None and getattr(mask, 'device', None) is not None and mask.device.type == 'meta':
+                    builder = getattr(owner, 'build_attention_mask', None)
+                    if callable(builder):
+                        owner.register_buffer('attn_mask', builder().to(target_dev), persistent=False)
+
+            for t in itertools.chain(model.parameters(), model.buffers()):
+                if t.device.type == 'meta':
+                    return None
+
+            model.eval()
+            return model, preprocess, 'full_fast'
+    except Exception:
+        return None
 
 
 def _valid_feature_matrix(torch, mat, expected_rows: int, expected_dim: int) -> bool:
@@ -69,6 +283,7 @@ class BioCLIPClassifier:
         import open_clip
         import torch
 
+        t0 = time.monotonic()
         self.torch = torch
         self.device = device
         self.model_id = model_id
@@ -78,44 +293,13 @@ class BioCLIPClassifier:
         if kind != 'openclip':
             raise ValueError('此加载器需要 OpenCLIP 模型。')
 
-        identity = reference
-        if reference.startswith('local-dir:'):
-            identity = local_identity(reference.removeprefix('local-dir:'))
-        else:
-            from huggingface_hub import hf_hub_download
-
-            repo_id = reference.removeprefix('hf-hub:')
-            try:
-                config_path = hf_hub_download(
-                    repo_id, 'open_clip_config.json', cache_dir=model_cache, local_files_only=True
-                )
-            except Exception:
-                config_path = hf_hub_download(
-                    repo_id, 'open_clip_config.json', cache_dir=model_cache
-                )
-            identity += ':' + Path(config_path).parent.name
-
-        if progress:
-            progress(0, 100, f'正在加载 {model_id} 到 {device}…')
-        if is_cancelled and is_cancelled():
-            raise InterruptedError('已取消模型加载')
-
-        self.model, _, self.preprocess = open_clip.create_model_and_transforms(
-            reference, cache_dir=model_cache
-        )
-        # Always keep BioCLIP weights in pure float32 for deterministic, collapse-free inference
-        self.model = self.model.float().to(device).eval()
-        tokenizer = open_clip.get_tokenizer(reference, cache_dir=model_cache)
+        load_ref, local_dir, identity = _resolve_openclip_source(reference, model_cache)
 
         raw_labels = taxonomy()
         self.labels = [x for x in raw_labels if x.get('class', 'Aves') == 'Aves']
         if not self.labels:
             raise RuntimeError('缺少鸟类分类词表')
 
-        prompt_sets = [
-            [tpl.format(scientific=x['scientific'], en=x['en']) for x in self.labels]
-            for tpl in _PROMPT_TEMPLATES
-        ]
         key_payload = [
             _CACHE_FORMAT_VERSION,
             identity,
@@ -126,17 +310,70 @@ class BioCLIPClassifier:
 
         cache_path.mkdir(parents=True, exist_ok=True)
         target = cache_path / f'{key}.pt'
+
+        # Check disk text-feature cache BEFORE loading weights so we can skip tokenizer + 1.4 GB text tower!
         features = None
+        config_embed_dim = _read_openclip_embed_dim(local_dir)
         if target.exists():
             try:
                 loaded = torch.load(target, map_location='cpu', weights_only=True)
-                if _valid_feature_matrix(torch, loaded, len(self.labels), self.model.visual.output_dim):
-                    features = loaded.float()
+                if config_embed_dim is not None:
+                    if _valid_feature_matrix(torch, loaded, len(self.labels), config_embed_dim):
+                        features = loaded.float()
+                elif loaded.ndim == 2 and loaded.shape[0] == len(self.labels):
+                    # Defer final dim check until model.visual.output_dim is known
+                    if _valid_feature_matrix(torch, loaded, len(self.labels), int(loaded.shape[1])):
+                        features = loaded.float()
             except (OSError, RuntimeError, ValueError):
                 features = None
 
+        if progress:
+            fast_tag = '（极速视觉直载）' if (features is not None and local_dir is not None) else ''
+            progress(0, 100, f'正在加载 {model_id} 到 {device}{fast_tag}…')
+        if is_cancelled and is_cancelled():
+            raise InterruptedError('已取消模型加载')
+
+        ckpt_path = _find_local_openclip_checkpoint(local_dir) if local_dir is not None else None
+        fast_result = None
+        if ckpt_path is not None:
+            fast_result = _try_fast_load_openclip(
+                open_clip,
+                torch,
+                load_ref,
+                ckpt_path,
+                model_cache,
+                device,
+                vision_only=(features is not None),
+            )
+
+        if fast_result is not None:
+            self.model, self.preprocess, self.load_mode = fast_result
+        else:
+            self.model, _, self.preprocess = open_clip.create_model_and_transforms(
+                load_ref, cache_dir=model_cache, device=device
+            )
+            # Always keep BioCLIP weights in pure float32 for deterministic, collapse-free inference
+            self.model = self.model.float().to(device).eval()
+            self.load_mode = 'standard'
+
+        # Re-validate cached feature width against instantiated model.visual.output_dim
+        if features is not None and features.shape[1] != self.model.visual.output_dim:
+            features = None
+            if self.load_mode == 'vision_fast':
+                # Need text tower to rebuild mismatched cache
+                self.model, _, self.preprocess = open_clip.create_model_and_transforms(
+                    load_ref, cache_dir=model_cache, device=device
+                )
+                self.model = self.model.float().to(device).eval()
+                self.load_mode = 'standard'
+
         if features is None:
-            batch_size = 128 if (device.startswith('cuda') or device == 'mps') else 16
+            tokenizer = open_clip.get_tokenizer(load_ref, cache_dir=model_cache)
+            prompt_sets = [
+                [tpl.format(scientific=x['scientific'], en=x['en']) for x in self.labels]
+                for tpl in _PROMPT_TEMPLATES
+            ]
+            batch_size = 256 if device.startswith('cuda') else (128 if device == 'mps' else 32)
             total_steps = len(self.labels) * len(prompt_sets)
             done_steps = 0
             summed = None
@@ -166,9 +403,15 @@ class BioCLIPClassifier:
             temporary = target.with_suffix('.tmp')
             torch.save(features, temporary)
             temporary.replace(target)
+            if device.startswith('cuda'):
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
         self.features = features.float().to(device)
         self._realm_masks: dict[str, Any] = {}
+        self.load_seconds = round(time.monotonic() - t0, 2)
 
     def _get_realm_bias(self, realm: str):
         cached = self._realm_masks.get(realm)

@@ -474,8 +474,43 @@ def metadata(path: Path) -> tuple[float, str, str]:
     return stamp, source, camera
 
 
+_IGNORED_DISCOVER_DIRS = {
+    'system volume information',
+    '$recycle.bin',
+    'avf_info',
+    'private',
+    '.trashes',
+    '.spotlight-v100',
+    '.fseventsd',
+    '__macosx',
+}
+
+
 def discover(root: Path):
-    """Recursively yield supported non-symlink photo files sorted by path."""
-    for path in sorted(Path(root).rglob('*')):
-        if path.is_file() and not path.is_symlink() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            yield path
+    """Recursively yield supported non-symlink photo files sorted by path.
+
+    Safely skips unreadable system directories (e.g. ``System Volume Information``,
+    ``$RECYCLE.BIN``, camera ``AVF_INFO`` / ``PRIVATE``) and macOS AppleDouble
+    (``._*``) hidden sidecar files commonly found on SD cards.
+    """
+    import os
+
+    base = Path(root)
+    if not base.exists():
+        return
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(base, topdown=True, onerror=lambda _err: None, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames
+            if d and not d.startswith('.') and d.lower() not in _IGNORED_DISCOVER_DIRS
+        ]
+        parent = Path(dirpath)
+        for fname in filenames:
+            if not fname or fname.startswith('.') or fname.startswith('._'):
+                continue
+            p = parent / fname
+            if p.suffix.lower() in SUPPORTED_EXTENSIONS and not p.is_symlink() and p.is_file():
+                found.append(p)
+    found.sort()
+    yield from found
+

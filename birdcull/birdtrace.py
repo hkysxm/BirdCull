@@ -104,6 +104,26 @@ def _select_onnx_providers(device: str = 'cpu', available: list[str] | None = No
     return preferred
 
 
+def _hf_download_offline_first(
+    hf_hub_download,
+    repo_id: str,
+    filename: str,
+    cache_dir: str | None,
+) -> Path:
+    """Resolve a HuggingFace file from local disk cache first before making any network call."""
+    try:
+        return Path(
+            hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                cache_dir=cache_dir,
+                local_files_only=True,
+            )
+        )
+    except Exception:
+        return Path(hf_hub_download(repo_id=repo_id, filename=filename, cache_dir=cache_dir))
+
+
 def _resolve_birdtrace_files(
     reference: str,
     cache_dir: Path | None = None,
@@ -127,19 +147,38 @@ def _resolve_birdtrace_files(
 
     hub_cache = str(cache_dir) if cache_dir is not None else None
     if progress:
-        progress(10, 100, f'正在下载 / 读取 BirdTrace 标签表 ({ref})…')
-    classes_path = Path(hf_hub_download(repo_id=ref, filename='classes.json', cache_dir=hub_cache))
+        progress(10, 100, f'正在读取 BirdTrace 标签表 ({ref})…')
+    classes_path = _hf_download_offline_first(hf_hub_download, ref, 'classes.json', hub_cache)
     config_path: Path | None = None
     try:
-        config_path = Path(hf_hub_download(repo_id=ref, filename='config.json', cache_dir=hub_cache))
+        config_path = _hf_download_offline_first(hf_hub_download, ref, 'config.json', hub_cache)
     except Exception:
         config_path = None
     if progress:
-        progress(40, 100, f'正在下载 / 加载 BirdTrace ONNX 模型 ({ref}，约 220MB)…')
-    onnx_path = Path(hf_hub_download(repo_id=ref, filename='model.onnx', cache_dir=hub_cache))
+        progress(40, 100, f'正在加载 BirdTrace ONNX 模型 ({ref}，约 220MB)…')
+    onnx_path = _hf_download_offline_first(hf_hub_download, ref, 'model.onnx', hub_cache)
     if progress:
         progress(85, 100, '正在初始化 BirdTrace ONNX Runtime 推理引擎…')
     return onnx_path, classes_path, config_path
+
+
+def _optimized_onnx_cache_path(
+    onnx_path: Path,
+    cache_dir: Path | None,
+    ort_version: str,
+    primary_provider: str,
+) -> Path | None:
+    if cache_dir is None:
+        return None
+    try:
+        st = onnx_path.stat()
+        key_src = f'{onnx_path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{ort_version}|{primary_provider}'
+        digest = hashlib.sha256(key_src.encode('utf-8')).hexdigest()[:16]
+        opt_dir = Path(cache_dir) / 'birdtrace_opt'
+        opt_dir.mkdir(parents=True, exist_ok=True)
+        return opt_dir / f'opt_{digest}.onnx'
+    except OSError:
+        return None
 
 
 class BirdTraceClassifier:
@@ -152,6 +191,8 @@ class BirdTraceClassifier:
         model_id: str = BIRDTRACE_DEFAULT_REPO,
         progress: Callable[[int, int, str], None] | None = None,
     ):
+        import time
+
         try:
             import onnxruntime as ort
         except ImportError as exc:
@@ -160,6 +201,7 @@ class BirdTraceClassifier:
                 '请运行：pip install onnxruntime（或重新运行启动脚本自动安装）'
             ) from exc
 
+        t0 = time.monotonic()
         self.device = str(device or 'cpu')
         self.model_id = str(model_id or BIRDTRACE_DEFAULT_REPO).strip()
         hub_cache = Path(cache_dir) if cache_dir else None
@@ -178,29 +220,68 @@ class BirdTraceClassifier:
             except (OSError, ValueError, TypeError):
                 pass
 
-        sess_opts = ort.SessionOptions()
-        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         # Leave 1-2 CPU cores free so Qt GUI remains responsive during background inference
         cpu_budget = max(1, (os.cpu_count() or 4) - 2)
-        try:
-            sess_opts.intra_op_num_threads = cpu_budget
-            sess_opts.inter_op_num_threads = 1
-        except Exception:
-            pass
+
+        def _make_opts(opt_level, save_path: Path | None = None):
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = opt_level
+            try:
+                opts.intra_op_num_threads = cpu_budget
+                opts.inter_op_num_threads = 1
+            except Exception:
+                pass
+            if save_path is not None:
+                try:
+                    opts.optimized_model_filepath = str(save_path)
+                except Exception:
+                    pass
+            return opts
+
         providers = _select_onnx_providers(self.device, available=ort.get_available_providers())
-        try:
-            self.session = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=providers)
-        except Exception:
-            self.session = ort.InferenceSession(
-                str(onnx_path), sess_options=sess_opts, providers=['CPUExecutionProvider']
-            )
+        ort_ver = str(getattr(ort, '__version__', ''))
+        opt_cache_path = _optimized_onnx_cache_path(onnx_path, hub_cache, ort_ver, providers[0])
+        self.used_opt_cache = False
+        self.session = None
+
+        if opt_cache_path is not None and opt_cache_path.is_file() and opt_cache_path.stat().st_size > 0:
+            try:
+                fast_opts = _make_opts(ort.GraphOptimizationLevel.ORT_DISABLE_ALL)
+                self.session = ort.InferenceSession(
+                    str(opt_cache_path), sess_options=fast_opts, providers=providers
+                )
+                self.used_opt_cache = True
+            except Exception:
+                self.session = None
+                try:
+                    opt_cache_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if self.session is None:
+            sess_opts = _make_opts(ort.GraphOptimizationLevel.ORT_ENABLE_ALL, save_path=opt_cache_path)
+            try:
+                self.session = ort.InferenceSession(
+                    str(onnx_path), sess_options=sess_opts, providers=providers
+                )
+            except Exception:
+                if opt_cache_path is not None:
+                    try:
+                        opt_cache_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                fallback_opts = _make_opts(ort.GraphOptimizationLevel.ORT_ENABLE_ALL)
+                self.session = ort.InferenceSession(
+                    str(onnx_path), sess_options=fallback_opts, providers=['CPUExecutionProvider']
+                )
 
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
         self.active_providers = list(self.session.get_providers())
         self._realm_masks: dict[str, np.ndarray] = {}
+        self.load_seconds = round(time.monotonic() - t0, 2)
         if progress:
-            progress(100, 100, f'BirdTrace FastViT-MA36 就绪（{len(self.labels)} 鸟种）')
+            progress(100, 100, f'BirdTrace FastViT-MA36 就绪（{len(self.labels)} 鸟种 · {self.load_seconds:.1f}s）')
 
     def _get_realm_bias(self, realm: str) -> np.ndarray:
         if realm not in self._realm_masks:

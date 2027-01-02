@@ -1,12 +1,16 @@
 """Thread-safe photo catalog, zero-copy import, fast thumbnails, and safe Recycle Bin cleanup."""
 from __future__ import annotations
 
+import ctypes
 import json
+import os
+import shutil
 import sqlite3
+import sys
 import threading
 from contextlib import closing
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from PIL import Image
 
@@ -271,16 +275,82 @@ class Library:
         )
 
 
-def trash_photos(photos: list[Photo], trash: Callable | None = None) -> tuple[list[Photo], list[str]]:
+DRIVE_REMOVABLE = 2
+
+
+def is_removable_path(path: str | Path, *, _drive_type_getter: Callable[[str], int] | None = None) -> bool:
+    """Return True when ``path`` resides on a removable drive (e.g. SD card reader / USB flash drive).
+
+    On Windows, uses ``kernel32.GetDriveTypeW`` and treats ``DRIVE_REMOVABLE (2)`` as removable
+    because Windows provides no Recycle Bin on removable media by default (``SHFileOperation`` with
+    ``FOF_ALLOWUNDO | FOF_NOCONFIRMATION`` would silently permanently delete original files).
+    """
+    raw = str(path or '').strip()
+    if not raw:
+        return False
+
+    if _drive_type_getter is not None:
+        drive_root = ''
+        if len(raw) >= 2 and raw[1] == ':' and raw[0].isalpha():
+            drive_root = f'{raw[0].upper()}:\\'
+        else:
+            p = Path(raw)
+            drive_root = (p.drive + '\\') if p.drive else str(p.anchor or '/')
+        try:
+            return int(_drive_type_getter(drive_root)) == DRIVE_REMOVABLE
+        except Exception:
+            return False
+
+    if sys.platform == 'win32':
+        try:
+            p = Path(raw)
+            drive = p.drive
+            if not drive:
+                drive = p.resolve().drive
+            if not drive:
+                return False
+            root = drive + ('\\' if not drive.endswith('\\') else '')
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+            k32.GetDriveTypeW.restype = wintypes.UINT
+            return int(k32.GetDriveTypeW(root)) == DRIVE_REMOVABLE
+        except Exception:
+            return False
+
+    if sys.platform == 'darwin':
+        try:
+            resolved = Path(raw).resolve()
+            parts = resolved.parts
+            if len(parts) >= 3 and parts[0] == '/' and parts[1] == 'Volumes':
+                vol_root = Path('/Volumes') / parts[2]
+                return os.stat(vol_root).st_dev != os.stat('/').st_dev
+        except OSError:
+            return False
+
+    return False
+
+
+def trash_photos(
+    photos: list[Photo],
+    trash: Callable | None = None,
+    *,
+    allow_removable: bool = False,
+    removable_check: Callable[[str | Path], bool] | None = None,
+) -> tuple[list[Photo], list[str]]:
     """Safely move verified rejected original files to the OS Recycle Bin / Trash.
 
-    Never calls ``unlink()``; if a file was modified since import or trash fails,
-    it is left untouched and reported in ``errors``.
+    Never calls ``unlink()``; if a file was modified since import, resides on a
+    removable SD card / USB drive (where Windows has no Recycle Bin and would
+    silently permanently delete it), or trash fails, it is left untouched and
+    reported in ``errors``.
     """
     if trash is None:
         from send2trash import send2trash
         trash = send2trash
 
+    is_removable = removable_check or is_removable_path
     removed: list[Photo] = []
     errors: list[str] = []
     for p in photos:
@@ -290,8 +360,129 @@ def trash_photos(photos: list[Photo], trash: Callable | None = None) -> tuple[li
             path = Path(p.path)
             if path.is_symlink() or not path.exists() or signature(path) != p.signature:
                 raise RuntimeError('文件已变化或不存在，请重新导入并复核')
+            if not allow_removable and is_removable(path):
+                raise RuntimeError(
+                    '位于可移动磁盘 / SD 卡（Windows 默认无回收站，直接删除会静默永久丢失且可能影响相机数据库），'
+                    '已自动拦截；请改用「导出已保留原片」复制到本地硬盘'
+                )
             trash(str(path))  # Never unlink; if recycling fails the file stays in place.
             removed.append(p)
         except Exception as exc:
             errors.append(f'{Path(p.path).name}: {exc}')
     return removed, errors
+
+
+def export_picked_photos(
+    photos: list[Photo],
+    destination: str | Path,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    chunk_size: int = 1024 * 1024,
+) -> dict[str, Any]:
+    """Safely copy all ``mark == 'pick'`` original files into ``destination`` without altering sources.
+
+    - Streams in 1 MB chunks to a temporary ``.birdcull_part`` file, verifies exact byte length,
+      copies timestamps (``shutil.copystat``), and atomically replaces the final filename so an
+      SD card disconnect or user cancel never leaves half-written corrupt RAW files behind.
+    - Automatically skips files already present at ``destination`` with matching size & mtime
+      (within 2.5s tolerance for FAT32/exFAT granularity) for fast resumable exports.
+    - Disambiguates distinct filename collisions instead of overwriting existing files.
+    """
+    targets = [p for p in photos if p.mark == 'pick']
+    dest_dir = Path(destination).expanduser().resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    exported: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    cancelled = False
+    total = max(1, len(targets))
+
+    for idx, photo in enumerate(targets):
+        if is_cancelled is not None and is_cancelled():
+            cancelled = True
+            break
+        src = Path(photo.path)
+        name = src.name
+        if progress is not None:
+            progress(idx, total, f'导出已保留原片 {idx + 1}/{len(targets)} · {name}')
+        try:
+            if src.is_symlink() or not src.is_file():
+                raise FileNotFoundError('原文件不存在或已拔出存储卡')
+            src_stat = src.stat()
+            src_resolved = src.resolve()
+
+            # Check existing destination file for smart resume or collision-safe naming
+            candidate = dest_dir / name
+            if candidate.exists():
+                if candidate.resolve() == src_resolved:
+                    skipped.append(str(candidate))
+                    continue
+                dst_stat = candidate.stat()
+                if dst_stat.st_size == src_stat.st_size and abs(dst_stat.st_mtime - src_stat.st_mtime) <= 2.5:
+                    skipped.append(str(candidate))
+                    continue
+                stem = src.stem
+                suffix = src.suffix
+                suffix_n = 1
+                while True:
+                    alt = dest_dir / f'{stem}_{suffix_n}{suffix}'
+                    if not alt.exists():
+                        candidate = alt
+                        break
+                    alt_stat = alt.stat()
+                    if alt_stat.st_size == src_stat.st_size and abs(alt_stat.st_mtime - src_stat.st_mtime) <= 2.5:
+                        skipped.append(str(alt))
+                        candidate = None  # type: ignore[assignment]
+                        break
+                    suffix_n += 1
+                if candidate is None:
+                    continue
+
+            tmp_path = dest_dir / f'.{candidate.name}.birdcull_part'
+            copied = 0
+            aborted = False
+            try:
+                with src.open('rb') as fin, tmp_path.open('wb') as fout:
+                    while True:
+                        if is_cancelled is not None and is_cancelled():
+                            aborted = True
+                            break
+                        buf = fin.read(chunk_size)
+                        if not buf:
+                            break
+                        fout.write(buf)
+                        copied += len(buf)
+                if aborted:
+                    cancelled = True
+                    tmp_path.unlink(missing_ok=True)
+                    break
+                if copied != src_stat.st_size:
+                    raise IOError(f'复制字节数不完整（预期 {src_stat.st_size}，实际 {copied}），请检查存储卡连接')
+                try:
+                    shutil.copystat(src, tmp_path)
+                except OSError:
+                    pass
+                tmp_path.replace(candidate)
+                exported.append(str(candidate))
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        except Exception as exc:
+            errors.append(f'{name}: {exc}')
+
+    if progress is not None:
+        progress(
+            len(exported) + len(skipped),
+            total,
+            '导出已停止' if cancelled else f'导出完成：新增 {len(exported)} 张，已存在跳过 {len(skipped)} 张',
+        )
+    return {
+        'exported': exported,
+        'skipped': skipped,
+        'errors': errors,
+        'cancelled': cancelled,
+        'destination': str(dest_dir),
+    }
+
